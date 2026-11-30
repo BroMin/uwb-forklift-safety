@@ -12,15 +12,13 @@ __pycache__/
 !archive/**
 
 !data/**
+/data/firmware-update-*/
 
 !docs
 !docs/*.png
 !docs/*.md
 
-!firmware/*.c
-!firmware/*.h
-!firmware/*.cmake
-!firmware/CMakeLists.txt
+!firmware/**
 
 !host/*.py
 
@@ -31,3 +29,6 @@ __pycache__/
 !tests/firmware/*.py
 !tests/host/.gitkeep
 !tests/host/*.py
+# Raspberry Pi 5 LED Matrix
+!display/README.md
+!display/tests/*.py
