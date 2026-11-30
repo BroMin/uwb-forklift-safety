@@ -31,3 +31,6 @@ __pycache__/
 !tests/firmware/*.py
 !tests/host/.gitkeep
 !tests/host/*.py
+# Raspberry Pi 5 LED Matrix
+!display/README.md
+!display/tests/*.py
