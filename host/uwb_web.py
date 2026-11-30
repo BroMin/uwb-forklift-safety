@@ -26,8 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ANCHORS = {
     'RX1': (0.00, 0.00),
     'RX2': (0.00, -0.45),
-    'RX3': (-0.50, -0.45),   
-    'RX4': (-0.50, 0.00),    
+    'RX3': (-0.50, -0.45),
+    'RX4': (-0.50, 0.00),
 }
 MASTER = 'RX1'
 LIMIT_M = 30.0                  # 이보다 먼 좌표는 표시하지 않음
@@ -39,6 +39,7 @@ STATE = {
     'true': None,
     'bad': 0,
     'span': None,
+    'trail': 400,
     'lock': threading.Lock(),
 }
 
@@ -124,7 +125,7 @@ const A=ANCHORS_JSON, TRUE=TRUE_JSON;
 const map=document.getElementById('map'), mc=map.getContext('2d');
 const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const info=document.getElementById('info');
-let pts=[], file='', rows=0, bad=0, SPAN=SPAN_JSON;
+let pts=[], file='', rows=0, bad=0, SPAN=SPAN_JSON, TRAIL=TRAIL_JSON;
 
 function bounds(){
   const ax=Object.values(A).map(p=>p[0]), ay=Object.values(A).map(p=>p[1]);
@@ -133,7 +134,7 @@ function bounds(){
   let half=SPAN?SPAN/2:null;
   if(half===null){
     // 이상치에 흔들리지 않도록 중앙값 거리 기준으로 정한다
-    const rec=pts.slice(-200);
+    const rec=pts.slice(-Math.max(TRAIL,50));
     let r=1.5;
     if(rec.length){
       const ds=rec.map(p=>Math.hypot(p[1]-cx0,p[2]-cy0)).sort((a,b)=>a-b);
@@ -155,13 +156,14 @@ function drawMap(){
     mc.beginPath();mc.moveTo(X(g),0);mc.lineTo(X(g),map.height);mc.stroke();
     mc.beginPath();mc.moveTo(0,Y(g));mc.lineTo(map.width,Y(g));mc.stroke();
   }
-  const rec=pts.slice(-400);
+  const rec=pts.slice(-TRAIL);
   let off=0;
   rec.forEach((p,i)=>{
     const x=X(p[1]),y=Y(p[2]);
     if(x<0||x>map.width||y<0||y>map.height){off++;return;}
-    mc.fillStyle='rgba(133,183,235,'+(0.12+0.5*i/rec.length)+')';
-    mc.beginPath();mc.arc(x,y,2.5,0,7);mc.fill();
+    const f=rec.length>1?i/(rec.length-1):1;
+    mc.fillStyle='rgba(133,183,235,'+(0.15+0.75*f)+')';
+    mc.beginPath();mc.arc(x,y,TRAIL<=40?4:2.5,0,7);mc.fill();
   });
   window.__off=off;
   if(TRUE){
@@ -214,7 +216,7 @@ function drawTs(){
 }
 function med(a){const b=[...a].sort((x,y)=>x-y);return b[b.length>>1];}
 function stats(){
-  const rec=pts.slice(-400);
+  const rec=pts.slice(-400);   // 통계는 꼬리 길이와 무관하게 400개
   if(!rec.length){info.innerHTML='<span class=k>대기</span> CSV 수신 없음';return;}
   const xs=rec.map(p=>p[1]),ys=rec.map(p=>p[2]),ds=rec.map(p=>p[3]);
   const mx=med(xs),my=med(ys);
@@ -244,6 +246,7 @@ async function tick(){
     const r=await fetch('/data');const j=await r.json();
     pts=j.pts;file=j.file;rows=j.rows;bad=j.bad||0;
     if(j.span)SPAN=j.span;
+    if(j.trail)TRAIL=j.trail;
     drawMap();drawTs();stats();
   }catch(e){}
   setTimeout(tick,250);
@@ -265,6 +268,7 @@ class H(BaseHTTPRequestHandler):
                     'rows': STATE['rows'],
                     'bad': STATE.get('bad', 0),
                     'span': STATE['span'],
+                    'trail': STATE['trail'],
                 }).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -275,7 +279,8 @@ class H(BaseHTTPRequestHandler):
         page = (PAGE
                 .replace('ANCHORS_JSON', json.dumps(ANCHORS))
                 .replace('TRUE_JSON', json.dumps(STATE['true']))
-                .replace('SPAN_JSON', json.dumps(STATE['span'])))
+                .replace('SPAN_JSON', json.dumps(STATE['span']))
+                .replace('TRAIL_JSON', json.dumps(STATE['trail'])))
         body = page.encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -291,9 +296,12 @@ def main():
     ap.add_argument('--true', help='참값 "x,y" — 표시용')
     ap.add_argument('--span', type=float, default=None,
                     help='화면 한 변의 길이 (m). 미지정 시 자동')
+    ap.add_argument('--trail', type=int, default=400,
+                    help='화면에 남길 최근 좌표 개수 (기본 400). 시연은 10~20')
     args = ap.parse_args()
 
     STATE['span'] = args.span
+    STATE['trail'] = max(1, args.trail)
     if args.true:
         STATE['true'] = [float(v) for v in args.true.split(',')]
 
