@@ -40,11 +40,24 @@ WRAP  = 2 ** 40
 CNT_M = U * C # 4.69 mm
 BAUD  = 230400
 
-SN_MAP = {'760197764': 'RX1',
-          '760144486': 'RX2',
-          '760143773': 'RX3',
-          '760197326': 'RX4',
-         }
+SN_MAPS = {
+    # Mode 1: Raspberry Pi 5
+    1: {
+        '760226605': 'RX1',
+        '760226558': 'RX2',
+        '760225121': 'RX3',
+        '760226526': 'RX4',
+    },
+
+    # Mode 2: Raspberry Pi 4
+    2: {
+        '760197764': 'RX1',
+        '760144486': 'RX2',
+        '760143773': 'RX3',
+        '760197326': 'RX4',
+    },
+}
+
 ANCHORS = {'RX1': (0.00, 0.00),
            'RX2': (0.00, -0.45),
            'RX3': (-0.50, -0.45),    
@@ -778,6 +791,13 @@ def main():
     ap.add_argument('--quiet',  action='store_true',             help='좌표 줄 출력 생략')
     ap.add_argument('--replay',                                  help='저장된 CSV 재계산')
     #---[1-2]: 입력을 해석하고 타입 변환 및 기본값 적용
+    ap.add_argument(
+        '--mode',
+        type=int,
+        choices=[1, 2],
+        default=2,
+        help='1=Pi5, 2=Pi4 (default: 2)'
+    )
     args = ap.parse_args()
     #---[1-3]: --replay로 CSV 경로를 지정하면 재계산 후 main() 종료
     if args.replay:
@@ -813,7 +833,9 @@ def main():
     tr   = Tracker(args.k, args.delta)
     stop = threading.Event()
     #---[3-2]: 앵커마다 reader 스레드 시작
-    for sn, name in SN_MAP.items():
+    selected_map = SN_MAPS[args.mode]
+    print(f'RX MODE {args.mode}: Raspberry Pi {5 if args.mode == 1 else 4}')
+    for sn, name in selected_map.items():
         threading.Thread(target = reader,
                          args   = (sn, name, tr, stop),
                          daemon = True).start()
