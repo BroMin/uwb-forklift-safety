@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""DWM3001CDK: 장치 검색·선택 → 변경 확인 → 임시 SDK 빌드 → SWD 기록.
+
+실행 예:
+    python3 firmware/update_firmware.py
+
+SDK 절대경로는 아래 DIRECTORY_SDK에 직접 적는다.
+firmware 안의 파일은 자동 탐색해 SDK 상대경로대로 반영한다.
+업데이트 스크립트 자체와 가상환경·캐시는 복사하지 않는다.
+검색된 장치를 선택하고 경로·변경 파일을 확인한 뒤 Y/N으로 진행 여부를 정한다.
+SDK 원본은 읽기만 하고, 원본 전체를 프로젝트 data 아래에 준비해 사용한다.
+임시 복사본과 빌드 결과는 성공·오류·Ctrl+C 종료 시 함께 삭제한다.
+강제 프로세스 종료나 전원 차단 시에는 Python 정리 코드가 실행될 수 없다.
+역할 저장, SYNCM 설정, 재부팅 후 통신/측위 확인은 별도로 진행한다.
+Python 3.9 이상과 CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요하다.
+"""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from typing import NamedTuple, Optional
+
+
+# 사용할 원본 SDK의 루트 폴더 또는 ZIP 절대경로를 이 줄에 직접 입력한다.
+DIRECTORY_SDK = Path(r"X:\AICONS\Projects\Forklift\DW3_QM33_SDK_1.1.1\SDK\Firmware\DW3_QM33_SDK_1.1.1.zip")
+
+DIRECTORY_SOURCE = Path(__file__).resolve().parent
+DIRECTORY_DATA   = DIRECTORY_SOURCE.parent / "data"
+DIRECTORY_TARGET = Path("Projects/FreeRTOS/CLI/DWM3001CDK")
+BUILD_TYPE       = "Debug"
+BUILD_JOBS       = 4
+DEVICE           = "nrf52833_xxaa"
+FIRMWARE_HEX     = "DWM3001CDK-CLI-FreeRTOS.hex"
+
+# 원본의 이전 빌드 결과와 개발 환경은 임시 SDK에 가져오지 않는다.
+SDK_IGNORED_NAMES = {"BuildOutput", ".git", ".venv", "__pycache__"}
+
+
+class UpdateError(RuntimeError):
+    """업데이트를 중단해야 하는 오류."""
+
+
+class FirmwareFile(NamedTuple):
+    source: Path
+    relative: Path
+    content: bytes
+    original: Optional[bytes]
+
+
+def run_command(command, *, cwd=None, capture=False, timeout=None):
+    """외부 도구를 shell 없이 실행하고 실패하면 다음 단계를 중단한다."""
+    display = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+    print(f"$ {display}", flush=True)
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if capture and result.stdout:
+        print(result.stdout.rstrip(), flush=True)
+    if result.returncode:
+        raise UpdateError(f"외부 도구 실패 (종료 코드 {result.returncode}): {command[0]}")
+    return result.stdout or ""
+
+
+def find_tool(*names):
+    """PATH 또는 지정한 실행 파일 경로를 확인한다."""
+    for name in names:
+        executable = shutil.which(name)
+        if executable:
+            return executable
+    raise UpdateError(f"실행 파일을 찾을 수 없습니다: {', '.join(names)}")
+
+
+def run_jlink(executable, commands, *, serial=None):
+    """검색은 SWD 접속 없이, 기록은 일련번호를 지정해 실행한다."""
+    with tempfile.TemporaryDirectory(prefix="forklift-jlink-") as temporary:
+        script = Path(temporary) / "commands.jlink"
+        script.write_text("\n".join(commands) + "\n", encoding="utf-8")
+        command = [executable, "-NoGui", "1", "-ExitOnError", "1"]
+        if serial is not None:
+            if not re.fullmatch(r"[0-9]+", serial):
+                raise UpdateError(f"잘못된 J-Link 일련번호: {serial}")
+            command += [
+                "-USB", serial, "-Device", DEVICE, "-If", "SWD",
+                "-Speed", "4000", "-AutoConnect", "1",
+            ]
+        else:
+            command += ["-AutoConnect", "0"]
+        command += ["-CommandFile", str(script)]
+        output = run_command(command, capture=True, timeout=180 if serial else 30)
+    # 일부 Commander 버전은 명령 오류를 출력하면서도 0을 반환할 수 있다.
+    if re.search(
+        r"(?im)^\s*(?:J-Link>\s*)?(?:ERROR\s*:|Unknown command|Cannot (?:connect|open|find)|"
+        r"Could not (?:connect|open|find)|Failed to|Error (?:while|opening|writing))",
+        output,
+    ):
+        raise UpdateError("J-Link 오류가 출력됐습니다. 위 출력을 확인하세요.")
+    return output
+
+
+#[1]: Target Boards Scanning & Selection
+def parse_boards(output):
+    """ShowEmuList 출력에서 일련번호와 설명을 추출한다.
+
+    한 줄의 'Serial number: ...' 또는 여러 줄의 'S/N: ...' 형식을 처리한다.
+    USB에서 발견한 J-Link 목록이며 SWD 대상 칩의 접속 성공을 뜻하지는 않는다.
+    """
+    boards = {}
+    for line in output.splitlines():
+        match = re.search(
+            r"\b(?:Serial(?:\s*(?:number|no\.?))?|S/N)\s*[:=]\s*([0-9]+)\b",
+            line, re.IGNORECASE,
+        )
+        if match:
+            boards.setdefault(match.group(1), line.strip())
+    return boards
+
+
+def scan_boards(executable):
+    boards = parse_boards(run_jlink(executable, ["ShowEmuList USB", "exit"]))
+    if not boards:
+        raise UpdateError(
+            "검색 결과에서 J-Link 일련번호를 찾지 못했습니다. "
+            "J9 연결/권한과 위 Commander 출력(ShowEmuList 지원 여부)을 확인하세요."
+        )
+    print("\n검색된 J-Link:")
+    for index, (serial, description) in enumerate(boards.items(), 1):
+        print(f"  {index}. SN={serial}  {description}")
+    return boards
+
+
+def select_boards(boards, requested=None):
+    """명시한 SN 또는 사용자가 고른 번호만 업데이트 대상으로 선택한다."""
+    if requested:
+        selected = list(dict.fromkeys(requested))
+        missing = [serial for serial in selected if serial not in boards]
+        if missing:
+            raise UpdateError("검색되지 않은 일련번호: " + ", ".join(missing))
+        return selected
+    answer = input(f"업데이트할 보드 번호 (1~{len(boards)} / 전체: all / 취소: q): ").strip()
+    if answer.lower() == "q":
+        return []
+    if answer.lower() == "all":
+        return list(boards)
+    tokens = re.split(r"[,\s]+", answer)
+    if not answer or not all(token.isdigit() for token in tokens):
+        raise UpdateError("보드 번호 또는 all을 입력하세요. 여러 번호는 쉼표로 구분할 수 있습니다.")
+    serials = list(boards)
+    indices = list(dict.fromkeys(int(token) for token in tokens))
+    if any(index < 1 or index > len(serials) for index in indices):
+        raise UpdateError("검색 목록에 없는 보드 번호입니다.")
+    return [serials[index - 1] for index in indices]
+
+
+#[2]: Firmware Files & SDK Build
+def is_link(path):
+    """심볼릭 링크와 Windows junction을 포함한 재분석 지점을 확인한다."""
+    if path.is_symlink():
+        return True
+    try:
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def sdk_path(sdk, relative):
+    relative = Path(relative)
+    if relative.is_absolute() or ".." in relative.parts or relative == Path("."):
+        raise UpdateError(f"SDK 내부 상대경로가 아닙니다: {relative}")
+    path = sdk / relative
+    if not path.resolve().is_relative_to(sdk) or is_link(path):
+        raise UpdateError(f"SDK 외부 경로 또는 링크는 복사하지 않습니다: {path}")
+    return path
+
+
+class SDKSource:
+    """원본 폴더 또는 ZIP을 읽기 전용으로 열어 같은 SDK 경로로 접근한다."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.archive = None
+        self.members = {}
+        self.directories = []
+
+    @staticmethod
+    def relative_path(value):
+        relative = Path(value)
+        if relative.anchor or ".." in relative.parts or relative == Path("."):
+            raise UpdateError(f"잘못된 SDK 상대경로입니다: {value}")
+        return relative
+
+    def __enter__(self):
+        if self.path.is_dir():
+            return self
+        if not self.path.is_file() or not zipfile.is_zipfile(self.path):
+            raise UpdateError(f"SDK 루트 폴더 또는 ZIP 파일이 아닙니다: {self.path}")
+        self.archive = zipfile.ZipFile(self.path)
+        try:
+            seen = set()
+            for info in self.archive.infolist():
+                relative = self.relative_path(info.filename)
+                if relative in seen or stat.S_ISLNK(info.external_attr >> 16):
+                    raise UpdateError(f"SDK ZIP에 중복 경로나 링크가 있습니다: {info.filename}")
+                seen.add(relative)
+                if info.is_dir():
+                    self.directories.append(relative)
+                else:
+                    self.members[relative] = info
+        except BaseException:
+            self.archive.close()
+            raise
+        return self
+
+    def __exit__(self, *args):
+        if self.archive is not None:
+            self.archive.close()
+
+    def read_file(self, relative):
+        relative = self.relative_path(relative)
+        if self.archive is not None:
+            if relative in self.directories:
+                raise UpdateError(f"SDK 대상 경로가 파일이 아닙니다: {relative}")
+            info = self.members.get(relative)
+            return self.archive.read(info) if info is not None else None
+        source = sdk_path(self.path, relative)
+        if source.exists() and not source.is_file():
+            raise UpdateError(f"SDK 대상 경로가 파일이 아닙니다: {source}")
+        return source.read_bytes() if source.is_file() else None
+
+
+def discover_firmware():
+    """firmware 전체에서 SDK에 반영할 일반 파일을 찾는다."""
+    files = []
+    source_root = DIRECTORY_SOURCE.resolve()
+
+    def scan_error(error):
+        raise error
+
+    for directory, subdirectories, filenames in os.walk(source_root, onerror=scan_error):
+        subdirectories[:] = sorted(name for name in subdirectories if name not in SDK_IGNORED_NAMES)
+        for entry in subdirectories + filenames:
+            path = Path(directory) / entry
+            if is_link(path):
+                raise UpdateError(f"펌웨어 폴더의 링크는 복사하지 않습니다: {path}")
+        for filename in filenames:
+            source = Path(directory) / filename
+            if source == source_root / Path(__file__).name or filename in SDK_IGNORED_NAMES:
+                continue
+            if not source.is_file():
+                raise UpdateError(f"일반 파일이 아닌 펌웨어 경로입니다: {source}")
+            files.append(source)
+    if not files:
+        raise UpdateError("firmware에 SDK로 복사할 파일이 없습니다.")
+    return sorted(files)
+
+
+def prepare_files(sdk):
+    """복사 범위를 확인하고 승인 화면에 표시할 펌웨어 내용을 고정한다."""
+    required = [
+        DIRECTORY_TARGET / "CMakeLists.txt",
+        Path("Projects/Common/cmakefiles/arm-none-eabi-gcc.cmake"),
+        Path("Projects/FreeRTOS/CLI/Common/cmakefiles/CLI-FreeRTOS.cmake"),
+    ]
+    files = []
+    with SDKSource(sdk) as original:
+        for relative in required:
+            if original.read_file(relative) is None:
+                raise UpdateError(f"SDK 파일이 없습니다: {relative} (원본: {sdk})")
+        for source in discover_firmware():
+            target_relative = source.relative_to(DIRECTORY_SOURCE.resolve())
+            if not source.resolve().is_relative_to(DIRECTORY_SOURCE.resolve()):
+                raise UpdateError(f"지정 폴더 밖을 가리키는 파일입니다: {source}")
+            files.append(FirmwareFile(source, target_relative, source.read_bytes(), original.read_file(target_relative)))
+    return files
+
+
+def show_plan(sdk, files, selected):
+    print("\n업데이트 대상 SN: " + ", ".join(selected))
+    print(f"SDK 절대경로 (원본, 읽기 전용): {sdk}")
+    print("\nfirmware 파일의 상대경로 (SDK 루트 기준):")
+    for entry in files:
+        status = "추가" if entry.original is None else "변경" if entry.content != entry.original else "동일"
+        source_relative = entry.source.relative_to(DIRECTORY_SOURCE.resolve()).as_posix()
+        print(f"  [{status}] {source_relative} → {entry.relative.as_posix()}")
+    changed = [entry for entry in files if entry.content != entry.original]
+    print(f"\n원본 SDK와 내용이 다른 펌웨어 파일: {len(changed)}개")
+    for entry in changed:
+        print(f"  - {entry.source.relative_to(DIRECTORY_SOURCE.resolve()).as_posix()}")
+    print("\n원본 SDK 전체를 임시 폴더에 준비합니다. (이전 빌드 결과·가상환경·캐시 제외)")
+    print(f"임시 작업 위치: {DIRECTORY_DATA / 'firmware-update-*'}")
+    print("임시 SDK와 빌드 결과는 업데이트 종료 시 삭제합니다.")
+
+
+def copy_sdk(sdk, staging):
+    """SDK 원본 전체를 복사하거나 ZIP을 임시 폴더 안에만 푼다."""
+    def ignore(directory, names):
+        ignored = []
+        for name in names:
+            path = Path(directory) / name
+            if name in SDK_IGNORED_NAMES:
+                ignored.append(name)
+            elif is_link(path):
+                raise UpdateError(f"SDK의 링크는 복사하지 않습니다: {path}")
+        return ignored
+
+    print(f"원본 SDK 준비 중: {sdk}", flush=True)
+    with SDKSource(sdk) as original:
+        if original.archive is None:
+            shutil.copytree(sdk, staging, ignore=ignore, dirs_exist_ok=True)
+        else:
+            for relative in original.directories:
+                if not any(part in SDK_IGNORED_NAMES for part in relative.parts):
+                    sdk_path(staging, relative).mkdir(parents=True, exist_ok=True)
+            for relative, info in original.members.items():
+                if any(part in SDK_IGNORED_NAMES for part in relative.parts):
+                    continue
+                destination = sdk_path(staging, relative)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with original.archive.open(info) as source, destination.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+
+
+def remove_temporary_sdk(staging, data):
+    """전용 임시 폴더만 삭제하고 Windows의 일시적인 파일 잠금은 재시도한다."""
+    if is_link(staging):
+        raise UpdateError(f"삭제할 수 없는 임시 SDK 링크입니다: {staging}")
+    staging, data = staging.resolve(), data.resolve()
+    if staging.parent != data or not staging.name.startswith("firmware-update-") or is_link(staging):
+        raise UpdateError(f"삭제할 수 없는 임시 SDK 경로입니다: {staging}")
+
+    def remove_readonly(function, filename, error):
+        if not isinstance(error[1], PermissionError):
+            raise error[1]
+        Path(filename).chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+        function(filename)
+
+    for attempt in range(20):
+        if not staging.exists():
+            return
+        try:
+            shutil.rmtree(staging, onerror=remove_readonly)
+            return
+        except OSError as error:
+            if attempt == 19:
+                raise UpdateError(f"임시 SDK 삭제 실패: {staging}. {error}") from error
+            if attempt == 0:
+                print("임시 SDK 파일 잠금 해제를 기다린 뒤 삭제를 재시도합니다.", flush=True)
+            time.sleep(0.5)
+
+
+@contextmanager
+def temporary_sdk(sdk, files):
+    """빌드·기록 전체를 감싸서 복사 실패나 Ctrl+C에도 임시 폴더를 정리한다."""
+    data = DIRECTORY_DATA
+    if data.resolve().is_relative_to(sdk) or (data.exists() and is_link(data)):
+        raise UpdateError(f"임시 폴더는 원본 SDK 밖의 프로젝트 data에 있어야 합니다: {data}")
+    data.mkdir(parents=True, exist_ok=True)
+    data = data.resolve()
+    staging = Path(tempfile.mkdtemp(prefix="firmware-update-", dir=data)).resolve()
+    try:
+        if staging.parent != data:
+            raise UpdateError(f"잘못된 임시 작업 경로입니다: {staging}")
+        print(f"\n임시 SDK 생성: {staging}", flush=True)
+        copy_sdk(sdk, staging)
+        for entry in files:
+            destination = staging / entry.relative
+            original = destination.read_bytes() if destination.is_file() else None
+            if original != entry.original:
+                raise UpdateError(f"확인 이후 SDK 파일이 변경됐습니다. 다시 실행하세요: {entry.relative}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                destination.chmod(destination.stat().st_mode | stat.S_IWRITE)
+            destination.write_bytes(entry.content)
+            print(f"펌웨어 반영: {entry.relative.as_posix()}")
+        yield staging
+    finally:
+        remove_temporary_sdk(staging, data)
+        print("임시 SDK와 빌드 결과를 삭제했습니다.", flush=True)
+
+
+def build_directory(sdk):
+    # 매번 새 임시 SDK 안에서 빌드하므로 원본 캐시나 다른 OS의 캐시를 재사용하지 않는다.
+    return sdk / "BuildOutput" / "firmware_update" / BUILD_TYPE
+
+
+def build_commands(sdk, cmake="cmake", make=None, jobs=4):
+    target = sdk / DIRECTORY_TARGET
+    build = build_directory(sdk)
+    common = sdk / "Projects/Common/cmakefiles"
+    generator = "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"
+    configure = [
+        cmake, "-S", str(target), "-B", str(build), "-G", generator,
+        f"-DCMAKE_TOOLCHAIN_FILE={(common / 'arm-none-eabi-gcc.cmake').as_posix()}",
+        f"-DMY_TARGET_SCRIPT={(target / 'project_CLI.cmake').as_posix()}",
+        f"-DPROJECT_BASE={sdk.as_posix()}",
+        f"-DCOMMON_PATH={common.as_posix()}",
+        f"-DPROJECT_COMMON={(sdk / 'Projects/FreeRTOS/CLI/Common').as_posix()}",
+        "-DLIBS_PATH=Libs", f"-DCMAKE_BUILD_TYPE={BUILD_TYPE}",
+    ]
+    if make:
+        configure.append(f"-DCMAKE_MAKE_PROGRAM={Path(make).as_posix()}")
+    compile_command = [
+        cmake, "--build", str(build), "--clean-first", "--parallel", str(jobs),
+    ]
+    return configure, compile_command
+
+
+def check_build_tools():
+    cmake = find_tool("cmake")
+    make = find_tool("mingw32-make") if os.name == "nt" else find_tool("make", "gmake")
+    prefix = os.environ.get("TOOLCHAIN_PREFIX", "arm-none-eabi-")
+    for suffix in ("gcc", "g++", "objcopy", "size"):
+        find_tool(prefix + suffix)
+    return cmake, make
+
+
+def build_sdk(sdk, cmake, make, jobs):
+    for command in build_commands(sdk, cmake, make, jobs):
+        run_command(command, cwd=sdk / DIRECTORY_TARGET)
+    hex_file = build_directory(sdk) / FIRMWARE_HEX
+    if not hex_file.is_file() or not hex_file.stat().st_size:
+        raise UpdateError(f"빌드 결과 HEX가 없습니다: {hex_file}")
+    print(f"빌드 완료: {hex_file}")
+    return hex_file
+
+
+#[3]: Selected Boards Firmware Update
+def flash_boards(executable, serials, hex_file):
+    """선택한 보드를 차례대로 기록한다. 한 보드라도 실패하면 중단한다."""
+    filename = hex_file.as_posix()
+    if any(character in filename for character in ('"', '\n', '\r')):
+        raise UpdateError("J-Link 명령에 사용할 수 없는 HEX 경로입니다.")
+    completed = []
+    for serial in serials:
+        print(f"\n기록 시작: SN={serial}", flush=True)
+        try:
+            run_jlink(executable, [f'loadfile "{filename}"', "r", "g", "exit"], serial=serial)
+        except (UpdateError, OSError, subprocess.TimeoutExpired) as error:
+            done = ", ".join(completed) or "없음"
+            raise UpdateError(f"SN={serial} 기록 실패. 앞서 완료한 SN: {done}. {error}") from error
+        completed.append(serial)
+        print(f"기록 완료: SN={serial}", flush=True)
+
+
+def confirm_path(question):
+    """Y 또는 N을 명시적으로 입력할 때까지 확인한다."""
+    while True:
+        answer = input(question + " (Y/N): ").strip().upper()
+        if answer in ("Y", "N"):
+            return answer == "Y"
+        print("Y 또는 N을 입력하세요.")
+
+
+def main():
+    try:
+        print("장치 검색 중...", flush=True)
+        executable = find_tool("JLink.exe", "JLinkExe")
+        boards = scan_boards(executable)
+        selected = select_boards(boards)
+        if not selected:
+            print("취소했습니다.")
+            return 0
+
+        sdk = Path(DIRECTORY_SDK).expanduser()
+        if not sdk.is_absolute():
+            raise UpdateError("DIRECTORY_SDK에 SDK 절대경로를 적어주세요.")
+        sdk = sdk.resolve()
+        files = prepare_files(sdk)
+        show_plan(sdk, files, selected)
+        if not confirm_path("위 경로와 변경 파일을 확인했습니다. 빌드와 펌웨어 업데이트를 진행할까요?"):
+            print("취소했습니다.")
+            return 0
+        cmake, make = check_build_tools()
+        with temporary_sdk(sdk, files) as staging:
+            hex_file = build_sdk(staging, cmake, make, BUILD_JOBS)
+            # 빌드 중 분리된 보드가 있으면 어떤 보드도 기록하기 전에 중단한다.
+            connected = scan_boards(executable)
+            select_boards(connected, selected)
+            flash_boards(executable, selected, hex_file)
+        print("완료했습니다. 역할 저장과 재부팅 후 동작 확인은 별도로 진행하세요.")
+        return 0
+    except KeyboardInterrupt:
+        print("\n중단했습니다.", file=sys.stderr)
+        return 130
+    except (UpdateError, OSError, EOFError, subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
+        print(f"오류: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        print("실행 옵션 없이 실행하세요: python3 firmware/update_firmware.py", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(main())

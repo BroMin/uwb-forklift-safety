@@ -25,10 +25,10 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 |---|---|
 | `!README.md`, `!.gitignore` | 해당 이름의 파일. 경로 제한이 없으므로 접근 가능한 하위 폴더의 같은 이름도 허용한다. |
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
-| `!data/.gitkeep` | `data/.gitkeep`만 허용한다. 수집한 `.txt` 로그 등은 제외한다. |
+| `!data/**` | `data` 내부 파일을 허용한다. 아래의 펌웨어 임시 작업 폴더는 제외한다. |
+| `/data/firmware-update-*/` | 업데이트 스크립트가 만드는 임시 SDK와 빌드 결과를 제외한다. 성공·오류·Ctrl+C 종료 시 스크립트가 삭제한다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
-| `!firmware/*.c`, `!firmware/*.h` | `firmware` 바로 아래의 C 소스와 헤더 |
-| `!firmware/*.cmake`, `!firmware/CMakeLists.txt` | `firmware` 바로 아래의 CMake 설정 파일 |
+| `!firmware/**` | `firmware` 아래의 모든 파일. 하위 폴더 깊이와 파일 확장자에 제한이 없다. |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |
@@ -38,7 +38,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 
 `!archive/.gitkeep`도 `!archive/**`에 포함되므로 현재는 중복이지만, 동작에 문제는 없다.
 
-`!firmware/CMakeLists.txt`는 해당 경로에 파일이 생겼을 때의 허용 규칙이다. 현재 저장소에는 이 파일이 없고 실제 펌웨어 빌드의 `CMakeLists.txt`는 별도 SDK에 있다. 이 저장소의 `.gitignore`는 저장소 밖의 SDK 파일에는 적용되지 않는다.
+`firmware` 아래에는 SDK 루트 기준과 같은 상대경로로 소스와 빌드 설정 사본을 보관한다. 이름이 같은 `CMakeLists.txt`도 하위 폴더로 구분되며, 모두 `!firmware/**`에 포함된다. 업데이트 스크립트는 `firmware` 바로 아래에 둔다. 이 저장소의 `.gitignore`는 저장소 밖의 SDK 파일에는 적용되지 않는다.
 
 ## 3. 경로 범위와 규칙 순서
 
@@ -52,7 +52,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 
 같은 `.gitignore` 안에서는 나중에 일치하는 규칙이 앞선 규칙을 덮어쓴다. 다만 부모 폴더가 제외되어 있으면 그 안의 파일만 허용하는 규칙으로는 다시 포함할 수 없다. 폴더 접근도 허용되어 있는지 함께 확인해야 한다. [패턴 규칙](https://git-scm.com/docs/gitignore#_pattern_format)
 
-현재 `.venv/`, `.idea/`, `__pycache__/`는 기본적으로 제외한다. 하지만 그 뒤의 `!archive/**`가 `archive` 내부를 전부 허용하므로, `archive/__pycache__/cache.pyc`와 `archive/.venv/Lib/example.py`도 현재 규칙상 허용된다. `archive`에는 저장소에 남길 파일만 넣는다. 캐시 등을 모든 위치에서 계속 제외하려면 해당 제외 규칙을 넓은 허용 규칙보다 아래에 둔 뒤 다시 확인한다.
+현재 `.venv/`, `.idea/`, `__pycache__/`는 기본적으로 제외한다. 하지만 그 뒤의 `!archive/**`, `!data/**`, `!firmware/**`가 해당 폴더 내부를 다시 허용하므로, 그 안의 가상환경과 캐시 파일도 허용된다. `data`의 펌웨어 임시 작업 폴더에는 뒤에 오는 별도 제외 규칙이 적용된다.
 
 ## 4. 새로운 파일을 추가하는 절차
 
@@ -67,7 +67,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `tests/host/test_parser.py` | 허용 | `.gitignore` 수정 없이 추가 |
 | `archive/old/new.bin` | 허용 | `.gitignore` 수정 없이 추가 |
 | `host/helpers/parser.py` | 제외 | 해당 파일이나 하위 폴더의 Python 파일을 허용 |
-| `firmware/include/new.h` | 제외 | 해당 파일이나 하위 폴더의 헤더를 허용 |
+| `firmware/include/new.h` | 허용 | `firmware` 전체를 허용하므로 `.gitignore` 수정 없이 추가 |
 | `tests/firmware/test_listener.c` | 제외 | 현재는 Python만 허용하므로 C 테스트를 별도로 허용 |
 | `tests/new_runner.py` | 제외 | `tests` 루트는 지정한 실행 파일만 허용하므로 별도 허용 |
 | `docs/setup/guide.md` | 제외 | `docs` 하위 폴더의 문서를 별도로 허용 |
@@ -106,7 +106,6 @@ git ls-files -- host/new_tool.py
 세 규칙을 모두 추가할 필요는 없다. 특정 파일만 관리할 것인지, 같은 종류의 파일을 계속 추가할 것인지에 따라 범위를 정한다. 다른 폴더도 같은 방식으로 지정한다.
 
 ```gitignore
-!firmware/include/*.h
 !tests/firmware/*.c
 !docs/setup/*.md
 ```
