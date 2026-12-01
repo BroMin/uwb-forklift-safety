@@ -222,6 +222,21 @@ class InteractiveMenuTests(unittest.TestCase):
         self.assertTrue(output.getvalue().startswith("\x1b[?1049h"))
         self.assertTrue(output.getvalue().endswith("\x1b[?1049l"))
 
+    def test_action_prompt_distinguishes_action_numbers_from_device_numbers(self):
+        boards = [diagnose.Result(f"COM{index}", app="NONE") for index in range(1, 6)]
+        output = io.StringIO()
+        with (patch.object(diagnose, "scan_modules", return_value=boards),
+              patch.object(diagnose, "set_mode") as set_mode,
+              patch("builtins.input", side_effect=["5", "1", "5", "3", "q"]) as prompt,
+              redirect_stdout(output)):
+            self.assertEqual(diagnose.interactive_menu(self.serial, self.list_ports, self.args), 0)
+
+        self.assertIn("작업 번호 [1/2]", prompt.call_args_list[0].args[0])
+        self.assertIn("장치 번호 또는 all", prompt.call_args_list[2].args[0])
+        self.assertIn("모드 번호 [1~4]", prompt.call_args_list[3].args[0])
+        self.assertIn("장치 번호는 모드 변경에서 선택합니다.", output.getvalue())
+        set_mode.assert_called_once_with(self.serial, boards[4], diagnose.MODE_CHOICES["3"], self.args)
+
     def test_cancelling_either_selection_returns_to_menu_without_rescan(self):
         board = diagnose.Result("COM3", app="NONE")
         output = io.StringIO()

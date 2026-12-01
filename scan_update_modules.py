@@ -276,7 +276,7 @@ def set_mode(serial, module, mode, args):
                     raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
 
 
-def prompt_choice(prompt, choices):
+def prompt_choice(prompt, choices, *, invalid_message="목록에 있는 번호를 입력하세요."):
     while True:
         try:
             answer = input(prompt).strip().lower()
@@ -287,7 +287,7 @@ def prompt_choice(prompt, choices):
             return ""
         if answer in choices:
             return answer
-        print("목록에 있는 번호를 입력하세요.")
+        print(invalid_message)
 
 
 def observe_tag_blinks(serial, list_ports, results, args, target_port):
@@ -317,7 +317,7 @@ def configure_modules(serial, list_ports, results, args, *, report=print, redraw
     if not modules:
         report("선택할 모듈이 없습니다.")
         return 1
-    target = prompt_choice("\n전환할 모듈 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
+    target = prompt_choice("\n장치 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
     if not target:
         return 0
     if target == "all":
@@ -334,7 +334,7 @@ def configure_modules(serial, list_ports, results, args, *, report=print, redraw
         print(f"\n전환 대상 {selection}")
     for index, mode in MODE_CHOICES.items():
         print(f"  {index}. {mode_label(*mode)}")
-    choice = prompt_choice("전환할 모드 번호 (Enter로 돌아가기) > ", MODE_CHOICES)
+    choice = prompt_choice("모드 번호 [1~4] (Enter로 돌아가기) > ", MODE_CHOICES)
     if not choice:
         return 0
 
@@ -436,6 +436,7 @@ def interactive_menu(serial, list_ports, args):
         def show_results():
             if can_redraw:
                 print("\x1b[2J\x1b[H", end="")
+            print("장치 목록")
             print_scan(results, args.baud)
 
         def rescan():
@@ -449,10 +450,13 @@ def interactive_menu(serial, list_ports, args):
             show_results()
             for message in messages:
                 print(message)
-            print("\n무엇을 하시겠어요?")
-            print("  1. 모드 변경")
+            print("\n작업 메뉴 · 무엇을 하시겠어요?")
+            print("  1. 모드 변경 (다음 화면에서 장치 번호 선택)")
             print("  2. 다시 스캔")
-            action = prompt_choice("작업 선택 (Enter 또는 q로 종료) > ", ("1", "2"))
+            action = prompt_choice(
+                "작업 번호 [1/2] (Enter 또는 q로 종료) > ", ("1", "2"),
+                invalid_message="작업 번호 1 또는 2를 입력하세요. 장치 번호는 모드 변경에서 선택합니다.",
+            )
             if not action:
                 return int(change_failed or scan_failed(results))
 
