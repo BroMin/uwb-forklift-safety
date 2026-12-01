@@ -16,6 +16,7 @@ from time import monotonic, sleep
 
 
 BAUD = 230400
+TAG_MAC = 0x0002
 IDLE_APPS = ("NONE", "IDLE")
 MODE_CHOICES = {
     "1": ("LISTENER", False),
@@ -40,6 +41,7 @@ class Traffic:
     tx: int = 0
     tx_timeouts: int = 0
     malformed: int = 0
+    tag_sequences: set[int] = field(default_factory=set)
 
 
 class SerialReader:
@@ -77,6 +79,8 @@ class SerialReader:
                         and frame[3:7] == b"\x26\x00\xff\xff"):
                     source = int.from_bytes(frame[7:9], "little")
                 self.traffic.rx[source] += 1
+                if source == TAG_MAC and len(frame) >= 21:
+                    self.traffic.tag_sequences.add(frame[2])
             else:
                 self.traffic.malformed += 1
             return
@@ -200,7 +204,7 @@ def is_operating(result, tag_observed):
     if result.app == "LISTENER":
         if result.sync_master is True:
             return traffic.tx > 0
-        return result.sync_master is False and bool(traffic.rx[1] or traffic.rx[2])
+        return result.sync_master is False and bool(traffic.rx[1] or traffic.rx[TAG_MAC])
     return result.app == "SIMPLETX" and tag_observed
 
 
@@ -219,6 +223,10 @@ class ModeChangeError(Exception):
     pass
 
 
+class SimpleTxStatusTimeout(ModeChangeError):
+    pass
+
+
 def switch_app(reader, command, expected_apps, timeout):
     reader.send(command)
     deadline = monotonic() + max(3.0, timeout)
@@ -231,7 +239,8 @@ def switch_app(reader, command, expected_apps, timeout):
             if last_app in expected_apps:
                 return
     detail = f"마지막 모드 {mode_label(last_app)}" if last_app else "STAT 응답 없음"
-    raise ModeChangeError(f"{command.decode('ascii')} 후 전환 확인 실패 ({detail})")
+    error_type = SimpleTxStatusTimeout if command == b"SIMPLETX" and not last_app else ModeChangeError
+    raise error_type(f"{command.decode('ascii')} 후 전환 확인 실패 ({detail})")
 
 
 def set_mode(serial, module, mode, args):
@@ -276,6 +285,26 @@ def prompt_choice(prompt, choices):
         print("목록에 있는 번호를 입력하세요.")
 
 
+def observe_tag_blinks(serial, list_ports, results, args, target_port):
+    current_serials = {port.device: port.serial_number for port in list_ports.comports()}
+    for anchor in results:
+        if anchor.port == target_port or anchor.app != "LISTENER" or anchor.problem:
+            continue
+        if anchor.serial_number and current_serials.get(anchor.port) != anchor.serial_number:
+            continue
+        try:
+            with open_reader(serial, anchor.port, args) as reader:
+                reader.connection.reset_input_buffer()
+                deadline = monotonic() + args.seconds
+                while monotonic() < deadline:
+                    reader.read()
+                    if len(reader.traffic.tag_sequences) >= 2:
+                        return anchor.port
+        except (serial.SerialException, OSError):
+            continue
+    return None
+
+
 def configure_modules(serial, list_ports, results, args):
     modules = {str(i): result for i, result in enumerate(results, 1) if result.app and not result.problem}
     if not modules:
@@ -293,6 +322,11 @@ def configure_modules(serial, list_ports, results, args):
 
     mode = MODE_CHOICES[choice]
     selected = modules.items() if target == "all" else [(target, modules[target])]
+    # The RF address is shared by all project tags. Only use new Blink reports as
+    # a fallback after starting one board when the initial scan saw no other tag.
+    can_check_blinks = len(selected) == 1 and not any(
+        result.app == "SIMPLETX" or result.traffic.rx[TAG_MAC] for result in results
+    )
     failed = False
     for index, module in selected:
         label = f"[{index}] {module.port}"
@@ -303,6 +337,15 @@ def configure_modules(serial, list_ports, results, args):
             ):
                 raise ModeChangeError("USB 일련번호가 변경됐거나 장치가 분리됐습니다.")
             set_mode(serial, module, mode, args)
+        except SimpleTxStatusTimeout as error:
+            anchor = None
+            if can_check_blinks:
+                anchor = observe_tag_blinks(serial, list_ports, results, args, module.port)
+            if anchor:
+                print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+            else:
+                print(f"{label} | 전환 실패: {error}")
+                failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
             print(f"{label} | 전환 실패: {error}")
             failed = True
@@ -350,7 +393,7 @@ def main():
         results = [job.result() for job in jobs]
     # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
     tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
-        result.app == "LISTENER" and not result.problem and result.traffic.rx[2] for result in results
+        result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
     )
     for index, result in enumerate(results, 1):
         print_result(index, result, tag_observed)
