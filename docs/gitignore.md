@@ -28,7 +28,8 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!data/**` | `data` 내부 파일을 허용한다. 아래의 펌웨어 임시 작업 폴더는 제외한다. |
 | `/data/firmware-update-*/` | 업데이트 스크립트가 만드는 임시 SDK와 빌드 결과를 제외한다. 성공·오류·Ctrl+C 종료 시 스크립트가 삭제한다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
-| `!firmware/**` | `firmware` 아래의 모든 파일. 하위 폴더 깊이와 파일 확장자에 제한이 없다. |
+| `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
+| `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |

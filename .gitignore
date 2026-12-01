@@ -19,6 +19,7 @@ __pycache__/
 !docs/*.md
 
 !firmware/**
+/firmware/update_firmware.json
 
 !host/*.py
 

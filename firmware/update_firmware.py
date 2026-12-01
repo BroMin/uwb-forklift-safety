@@ -4,7 +4,8 @@
 실행 예:
     python3 firmware/update_firmware.py
 
-SDK 절대경로는 아래 DIRECTORY_SDK에 직접 적는다.
+설정은 같은 폴더의 update_firmware.json에서 읽는다.
+설정 파일이 없으면 아래 기본값으로 생성한다.
 firmware 안의 파일은 자동 탐색해 SDK 상대경로대로 반영한다.
 업데이트 스크립트 자체와 가상환경·캐시는 복사하지 않는다.
 검색된 장치를 선택하고 경로·변경 파일을 확인한 뒤 Y/N으로 진행 여부를 정한다.
@@ -16,6 +17,7 @@ Python 3.9 이상과 CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요
 """
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -30,7 +32,7 @@ import zipfile
 from typing import NamedTuple, Optional
 
 
-# 사용할 원본 SDK의 루트 폴더 또는 ZIP 절대경로를 이 줄에 직접 입력한다.
+# JSON 설정 파일을 처음 생성할 때 사용하는 기본값.
 DIRECTORY_SDK = Path(r"X:\AICONS\Projects\Forklift\DW3_QM33_SDK_1.1.1\SDK\Firmware\DW3_QM33_SDK_1.1.1.zip")
 
 DIRECTORY_SOURCE = Path(__file__).resolve().parent
@@ -47,6 +49,58 @@ SDK_IGNORED_NAMES = {"BuildOutput", ".git", ".venv", "__pycache__"}
 
 class UpdateError(RuntimeError):
     """업데이트를 중단해야 하는 오류."""
+
+
+def load_settings():
+    """기본 설정 JSON을 생성하거나 기존 기기별 설정을 읽어 적용한다."""
+    global DIRECTORY_SDK, DIRECTORY_TARGET, BUILD_TYPE, BUILD_JOBS, DEVICE, FIRMWARE_HEX
+    settings = {
+        "DIRECTORY_SDK": str(DIRECTORY_SDK),
+        "DIRECTORY_TARGET": DIRECTORY_TARGET.as_posix(),
+        "BUILD_TYPE": BUILD_TYPE,
+        "BUILD_JOBS": BUILD_JOBS,
+        "DEVICE": DEVICE,
+        "FIRMWARE_HEX": FIRMWARE_HEX,
+    }
+    config = DIRECTORY_SOURCE / "update_firmware.json"
+    if not config.exists():
+        try:
+            with config.open("x", encoding="utf-8") as stream:
+                json.dump(settings, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            print(f"기본 설정 파일 생성: {config}", flush=True)
+        except FileExistsError:
+            pass
+    try:
+        with config.open(encoding="utf-8-sig") as stream:
+            saved = json.load(stream)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise UpdateError(f"설정 JSON을 읽을 수 없습니다: {config}. {error}") from error
+    if not isinstance(saved, dict):
+        raise UpdateError(f"설정 JSON은 객체 형식이어야 합니다: {config}")
+    unknown = saved.keys() - settings.keys()
+    if unknown:
+        raise UpdateError("알 수 없는 설정 항목: " + ", ".join(sorted(unknown)))
+    settings.update(saved)
+    for key in ("DIRECTORY_SDK", "DIRECTORY_TARGET", "BUILD_TYPE", "DEVICE", "FIRMWARE_HEX"):
+        if not isinstance(settings[key], str) or not settings[key].strip():
+            raise UpdateError(f"{key} 설정은 비어 있지 않은 문자열이어야 합니다: {config}")
+    if type(settings["BUILD_JOBS"]) is not int or settings["BUILD_JOBS"] < 1:
+        raise UpdateError(f"BUILD_JOBS는 1 이상의 정수여야 합니다: {config}")
+    target = Path(settings["DIRECTORY_TARGET"])
+    if target.anchor or ".." in target.parts or target == Path("."):
+        raise UpdateError(f"DIRECTORY_TARGET은 SDK 내부 상대경로여야 합니다: {config}")
+    for key in ("BUILD_TYPE", "FIRMWARE_HEX"):
+        value = settings[key]
+        if Path(value).name != value or value in (".", ".."):
+            raise UpdateError(f"{key}에는 폴더 경로를 넣을 수 없습니다: {config}")
+    DIRECTORY_SDK = Path(settings["DIRECTORY_SDK"])
+    DIRECTORY_TARGET = target
+    BUILD_TYPE = settings["BUILD_TYPE"]
+    BUILD_JOBS = settings["BUILD_JOBS"]
+    DEVICE = settings["DEVICE"]
+    FIRMWARE_HEX = settings["FIRMWARE_HEX"]
+    print(f"설정 파일 사용: {config}", flush=True)
 
 
 class FirmwareFile(NamedTuple):
@@ -261,7 +315,7 @@ def discover_firmware():
                 raise UpdateError(f"펌웨어 폴더의 링크는 복사하지 않습니다: {path}")
         for filename in filenames:
             source = Path(directory) / filename
-            if source == source_root / Path(__file__).name or filename in SDK_IGNORED_NAMES:
+            if source in (source_root / Path(__file__).name, source_root / "update_firmware.json") or filename in SDK_IGNORED_NAMES:
                 continue
             if not source.is_file():
                 raise UpdateError(f"일반 파일이 아닌 펌웨어 경로입니다: {source}")
@@ -553,6 +607,7 @@ def confirm_path(question):
 def main():
     try:
         print("장치 검색 중...", flush=True)
+        load_settings()
         executable = find_tool("JLink.exe", "JLinkExe")
         boards = scan_boards(executable)
         selected = select_boards(boards)
@@ -562,7 +617,7 @@ def main():
 
         sdk = Path(DIRECTORY_SDK).expanduser()
         if not sdk.is_absolute():
-            raise UpdateError("DIRECTORY_SDK에 SDK 절대경로를 적어주세요.")
+            raise UpdateError("update_firmware.json의 DIRECTORY_SDK에 SDK 절대경로를 적어주세요.")
         sdk = sdk.resolve()
         files = prepare_files(sdk)
         show_plan(sdk, files, selected)

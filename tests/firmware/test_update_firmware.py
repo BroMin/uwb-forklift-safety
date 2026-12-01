@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import stat
 import subprocess
@@ -132,6 +133,53 @@ class UpdateFirmwareTests(unittest.TestCase):
         )
         self.assertEqual(list(updater.parse_boards(output)), ["760197764", "760144486"])
         self.assertEqual(updater.parse_boards("Version: 812\nUSB address: 123\n"), {})
+
+    def test_missing_json_is_created_from_current_source_defaults(self):
+        config = self.source / "update_firmware.json"
+        self.assertFalse(config.exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            updater.load_settings()
+        settings = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(settings, {
+            "DIRECTORY_SDK": str(self.sdk),
+            "DIRECTORY_TARGET": updater.DIRECTORY_TARGET.as_posix(),
+            "BUILD_TYPE": updater.BUILD_TYPE,
+            "BUILD_JOBS": updater.BUILD_JOBS,
+            "DEVICE": updater.DEVICE,
+            "FIRMWARE_HEX": updater.FIRMWARE_HEX,
+        })
+        self.assertNotIn(config, updater.discover_firmware())
+
+    def test_existing_json_values_are_used_without_overwriting_config(self):
+        config = self.source / "update_firmware.json"
+        config.write_text(json.dumps({
+            "DIRECTORY_SDK": str(self.sdk), "BUILD_TYPE": "Release", "BUILD_JOBS": 2,
+            "DEVICE": "nrf52840_xxaa", "FIRMWARE_HEX": "custom.hex",
+        }), encoding="utf-8-sig")
+        before = config.read_bytes()
+        with patch.multiple(updater, BUILD_TYPE=updater.BUILD_TYPE, BUILD_JOBS=updater.BUILD_JOBS,
+                            DEVICE=updater.DEVICE, FIRMWARE_HEX=updater.FIRMWARE_HEX), \
+             self.external_tools() as (_, _, build, flash):
+            self.assertEqual(self.run_main(), 0)
+            self.assertEqual(build.call_args.args[3], 2)
+            self.assertEqual(updater.DEVICE, "nrf52840_xxaa")
+            self.assertIn("Release", str(flash.call_args.args[2]))
+            self.assertEqual(flash.call_args.args[2].name, "custom.hex")
+        self.assertEqual(config.read_bytes(), before)
+        self.assert_cleaned()
+
+    def test_invalid_json_settings_stop_before_device_access_and_are_preserved(self):
+        config = self.source / "update_firmware.json"
+        cases = ["{invalid JSON", "[]", '{"BUILD_JOBS": 0}', '{"BUILD_JOBS": true}',
+                 '{"DIRECTORY_SDK": ""}', '{"DIRECTORY_TARGET": "../escape"}',
+                 '{"FIRMWARE_HEX": "../elsewhere.hex"}', '{"unknown_setting": 1}']
+        for content in cases:
+            with self.subTest(content=content), patch.object(updater, "find_tool") as tool:
+                config.write_text(content, encoding="utf-8")
+                self.assertEqual(self.run_main(()), 1)
+                tool.assert_not_called()
+                self.assertEqual(config.read_text(encoding="utf-8"), content)
+        self.assert_cleaned()
 
     def test_selection_accepts_numbers_and_all_without_other_targets(self):
         boards = {"111": "a", "222": "b", "333": "c"}
@@ -300,7 +348,7 @@ class UpdateFirmwareTests(unittest.TestCase):
                  "Projects/Other/new/settings.json": b"new project settings",
                  "SDK_BSP/new/config.h": b"new BSP configuration",
                  "root-config.txt": b"root-level SDK configuration"}
-        ignored = ("update_firmware.py", "__pycache__/update_firmware.pyc", ".venv/bin/python")
+        ignored = ("update_firmware.py", "update_firmware.json", "__pycache__/update_firmware.pyc", ".venv/bin/python")
         for relative, content in added.items():
             source = self.source / relative
             source.parent.mkdir(parents=True, exist_ok=True)
