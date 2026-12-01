@@ -11,9 +11,9 @@ __pycache__/
 !archive/.gitkeep
 !archive/**
 
-!data/**
-/data/firmware-update-*/
-/data/sdk-cache/
+/data/*
+!/data/calib/
+!/data/calib/**
 
 !docs
 !docs/*.png

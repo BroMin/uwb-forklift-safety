@@ -277,8 +277,8 @@ python3 host/uwb_web.py --span 4 --true 1.2,0
 
 ```bash
 python3 host/uwb_xy.py --calib \
-  data/D1.txt:0.5,0 data/D2.txt:1.0,0 data/D3.txt:1.6,0 \
-  data/A1.txt:1.0,0.6
+  data/calib/D1.txt:0.5,0 data/calib/D2.txt:1.0,0 data/calib/D3.txt:1.6,0 \
+  data/calib/A1.txt:1.0,0.6
 ```
 
 ---
