@@ -27,6 +27,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
 | `!data/**` | `data` 내부 파일을 허용한다. 아래의 펌웨어 임시 작업 폴더는 제외한다. |
 | `/data/firmware-update-*/` | 업데이트 스크립트가 만드는 임시 SDK와 빌드 결과를 제외한다. 성공·오류·Ctrl+C 종료 시 스크립트가 삭제한다. |
+| `/data/sdk-cache/` | ZIP을 한 번 풀어 보관하는 원본 SDK 캐시. 다음 실행에 재사용하며 Git에는 추가하지 않는다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
 | `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |

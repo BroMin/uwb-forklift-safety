@@ -13,6 +13,7 @@ __pycache__/
 
 !data/**
 /data/firmware-update-*/
+/data/sdk-cache/
 
 !docs
 !docs/*.png
