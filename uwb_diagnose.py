@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 from time import monotonic, sleep
 
 
@@ -120,7 +121,7 @@ class SerialReader:
         self.send(command)
         while monotonic() - started < timeout and getattr(self, response) is None:
             self.read()
-        return (monotonic() - started) * 1000 if getattr(self, response) is not None else None
+        return getattr(self, response) is not None
 
     def send(self, command):
         self.connection.write(command + b"\r")
@@ -145,10 +146,7 @@ class Result:
     serial_number: str = ""
     app: str = ""
     device: str = ""
-    version: str = ""
-    response_ms: float = 0
     sync_master: bool | None = None
-    seconds: float = 0
     traffic: Traffic = field(default_factory=Traffic)
     problem: str = ""
 
@@ -157,28 +155,22 @@ def probe(serial, port, serial_number, args):
     result = Result(port, serial_number)
     try:
         with open_reader(serial, port, args) as reader:
-            response_ms = reader.query(b"STAT", "info", args.timeout)
-            if response_ms is None:
+            if not reader.query(b"STAT", "info", args.timeout):
                 result.problem = "유효한 STAT 응답 없음"
             else:
                 result.device = reader.info["Device"]
                 if "DWM3001CDK" not in result.device.upper():
                     result.problem = f"다른 장치의 STAT 응답 ({result.device})"
                     return result
-                result.response_ms = response_ms
                 result.app = reader.app
-                result.version = reader.info.get("Version", "")
                 if result.app == "LISTENER":
                     reader.query(b"SYNCM", "sync_master", args.timeout)
                     result.sync_master = reader.sync_master
 
             reader.traffic = result.traffic
             started = monotonic()
-            try:
-                while monotonic() - started < args.seconds:
-                    reader.read()
-            finally:
-                result.seconds = monotonic() - started
+            while monotonic() - started < args.seconds:
+                reader.read()
     except (serial.SerialException, OSError) as error:
         result.problem = f"시리얼 연결/입출력 오류 ({error})"
     return result
@@ -201,29 +193,26 @@ def mode_label(app, sync_master=None):
     return app
 
 
-def print_result(index, result):
-    serial_number = f" (USB S/N {result.serial_number})" if result.serial_number else ""
-    fields = [f"[{index}] {result.port}{serial_number}"]
-    if result.app:
-        fields.extend([
-            mode_label(result.app, result.sync_master),
-            f"펌웨어 {result.version or '미확인'}",
-            f"UART 응답 {result.response_ms:.0f} ms",
-        ])
-    if result.problem:
-        fields.append(result.problem)
-
+def is_operating(result, tag_observed):
     traffic = result.traffic
-    listener_reports = traffic.rx or traffic.tx or traffic.tx_timeouts or traffic.malformed
-    if result.seconds and (result.app == "LISTENER" or listener_reports):
-        total_rx = sum(traffic.rx.values())
-        other_rx = total_rx - traffic.rx[1] - traffic.rx[2]
-        fields.append(f"UWB {result.seconds:.2f}초 RX {total_rx} ({total_rx / result.seconds:.1f}건/s, "
-                      f"동기 {traffic.rx[1]}, 태그 {traffic.rx[2]}, 기타 {other_rx})")
-        fields.append(f"동기 TX {traffic.tx}, TX 시간 초과 {traffic.tx_timeouts}, 형식 오류 {traffic.malformed}")
-    elif result.app == "SIMPLETX":
-        fields.append("무선 송신은 앵커의 태그 수신으로 확인")
-    print(" | ".join(fields))
+    if result.problem or traffic.tx_timeouts or traffic.malformed:
+        return False
+    if result.app == "LISTENER":
+        if result.sync_master is True:
+            return traffic.tx > 0
+        return result.sync_master is False and bool(traffic.rx[1] or traffic.rx[2])
+    return result.app == "SIMPLETX" and tag_observed
+
+
+def print_result(index, result, tag_observed):
+    serial_number = f" (USB S/N {result.serial_number})" if result.serial_number else ""
+    mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
+    operating = is_operating(result, tag_observed)
+    status = "정상 작동 중" if operating else "작동 미확인"
+    if sys.stdout.isatty():
+        color = 32 if operating else 31
+        status = f"\x1b[{color}m{status}\x1b[0m"
+    print(f"[{index}] {result.port}{serial_number} | {mode} | {status}")
 
 
 class ModeChangeError(Exception):
@@ -237,7 +226,7 @@ def switch_app(reader, command, expected_apps, timeout):
     # STOP and app start queue an asynchronous firmware event.
     while (remaining := deadline - monotonic()) > 0.1:
         sleep(0.1)
-        if reader.query(b"STAT", "info", min(timeout, remaining - 0.1)) is not None:
+        if reader.query(b"STAT", "info", min(timeout, remaining - 0.1)):
             last_app = reader.app
             if last_app in expected_apps:
                 return
@@ -359,8 +348,12 @@ def main():
             for port in ports
         ]
         results = [job.result() for job in jobs]
+    # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
+    tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
+        result.app == "LISTENER" and not result.problem and result.traffic.rx[2] for result in results
+    )
     for index, result in enumerate(results, 1):
-        print_result(index, result)
+        print_result(index, result, tag_observed)
     scan_failed = any(not result.app or result.problem for result in results)
     if args.scan_only:
         return int(scan_failed)

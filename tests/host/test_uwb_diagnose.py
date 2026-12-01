@@ -146,17 +146,39 @@ class ModeChangeTests(unittest.TestCase):
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
         list_ports = SimpleNamespace(comports=lambda: [])
         modules = {"serial": SimpleNamespace(), "serial.tools": SimpleNamespace(list_ports=list_ports)}
-        results = {"COM3": self.module, "COM4": diagnose.Result("COM4", app="NONE")}
+        master = diagnose.Result("COM5", app="LISTENER", sync_master=True)
+        master.traffic.tx = 125
+        master.traffic.rx[2] = 31
+        results = {"COM3": self.module, "COM4": diagnose.Result("COM4", app="NONE"), "COM5": master}
+        argv = ["uwb_diagnose.py", "--port", "COM3", "--port", "COM4", "--port", "COM5", "--scan-only"]
         with (patch.dict(sys.modules, modules),
-              patch.object(sys, "argv", ["uwb_diagnose.py", "--port", "COM3", "--port", "COM4", "--scan-only"]),
+              patch.object(sys, "argv", argv),
               patch.object(diagnose, "probe", side_effect=lambda serial, port, sn, args: results[port]),
               patch("builtins.input") as prompt,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(diagnose.main(), 0)
         prompt.assert_not_called()
-        self.assertEqual(len(output.getvalue().splitlines()), 3)
-        self.assertIn("[1] COM3 | SIMPLETX", output.getvalue())
-        self.assertIn("[2] COM4 | NONE", output.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[1:], [
+            "[1] COM3 | SIMPLETX (태그) | 정상 작동 중",
+            "[2] COM4 | NONE (대기) | 작동 미확인",
+            "[3] COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
+        ])
+
+    def test_terminal_status_colours_follow_uwb_activity_and_errors(self):
+        master = diagnose.Result("COM3", app="LISTENER", sync_master=True)
+        master.traffic.tx = 125
+        anchor = diagnose.Result("COM4", app="LISTENER", sync_master=False)
+        anchor.traffic.rx[1] = 125
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
+            diagnose.print_result(1, master, False)
+            diagnose.print_result(2, anchor, False)
+            master.traffic.tx_timeouts = 1
+            anchor.traffic.rx.clear()
+            diagnose.print_result(1, master, False)
+            diagnose.print_result(2, anchor, False)
+        statuses = [line.rsplit(" | ", 1)[1] for line in output.getvalue().splitlines()]
+        self.assertEqual(statuses, ["\x1b[32m정상 작동 중\x1b[0m"] * 2 + ["\x1b[31m작동 미확인\x1b[0m"] * 2)
 
 
 if __name__ == "__main__":
