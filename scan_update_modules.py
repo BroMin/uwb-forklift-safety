@@ -15,6 +15,7 @@ import re
 from subprocess import TimeoutExpired
 import sys
 from time import monotonic, sleep
+from unicodedata import category, east_asian_width
 
 from firmware.update_firmware import UpdateError, find_tool, parse_boards, run_jlink
 
@@ -223,26 +224,29 @@ def is_operating(result, tag_observed):
     return result.app == "SIMPLETX" and tag_observed
 
 
-def print_result(index, result, tag_observed):
+def result_fields(index, result, tag_observed, use_color):
     mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
     operating = is_operating(result, tag_observed)
     status = "정상 작동 중" if operating else "작동 미확인"
-    use_color = sys.stdout.isatty()
-    if use_color:
-        color = 32 if operating else 31
-        status = f"\x1b[{color}m{status}\x1b[0m"
+    status = color_text(status, 32 if operating else 31, use_color)
     codes = [f"[{color_text(group, 94, use_color)}]-[{role}]" for group, role in result.codes]
-    fields = [", ".join(codes) if codes else "N/A"]
+    fields = [f"[{index}]:", ", ".join(codes) if codes else "N/A"]
     fields.extend((f"J9S/N: {result.j9_serial or 'N/A'}", f"J20S/N: {result.j20_serial or 'N/A'}",
                    result.port or "N/A", mode, status))
     if result.pairing_problem:
         label = "SWD 검증 실패" if result.j20_serial else "짝 확인 실패"
         fields.append(f"{label} ({result.pairing_problem})")
-    print(f"[{index}]: {' | '.join(fields)}")
+    return fields
 
 
 def color_text(value, color, enabled):
     return f"\x1b[{color}m{value}\x1b[0m" if enabled else value
+
+
+def terminal_width(value):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", value)
+    return sum(2 if east_asian_width(char) in ("F", "W") else 1
+               for char in plain if category(char) not in ("Mn", "Me", "Cf"))
 
 
 class ModeChangeError(Exception):
@@ -659,13 +663,18 @@ def print_scan(scan, baud):
     tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
         result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
     )
-    for index, result in enumerate(results, 1):
-        print_result(index, result, tag_observed)
+    use_color = sys.stdout.isatty()
+    rows = [result_fields(index, result, tag_observed, use_color) for index, result in enumerate(results, 1)]
+    widths = [max(map(terminal_width, column)) for column in zip(*rows)]
+    for row in rows:
+        aligned = [value + " " * (width - terminal_width(value)) for value, width in zip(row[:-1], widths)]
+        aligned.append(row[-1])
+        print(f"{aligned[0]} {' | '.join(aligned[1:])}")
     for note in scan.notes:
         print(note)
     if scan.warnings:
         print()
-        print(color_text("<S/N 충돌 경고>", 31, sys.stdout.isatty()))
+        print(color_text("<S/N 충돌 경고>", 31, use_color))
         for warning in dict.fromkeys(scan.warnings):
             print(f"  - {warning}")
 

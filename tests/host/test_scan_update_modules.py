@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import sys
 from subprocess import TimeoutExpired
 import unittest
@@ -159,7 +160,9 @@ class ModeChangeTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(diagnose.main(), 0)
         prompt.assert_not_called()
-        self.assertEqual(output.getvalue().splitlines()[1:], [
+        fields = [" | ".join(field.strip() for field in line.split(" | "))
+                  for line in output.getvalue().splitlines()[1:]]
+        self.assertEqual(fields, [
             "[1]: N/A | J9S/N: N/A | J20S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
             "[2]: N/A | J9S/N: N/A | J20S/N: N/A | COM4 | NONE (대기) | 작동 미확인",
             "[3]: N/A | J9S/N: N/A | J20S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
@@ -172,14 +175,35 @@ class ModeChangeTests(unittest.TestCase):
         anchor.traffic.rx[1] = 125
         output = io.StringIO()
         with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
-            diagnose.print_result(1, master, False)
-            diagnose.print_result(2, anchor, False)
+            diagnose.print_scan(diagnose.Scan([master, anchor]), 230400)
             master.traffic.tx_timeouts = 1
             anchor.traffic.rx.clear()
-            diagnose.print_result(1, master, False)
-            diagnose.print_result(2, anchor, False)
-        statuses = [line.rsplit(" | ", 1)[1] for line in output.getvalue().splitlines()]
+            diagnose.print_scan(diagnose.Scan([master, anchor]), 230400)
+        statuses = [line.rsplit(" | ", 1)[1] for line in output.getvalue().splitlines() if line.startswith("[")]
         self.assertEqual(statuses, ["\x1b[32m정상 작동 중\x1b[0m"] * 2 + ["\x1b[31m작동 미확인\x1b[0m"] * 2)
+
+    def test_scan_aligns_long_codes_and_korean_modes_with_terminal_colors(self):
+        anchor = diagnose.Result("/dev/ttyACM1", app="NONE", codes=(("PI4", "RX1"),),
+                                 j9_serial="000760197764", j20_serial="C9271905EE87")
+        tag = diagnose.Result("/dev/ttyACM10", codes=(("PI4", "TAG"), ("PI5", "태그")),
+                              j9_serial="000760145556", pairing_problem="시간 초과")
+        unknown = diagnose.Result("COM3")
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
+            diagnose.print_scan(diagnose.Scan([anchor, tag, unknown]), 230400)
+
+        rows = output.getvalue().splitlines()[1:]
+        self.assertIn("\x1b[94mPI5\x1b[0m", rows[1])
+        self.assertIn("짝 확인 실패", rows[1])
+
+        def separator_positions(row):
+            plain = re.sub(r"\x1b\[\d+m", "", row)
+            return [match.start() + len(re.findall(r"[가-힣]", plain[:match.start()]))
+                    for match in re.finditer(r"\|", plain)]
+
+        self.assertEqual(len(separator_positions(rows[0])), 5)
+        self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1])[:5])
+        self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
 
 
 class InteractiveMenuTests(unittest.TestCase):
