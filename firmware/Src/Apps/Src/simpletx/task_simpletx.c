@@ -31,19 +31,20 @@ static void SimpleTXTask(void *arg)
 #endif
     while (!simpletx_exit) {
         simpletx_send_frame();
-        qtime_msleep(TX_INTERVAL_MS);
+        // Let the UART control and flush tasks run between sends.
+        qtime_msleep_yield(TX_INTERVAL_MS);
     }
 #ifdef SIMPLETX_ACCEL_PROBE
     accel_probe_stop();
 #endif
     simpletx_exit = 2;
-    while (simpletx_exit == 2) qtime_msleep(1);
+    while (simpletx_exit == 2) qtime_msleep_yield(1);
 }
 
 void simpletx_terminate(void)
 {
     simpletx_exit = 1;
-    while (simpletx_exit != 2 && simpletx_thread) qtime_msleep(5);
+    while (simpletx_exit != 2 && simpletx_thread) qtime_msleep_yield(5);
     if (simpletx_thread) { qthread_delete(simpletx_thread); simpletx_thread = NULL; }
     if (simpletx_stack)  { qfree(simpletx_stack); simpletx_stack = NULL; }
     simpletx_process_terminate();
