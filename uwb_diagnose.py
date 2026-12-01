@@ -1,20 +1,27 @@
-"""Scan DWM3001CDK serial ports and report the running app and UWB traffic."""
+"""Scan DWM3001CDK serial ports, report traffic, and switch running apps."""
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import json
 import math
 import os
 import re
-from time import monotonic
+from time import monotonic, sleep
 
 
 BAUD = 230400
+IDLE_APPS = ("NONE", "IDLE")
+MODE_CHOICES = {
+    "1": ("LISTENER", False),
+    "2": ("LISTENER", True),
+    "3": ("SIMPLETX", None),
+    "4": ("NONE", None),
+}
 STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"Info":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
 TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}|(TIMEOUT))\r?$')
@@ -43,6 +50,10 @@ class SerialReader:
         self.info = None
         self.sync_master = None
         self.traffic = Traffic()
+
+    @property
+    def app(self):
+        return self.info["Current App"].strip().upper() if self.info else ""
 
     def read(self):
         chunk = self.connection.read(min(self.connection.in_waiting or 1, 4096))
@@ -106,10 +117,26 @@ class SerialReader:
     def query(self, command, response, timeout):
         setattr(self, response, None)
         started = monotonic()
-        self.connection.write(command + b"\r")
+        self.send(command)
         while monotonic() - started < timeout and getattr(self, response) is None:
             self.read()
         return (monotonic() - started) * 1000 if getattr(self, response) is not None else None
+
+    def send(self, command):
+        self.connection.write(command + b"\r")
+
+
+@contextmanager
+def open_reader(serial, port, args):
+    with closing(serial.Serial(
+        baudrate=args.baud, timeout=0.05, write_timeout=args.timeout,
+        exclusive=True if os.name == "posix" else None,
+    )) as connection:
+        connection.dtr = False
+        connection.rts = False
+        connection.port = port
+        connection.open()
+        yield SerialReader(connection)
 
 
 @dataclass
@@ -129,15 +156,7 @@ class Result:
 def probe(serial, port, serial_number, args):
     result = Result(port, serial_number)
     try:
-        with closing(serial.Serial(
-            baudrate=args.baud, timeout=0.05, write_timeout=args.timeout,
-            exclusive=True if os.name == "posix" else None,
-        )) as connection:
-            connection.dtr = False
-            connection.rts = False
-            connection.port = port
-            connection.open()
-            reader = SerialReader(connection)
+        with open_reader(serial, port, args) as reader:
             response_ms = reader.query(b"STAT", "info", args.timeout)
             if response_ms is None:
                 result.problem = "유효한 STAT 응답 없음"
@@ -147,7 +166,7 @@ def probe(serial, port, serial_number, args):
                     result.problem = f"다른 장치의 STAT 응답 ({result.device})"
                     return result
                 result.response_ms = response_ms
-                result.app = reader.info["Current App"].strip().upper()
+                result.app = reader.app
                 result.version = reader.info.get("Version", "")
                 if result.app == "LISTENER":
                     reader.query(b"SYNCM", "sync_master", args.timeout)
@@ -171,32 +190,136 @@ def is_candidate(port):
     return port.vid == 0x1366 or any(name in description for name in ("j-link", "dwm3001"))
 
 
-def print_result(result):
+def mode_label(app, sync_master=None):
+    if app == "LISTENER":
+        role = {False: "앵커, 동기 마스터 꺼짐", True: "앵커, 동기 마스터 켜짐", None: "앵커, 동기 마스터 미확인"}
+        return f"LISTENER ({role[sync_master]})"
+    if app == "SIMPLETX":
+        return "SIMPLETX (태그)"
+    if app in IDLE_APPS:
+        return f"{app} (대기)"
+    return app
+
+
+def print_result(index, result):
     serial_number = f" (USB S/N {result.serial_number})" if result.serial_number else ""
-    print(f"\n{result.port}{serial_number}")
+    fields = [f"[{index}] {result.port}{serial_number}"]
     if result.app:
-        role = {"LISTENER": "앵커", "SIMPLETX": "태그", "IDLE": "대기", "NONE": "대기"}.get(result.app)
-        mode = f"{result.app} ({role})" if role else result.app
-        print(f"  모드 {mode} | 펌웨어 {result.version or '미확인'}")
-        print(f"  UART STAT 응답 확인 ({result.response_ms:.0f} ms)")
+        fields.extend([
+            mode_label(result.app, result.sync_master),
+            f"펌웨어 {result.version or '미확인'}",
+            f"UART 응답 {result.response_ms:.0f} ms",
+        ])
     if result.problem:
-        print(f"  {result.problem}")
-    if result.app == "LISTENER":
-        sync = {True: "켜짐", False: "꺼짐", None: "응답 미확인"}[result.sync_master]
-        print(f"  동기 마스터 {sync}")
+        fields.append(result.problem)
 
     traffic = result.traffic
     listener_reports = traffic.rx or traffic.tx or traffic.tx_timeouts or traffic.malformed
     if result.seconds and (result.app == "LISTENER" or listener_reports):
         total_rx = sum(traffic.rx.values())
-        seconds = result.seconds
-        print(f"  UWB 관측 {seconds:.2f}초 | 수신 {total_rx}건, {total_rx / seconds:.1f}건/s "
-              f"(동기 {traffic.rx[1]}, 태그 {traffic.rx[2]}, 기타 {total_rx - traffic.rx[1] - traffic.rx[2]})")
-        print(f"  동기 송신 보고 {traffic.tx}건 | TX 타임아웃 {traffic.tx_timeouts}건 | 형식 오류 {traffic.malformed}건")
-        if not total_rx and not traffic.tx:
-            print("  이 구간에서 유효한 UWB 송수신 보고가 없었습니다.")
-    if result.app == "SIMPLETX":
-        print("  태그의 무선 송신은 앵커 결과의 태그 수신 건수로 확인하세요.")
+        other_rx = total_rx - traffic.rx[1] - traffic.rx[2]
+        fields.append(f"UWB {result.seconds:.2f}초 RX {total_rx} ({total_rx / result.seconds:.1f}건/s, "
+                      f"동기 {traffic.rx[1]}, 태그 {traffic.rx[2]}, 기타 {other_rx})")
+        fields.append(f"동기 TX {traffic.tx}, TX 시간 초과 {traffic.tx_timeouts}, 형식 오류 {traffic.malformed}")
+    elif result.app == "SIMPLETX":
+        fields.append("무선 송신은 앵커의 태그 수신으로 확인")
+    print(" | ".join(fields))
+
+
+class ModeChangeError(Exception):
+    pass
+
+
+def switch_app(reader, command, expected_apps, timeout):
+    reader.send(command)
+    deadline = monotonic() + max(3.0, timeout)
+    last_app = ""
+    # STOP and app start queue an asynchronous firmware event.
+    while (remaining := deadline - monotonic()) > 0.1:
+        sleep(0.1)
+        if reader.query(b"STAT", "info", min(timeout, remaining - 0.1)) is not None:
+            last_app = reader.app
+            if last_app in expected_apps:
+                return
+    detail = f"마지막 모드 {mode_label(last_app)}" if last_app else "STAT 응답 없음"
+    raise ModeChangeError(f"{command.decode('ascii')} 후 전환 확인 실패 ({detail})")
+
+
+def set_mode(serial, module, mode, args):
+    app, sync_master = mode
+    expected = IDLE_APPS if app == "NONE" else (app,)
+    with open_reader(serial, module.port, args) as reader:
+        reader.query(b"STAT", "info", args.timeout)
+        if not reader.info or reader.info["Device"] != module.device:
+            raise ModeChangeError("전환 전 장치 확인 실패")
+
+        apps = reader.info.get("Apps")
+        if reader.app not in expected:
+            if app != "NONE" and isinstance(apps, list) and app not in apps:
+                raise ModeChangeError(f"이 펌웨어는 {app} 실행을 지원하지 않습니다.")
+            if reader.app not in IDLE_APPS:
+                switch_app(reader, b"STOP", IDLE_APPS, args.timeout)
+            if app != "NONE":
+                switch_app(reader, app.encode("ascii"), expected, args.timeout)
+
+        if sync_master is not None:
+            reader.query(b"SYNCM", "sync_master", args.timeout)
+            if reader.sync_master is not sync_master:
+                command = b"SYNCM 1" if sync_master else b"SYNCM 0"
+                reader.query(command, "sync_master", args.timeout)
+                if reader.sync_master is sync_master:
+                    reader.query(b"SYNCM", "sync_master", args.timeout)
+                if reader.sync_master is not sync_master:
+                    raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
+
+
+def prompt_choice(prompt, choices):
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return ""
+        if answer in ("", "q"):
+            return ""
+        if answer in choices:
+            return answer
+        print("목록에 있는 번호를 입력하세요.")
+
+
+def configure_modules(serial, list_ports, results, args):
+    modules = {str(i): result for i, result in enumerate(results, 1) if result.app and not result.problem}
+    if not modules:
+        print("모드를 전환할 수 있는 응답 장치가 없습니다.")
+        return 1
+    target = prompt_choice("\n전환할 모듈 번호 또는 all (응답 장치 전체, Enter로 종료) > ", [*modules, "all"])
+    if not target:
+        return 0
+
+    for index, mode in MODE_CHOICES.items():
+        print(f"  {index}. {mode_label(*mode)}")
+    choice = prompt_choice("전환할 모드 번호 (Enter로 종료) > ", MODE_CHOICES)
+    if not choice:
+        return 0
+
+    mode = MODE_CHOICES[choice]
+    selected = modules.items() if target == "all" else [(target, modules[target])]
+    failed = False
+    for index, module in selected:
+        label = f"[{index}] {module.port}"
+        try:
+            if module.serial_number and not any(
+                port.device == module.port and port.serial_number == module.serial_number
+                for port in list_ports.comports()
+            ):
+                raise ModeChangeError("USB 일련번호가 변경됐거나 장치가 분리됐습니다.")
+            set_mode(serial, module, mode, args)
+        except (ModeChangeError, serial.SerialException, OSError) as error:
+            print(f"{label} | 전환 실패: {error}")
+            failed = True
+        else:
+            print(f"{label} | 확인: {mode_label(*mode)}")
+    return int(failed)
 
 
 def positive_seconds(value):
@@ -207,11 +330,12 @@ def positive_seconds(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="연결된 DWM3001CDK의 현재 모드, UART 응답, UWB 트래픽을 확인합니다.")
+    parser = argparse.ArgumentParser(description="연결된 DWM3001CDK를 진단하고 실행 모드를 전환합니다.")
     parser.add_argument("--port", action="append", help="자동 검색 대신 검사할 포트. 여러 번 지정 가능")
     parser.add_argument("--baud", type=int, default=BAUD, help=f"UART 속도 (기본 {BAUD})")
     parser.add_argument("--seconds", type=positive_seconds, default=3.0, help="UWB 관측 시간 (기본 3초)")
     parser.add_argument("--timeout", type=positive_seconds, default=1.0, help="명령당 응답 대기 시간 (기본 1초)")
+    parser.add_argument("--scan-only", action="store_true", help="상태만 표시하고 종료")
     args = parser.parse_args()
     if args.baud <= 0:
         parser.error("--baud에는 양의 정수를 지정하세요.")
@@ -235,9 +359,13 @@ def main():
             for port in ports
         ]
         results = [job.result() for job in jobs]
-    for result in results:
-        print_result(result)
-    return int(any(not result.app or result.problem for result in results))
+    for index, result in enumerate(results, 1):
+        print_result(index, result)
+    scan_failed = any(not result.app or result.problem for result in results)
+    if args.scan_only:
+        return int(scan_failed)
+    change_failed = configure_modules(serial, list_ports, results, args)
+    return int(scan_failed or change_failed)
 
 
 if __name__ == "__main__":
