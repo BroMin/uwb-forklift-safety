@@ -100,12 +100,13 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 ## 저장소 구조
 
 ```
-host/           호스트 스크립트 (Raspberry Pi)
-firmware/       Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
-scripts/        빌드·플래시 셸 스크립트
-docs/           인수인계·기술문서·캘리브레이션 기록
-data/           회귀 검증용 참조 로그
-archive/        기각된 접근 (CLI TSYNC) — 근거 보존
+scan_update_modules.py  연결된 UWB 모듈 진단·실행 모드 전환
+host/                   호스트 스크립트 (Raspberry Pi)
+firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
+scripts/                빌드·플래시 셸 스크립트
+docs/                   인수인계·기술문서·캘리브레이션 기록
+data/                   회귀 검증용 참조 로그
+archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 ```
 
 ### host/
@@ -254,6 +255,45 @@ screenrx1
 ```
 STAT            → "Current App":"LISTENER" 확인
 SYNCM 1         → TXTS: xx 0x... 줄이 흐르는지 확인
+```
+
+### 연결된 UWB 모듈 진단·모드 전환
+
+보드를 J9 USB 포트로 연결한다. `screen`이나 실시간 측위 프로그램이 해당 시리얼
+포트를 사용 중이면 종료한다. `pyserial`이 설치된 Python 3.9 이상 환경에서
+저장소 루트의 진단 스크립트를 실행한다.
+
+```bash
+python3 -m pip install pyserial
+python3 scan_update_modules.py
+```
+
+스크립트는 J-Link 또는 DWM3001로 식별되는 포트를 찾아 기본 230400 baud로 조회한다.
+각 포트의 번호, USB 일련번호, 현재 모드와 작동 상태를 한 줄에 표시한다.
+터미널에서는 `정상 작동 중`이 초록색, `작동 미확인`이 빨간색이다.
+기본 3초 동안 동기 마스터는 동기 송신 보고, 일반 앵커는 동기 또는 태그 수신 보고를 확인한다.
+태그는 검색된 태그가 한 대이고 앵커에서 태그 프레임이 수신됐을 때 정상으로 표시한다.
+응답이나 동작을 확인할 수 없거나 오류가 관측된 모듈은 `작동 미확인`으로 표시한다.
+
+조회 뒤 화면에 표시된 모듈 번호 또는 `all`(응답 장치 전체)을 입력하고, 적용할 모드 번호를 선택한다.
+
+| 번호 | 모드 |
+|---|---|
+| `1` | 일반 앵커 (`LISTENER`, `SYNCM 0`) |
+| `2` | 동기 마스터 앵커 (`LISTENER`, `SYNCM 1`) |
+| `3` | 태그 (`SIMPLETX`) |
+| `4` | 대기 (`NONE`) |
+
+선택 도중 Enter 또는 `q`를 입력하면 종료한다.
+전환 결과는 모듈별로 다시 조회해 표시한다. 실행 중인 모드만 바뀌며 재부팅 시에는
+보드에 저장된 기본 모드로 돌아간다. 지게차 운용 시 동기 마스터는 RX1 한 대에 설정한다.
+진단만 하려면 `python3 scan_update_modules.py --scan-only`를 실행한다.
+
+자동 검색에서 빠진 어댑터는 `--port`로 지정한다. Windows의 포트 이름은 `COM3`과
+같은 형식이다. `--seconds`는 UWB 관측 시간을 조절한다.
+
+```bash
+python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 ```
 
 ### 3. 실시간 측위
