@@ -236,7 +236,8 @@ def print_result(index, result, tag_observed):
     fields.extend((f"J9S/N: {result.j9_serial or 'N/A'}", f"J20S/N: {result.j20_serial or 'N/A'}",
                    result.port or "N/A", mode, status))
     if result.pairing_problem:
-        fields.append(f"짝 확인 실패 ({result.pairing_problem})")
+        label = "SWD 검증 실패" if result.j20_serial else "짝 확인 실패"
+        fields.append(f"{label} ({result.pairing_problem})")
     print(f"[{index}]: {' | '.join(fields)}")
 
 
@@ -471,16 +472,16 @@ def load_serial_map(path, warnings):
     return serial_map
 
 
-def matching_codes(serial_map, j9, j20, warnings):
+def matching_codes(serial_map, j9, j20, warnings, *, checked_by_swd=True):
     matches = defaultdict(list)
     for (group, role), (known_j9, known_j20) in serial_map.items():
         same_j9 = bool(j9 and j9 == known_j9)
         same_j20 = bool(j20 and j20 == known_j20)
         if not same_j9 and not same_j20:
             continue
-        if same_j9 and known_j20 and j20 and j20 != known_j20:
+        if checked_by_swd and same_j9 and known_j20 and j20 and j20 != known_j20:
             warnings.append(f"{group}-{role}의 J20 기록 {known_j20}와 SWD로 확인한 {j20}가 다릅니다 (J9 {j9}).")
-        if same_j20 and known_j9 and j9 and j9 != known_j9:
+        if checked_by_swd and same_j20 and known_j9 and j9 and j9 != known_j9:
             warnings.append(f"{group}-{role}의 J9 기록 {known_j9}와 SWD로 확인한 {j9}가 다릅니다 (J20 {j20}).")
         matches[group].append(role)
     codes = []
@@ -493,6 +494,32 @@ def matching_codes(serial_map, j9, j20, warnings):
             warnings.append(f"확인한 J9 {j9}와 J20 {j20}의 코드가 {entries}로 겹칩니다.")
         codes.append((group, "N/A"))
     return tuple(codes)
+
+
+def registered_pairs(serial_map, j9_ports, j20_ports):
+    j9_to_j20 = defaultdict(set)
+    j20_to_j9 = defaultdict(set)
+    for j9, j20 in serial_map.values():
+        if j9 and j20:
+            j9_to_j20[j9].add(j20)
+            j20_to_j9[j20].add(j9)
+    pairs = {}
+    for j9 in j9_ports:
+        candidates = j9_to_j20[j9]
+        if len(candidates) == 1:
+            j20 = next(iter(candidates))
+            if len(j20_to_j9[j20]) == 1 and len(j20_ports.get(j20, ())) == 1:
+                pairs[j9] = j20
+    return pairs
+
+
+def timeout_detail(error):
+    output = error.stdout or ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    lines = [line.strip() for line in output.splitlines() if line.strip() and line.strip() != "J-Link>"]
+    detail = f" · 마지막 출력 {lines[-1][:140]}" if lines else " · 출력 없음"
+    return f"{error.timeout:g}초 시간 초과{detail}"
 
 
 def read_j20_serial(executable, j9):
@@ -519,7 +546,7 @@ class Scan:
     notes: list[str] = field(default_factory=list)
 
 
-def discover_j9_addresses(j9_ports, include_all_probes, notes):
+def discover_j9_probes(j9_ports, include_all_probes, notes):
     detected_probes = set()
     executable = None
     if include_all_probes or j9_ports:
@@ -528,21 +555,29 @@ def discover_j9_addresses(j9_ports, include_all_probes, notes):
             output = run_jlink(executable, ["ShowEmuList USB", "exit"], timeout=8, quiet=True)
             detected_probes = {number for serial_number in parse_boards(output)
                                if (number := j9_serial_number(serial_number))}
-        except (UpdateError, OSError, TimeoutExpired) as error:
+        except TimeoutExpired as error:
+            notes.append(f"J-Link 검색 미확인 ({timeout_detail(error)})")
+        except (UpdateError, OSError) as error:
             notes.append(f"J-Link 검색 미확인 ({error})")
     if include_all_probes:
         for number in sorted(detected_probes):
             j9_ports.setdefault(number, "")
 
+    return executable, detected_probes
+
+
+def read_j9_addresses(executable, detected_probes, targets):
     addresses = {}
     errors = {}
-    for j9 in j9_ports:
+    for j9 in targets:
         if j9 not in detected_probes:
             errors[j9] = "J-Link Commander에서 J9를 확인하지 못함"
             continue
         try:
             addresses[j9] = read_j20_serial(executable, j9)
-        except (UpdateError, OSError, TimeoutExpired) as error:
+        except TimeoutExpired as error:
+            errors[j9] = timeout_detail(error)
+        except (UpdateError, OSError) as error:
             errors[j9] = str(error)
     return addresses, errors
 
@@ -565,7 +600,15 @@ def scan_modules(serial, list_ports, args):
         else:
             other_ports.append(name)
 
-    expected_j20, pairing_errors = discover_j9_addresses(j9_ports, not args.port, scan.notes)
+    executable, detected_probes = discover_j9_probes(j9_ports, not args.port, scan.notes)
+    registered = registered_pairs(serial_map, j9_ports, j20_ports)
+    unique_j20 = {number for number, ports in j20_ports.items() if number and len(ports) == 1}
+    unmatched_j20 = unique_j20.difference(registered.values())
+    targets = [j9 for j9 in j9_ports if args.verify_pairs or (unmatched_j20 and j9 not in registered)]
+    addresses, pairing_errors = read_j9_addresses(executable, detected_probes, targets)
+    read_serials = set(addresses.values())
+    expected_j20 = addresses | {j9: j20 for j9, j20 in registered.items()
+                               if j9 not in addresses and j20 not in read_serials}
     expected_counts = Counter(expected_j20.values())
     for number, count in expected_counts.items():
         if count > 1:
@@ -583,7 +626,7 @@ def scan_modules(serial, list_ports, args):
         port = candidates[0] if paired else j9_port
         if paired:
             paired_ports.add(port)
-        codes = matching_codes(serial_map, j9, expected, scan.warnings)
+        codes = matching_codes(serial_map, j9, expected, scan.warnings, checked_by_swd=j9 in addresses)
         rows.append(Result(port, j9_serial=j9.zfill(12), j20_serial=expected if paired else "",
                            native_usb=paired, codes=codes, pairing_problem=pairing_errors.get(j9, "")))
     for j20, ports in j20_ports.items():
@@ -689,6 +732,7 @@ def main():
     parser.add_argument("--seconds", type=positive_seconds, default=3.0, help="UWB 관측 시간 (기본 3초)")
     parser.add_argument("--timeout", type=positive_seconds, default=1.0, help="명령당 응답 대기 시간 (기본 1초)")
     parser.add_argument("--scan-only", action="store_true", help="상태만 표시하고 종료")
+    parser.add_argument("--verify-pairs", action="store_true", help="등록된 짝도 SWD로 확인")
     args = parser.parse_args()
     if args.baud <= 0:
         parser.error("--baud에는 양의 정수를 지정하세요.")

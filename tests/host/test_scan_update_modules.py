@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+from subprocess import TimeoutExpired
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
@@ -274,15 +275,15 @@ class InteractiveMenuTests(unittest.TestCase):
 
 
 class PortPairingTests(unittest.TestCase):
-    def test_mixed_connections_use_ficr_and_only_probe_one_port_per_board(self):
-        class SerialPort(SimpleNamespace):
-            def __lt__(self, other):
-                return self.device < other.device
+    class SerialPort(SimpleNamespace):
+        def __lt__(self, other):
+            return self.device < other.device
 
+    def test_mixed_connections_use_ficr_and_only_probe_one_port_per_board(self):
         ports = SimpleNamespace(comports=lambda: [
-            SerialPort(device="/dev/ttyACM0", vid=0x1366, pid=0x0105, serial_number="000760197764"),
-            SerialPort(device="/dev/ttyACM1", vid=0x1915, pid=0x520F, serial_number="c9271905ee87"),
-            SerialPort(device="/dev/ttyACM2", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
+            self.SerialPort(device="/dev/ttyACM0", vid=0x1366, pid=0x0105, serial_number="000760197764"),
+            self.SerialPort(device="/dev/ttyACM1", vid=0x1915, pid=0x520F, serial_number="c9271905ee87"),
+            self.SerialPort(device="/dev/ttyACM2", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
         ])
         words = {
             "760197764": "1905EE87 00000927",
@@ -301,7 +302,7 @@ class PortPairingTests(unittest.TestCase):
         with (patch.object(diagnose, "find_tool", return_value="JLinkExe"),
               patch.object(diagnose, "run_jlink", side_effect=commander),
               patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row) as probe):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None))
+            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
         self.assertEqual(scan.warnings, [])
         self.assertEqual([(row.j9_serial, row.j20_serial, row.port, row.codes) for row in scan.results], [
             ("000760197764", "C9271905EE87", "/dev/ttyACM1", (("PI4", "RX1"),)),
@@ -317,11 +318,65 @@ class PortPairingTests(unittest.TestCase):
         with (patch.object(diagnose, "find_tool", return_value="JLinkExe"),
               patch.object(diagnose, "run_jlink", side_effect=["S/N: 760197764", "bad memory response"]),
               patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None))
+            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
         j9, j20 = scan.results
         self.assertEqual((j9.j9_serial, j9.j20_serial), ("000760197764", ""))
         self.assertIn("FICR", j9.pairing_problem)
         self.assertEqual((j20.j9_serial, j20.j20_serial), ("", "C9271905EE87"))
+
+    def test_registered_rx1_pairs_without_swd_and_other_j9s_stay_single(self):
+        ports = SimpleNamespace(comports=lambda: [
+            self.SerialPort(device="/dev/ttyACM0", vid=0x1366, pid=0x0105, serial_number="000760197764"),
+            self.SerialPort(device="/dev/ttyACM1", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+            self.SerialPort(device="/dev/ttyACM3", vid=0x1366, pid=0x0105, serial_number="000760144486"),
+        ])
+        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87"),
+                    ("PI4", "RX2"): ("760144486", "")}
+        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
+              patch.object(diagnose, "run_jlink", return_value="S/N: 760197764\nS/N: 760144486") as jlink,
+              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
+            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
+        jlink.assert_called_once_with("JLinkExe", ["ShowEmuList USB", "exit"], timeout=8, quiet=True)
+        rx1, rx2 = scan.results
+        self.assertEqual((rx1.port, rx1.j9_serial, rx1.j20_serial, rx1.codes),
+                         ("/dev/ttyACM1", "000760197764", "C9271905EE87", (("PI4", "RX1"),)))
+        self.assertEqual((rx2.port, rx2.j20_serial, rx2.pairing_problem), ("/dev/ttyACM3", "", ""))
+
+    def test_verifying_registered_pair_keeps_fallback_and_reports_last_timeout_output(self):
+        ports = SimpleNamespace(comports=lambda: [
+            self.SerialPort(device="COM3", vid=0x1366, pid=0x0105, serial_number="000760197764"),
+            self.SerialPort(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+        ])
+        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
+        timeout = TimeoutExpired(["JLinkExe", "-CommandFile", "/tmp/commands.jlink"], 8,
+                                 output=b"J-Link>connect\nConnecting to target via SWD\n")
+        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
+              patch.object(diagnose, "run_jlink", side_effect=["S/N: 760197764", timeout]),
+              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
+            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=True))
+        self.assertEqual(len(scan.results), 1)
+        self.assertEqual(scan.results[0].j20_serial, "C9271905EE87")
+        self.assertEqual(scan.results[0].pairing_problem,
+                         "8초 시간 초과 · 마지막 출력 Connecting to target via SWD")
+
+    def test_verified_address_takes_priority_over_wrong_registered_pair(self):
+        ports = SimpleNamespace(comports=lambda: [
+            self.SerialPort(device="COM3", vid=0x1366, pid=0x0105, serial_number="000760197764"),
+            self.SerialPort(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+            self.SerialPort(device="COM5", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
+        ])
+        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
+        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
+              patch.object(diagnose, "run_jlink", return_value="S/N: 760197764"),
+              patch.object(diagnose, "read_j20_serial", return_value="D23412345678"),
+              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
+            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=True))
+        self.assertEqual([(row.j9_serial, row.j20_serial) for row in scan.results],
+                         [("000760197764", "D23412345678"), ("", "C9271905EE87")])
+        self.assertIn("J20 기록 C9271905EE87와 SWD로 확인한 D23412345678", scan.warnings[0])
 
     def test_conflicts_are_local_to_each_pi_group_and_render_in_red(self):
         data = {"PI4": {"RX1": {"J9": "000760197764", "J20": "C9271905EE87"}},
