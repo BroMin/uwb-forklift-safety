@@ -9,7 +9,7 @@
 firmware 안의 파일은 자동 탐색해 SDK 상대경로대로 반영한다.
 업데이트 스크립트 자체와 가상환경·캐시는 복사하지 않는다.
 검색된 장치를 선택하고 경로·변경 파일을 확인한 뒤 Y/N으로 진행 여부를 정한다.
-SDK 원본은 읽기만 하고, 원본 전체를 프로젝트 data 아래에 준비해 사용한다.
+SDK 원본은 읽기만 하고, ZIP은 data/sdk-cache에 한 번 풀어 재사용한다.
 임시 복사본과 빌드 결과는 성공·오류·Ctrl+C 종료 시 함께 삭제한다.
 강제 프로세스 종료나 전원 차단 시에는 Python 정리 코드가 실행될 수 없다.
 역할 저장, SYNCM 설정, 재부팅 후 통신/측위 확인은 별도로 진행한다.
@@ -17,6 +17,7 @@ Python 3.9 이상과 CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요
 """
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,7 @@ from typing import NamedTuple, Optional
 
 
 # JSON 설정 파일을 처음 생성할 때 사용하는 기본값.
-DIRECTORY_SDK = Path(r"X:\AICONS\Projects\Forklift\DW3_QM33_SDK_1.1.1\SDK\Firmware\DW3_QM33_SDK_1.1.1.zip")
+DIRECTORY_SDK = Path(r"\DW3_QM33_SDK\SDK\Firmware\DW3_QM33_SDK_1.1.1")
 
 DIRECTORY_SOURCE = Path(__file__).resolve().parent
 DIRECTORY_DATA   = DIRECTORY_SOURCE.parent / "data"
@@ -360,6 +361,7 @@ def show_plan(sdk, files, selected):
     print("\n원본 SDK 전체를 임시 폴더에 준비합니다. (이전 빌드 결과·가상환경·캐시 제외)")
     print(f"임시 작업 위치: {DIRECTORY_DATA / 'firmware-update-*'}")
     print("임시 SDK와 빌드 결과는 업데이트 종료 시 삭제합니다.")
+    print("ZIP을 풀어 둔 원본 캐시는 data/sdk-cache에 보관해 다음 실행에 재사용합니다.")
 
 
 class SDKProgress:
@@ -412,6 +414,88 @@ class SDKProgress:
         self.display(force=True, finished=True)
 
 
+def extract_sdk(original, staging):
+    """원본 ZIP을 완성 전용 폴더에 풀며 진행 상황을 표시한다."""
+    directories = [relative for relative in original.directories
+                   if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
+    members = [(relative, info) for relative, info in original.members.items()
+               if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
+    folders = SDKProgress("SDK 폴더 준비", len(directories), unit="폴더")
+    for relative in directories:
+        sdk_path(staging, relative).mkdir(parents=True, exist_ok=True)
+        folders.file_done()
+    folders.finish()
+    progress = SDKProgress("SDK 압축 해제", len(members), sum(info.file_size for _, info in members))
+    for relative, info in members:
+        destination = sdk_path(staging, relative)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with original.archive.open(info) as source, destination.open("wb") as target:
+            progress.copy_stream(source, target)
+        progress.file_done()
+    progress.finish()
+
+
+def cached_sdk(original):
+    """ZIP 내용별로 완성된 원본만 보관한다. 펌웨어는 이 폴더에 덮어쓰지 않는다."""
+    digest = hashlib.sha256()
+    with original.path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    key = digest.hexdigest()
+    root = DIRECTORY_DATA / "sdk-cache"
+    if root.resolve().is_relative_to(original.path) or (root.exists() and is_link(root)):
+        raise UpdateError(f"잘못된 원본 SDK 캐시 경로입니다: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve()
+    cache = root / key
+    stamp = {"archive_sha256": key, "ignored_names": sorted(SDK_IGNORED_NAMES), "version": 1}
+    members = [(relative, info) for relative, info in original.members.items()
+               if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
+
+    def complete():
+        try:
+            if is_link(cache) or is_link(cache / "sdk"):
+                raise UpdateError(f"원본 SDK 캐시가 링크입니다: {cache}")
+            if json.loads((cache / "complete.json").read_text(encoding="utf-8")) != stamp:
+                return False
+            for relative, info in members:
+                candidate = sdk_path(cache / "sdk", relative)
+                if not candidate.is_file() or candidate.stat().st_size != info.file_size:
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
+
+    if complete():
+        print(f"원본 SDK 캐시 재사용: {cache / 'sdk'}", flush=True)
+        return cache / "sdk"
+    temporary = Path(tempfile.mkdtemp(prefix="firmware-update-", dir=root))
+    try:
+        sdk = temporary / "sdk"
+        sdk.mkdir()
+        extract_sdk(original, sdk)
+        (temporary / "complete.json").write_text(json.dumps(stamp) + "\n", encoding="utf-8")
+        if cache.exists():
+            if complete():
+                return cache / "sdk"
+            remove_temporary_sdk(cache, root, cache_key=key)
+        for attempt in range(20):
+            try:
+                temporary.rename(cache)
+                break
+            except OSError as error:
+                if complete():
+                    break
+                if not isinstance(error, PermissionError) or attempt == 19:
+                    raise
+                if attempt == 0:
+                    print("원본 SDK 캐시 파일 잠금 해제를 기다립니다.", flush=True)
+                time.sleep(0.5)
+        return cache / "sdk"
+    finally:
+        remove_temporary_sdk(temporary, root)
+
+
 def copy_sdk(sdk, staging):
     """SDK 원본 전체를 복사하거나 ZIP을 임시 폴더 안에만 푼다."""
     def ignore(directory, names):
@@ -454,31 +538,18 @@ def copy_sdk(sdk, staging):
             shutil.copytree(sdk, staging, ignore=ignore, copy_function=copy_file, dirs_exist_ok=True)
             progress.finish()
         else:
-            directories = [relative for relative in original.directories
-                           if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
-            members = [(relative, info) for relative, info in original.members.items()
-                       if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
-            folders = SDKProgress("SDK 폴더 준비", len(directories), unit="폴더")
-            for relative in directories:
-                sdk_path(staging, relative).mkdir(parents=True, exist_ok=True)
-                folders.file_done()
-            folders.finish()
-            progress = SDKProgress("SDK 압축 해제", len(members), sum(info.file_size for _, info in members))
-            for relative, info in members:
-                destination = sdk_path(staging, relative)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with original.archive.open(info) as source, destination.open("wb") as target:
-                    progress.copy_stream(source, target)
-                progress.file_done()
-            progress.finish()
+            copy_sdk(cached_sdk(original), staging)
 
 
-def remove_temporary_sdk(staging, data):
+def remove_temporary_sdk(staging, data, *, cache_key=None):
     """전용 임시 폴더만 삭제하고 Windows의 일시적인 파일 잠금은 재시도한다."""
     if is_link(staging):
         raise UpdateError(f"삭제할 수 없는 임시 SDK 링크입니다: {staging}")
     staging, data = staging.resolve(), data.resolve()
-    if staging.parent != data or not staging.name.startswith("firmware-update-") or is_link(staging):
+    valid_name = staging.name.startswith("firmware-update-") if cache_key is None else (
+        re.fullmatch(r"[a-f0-9]{64}", cache_key) is not None and staging.name == cache_key
+    )
+    if staging.parent != data or not valid_name or is_link(staging):
         raise UpdateError(f"삭제할 수 없는 임시 SDK 경로입니다: {staging}")
 
     def remove_readonly(function, filename, error):
@@ -616,7 +687,7 @@ def main():
             return 0
 
         sdk = Path(DIRECTORY_SDK).expanduser()
-        if not sdk.is_absolute():
+        if not sdk.is_absolute() and not sdk.root:
             raise UpdateError("update_firmware.json의 DIRECTORY_SDK에 SDK 절대경로를 적어주세요.")
         sdk = sdk.resolve()
         files = prepare_files(sdk)

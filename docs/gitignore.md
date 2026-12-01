@@ -25,8 +25,8 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 |---|---|
 | `!README.md`, `!.gitignore` | 해당 이름의 파일. 경로 제한이 없으므로 접근 가능한 하위 폴더의 같은 이름도 허용한다. |
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
-| `!data/**` | `data` 내부 파일을 허용한다. 아래의 펌웨어 임시 작업 폴더는 제외한다. |
-| `/data/firmware-update-*/` | 업데이트 스크립트가 만드는 임시 SDK와 빌드 결과를 제외한다. 성공·오류·Ctrl+C 종료 시 스크립트가 삭제한다. |
+| `/data/*` | `data` 바로 아래의 파일과 폴더를 제외한다. 원본 SDK 캐시(`data/sdk-cache/`)와 임시 빌드 폴더(`data/firmware-update-*/`)도 이 규칙으로 제외한다. |
+| `!/data/calib/`, `!/data/calib/**` | `data/calib` 폴더와 그 안의 파일을 다시 허용한다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
 | `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
@@ -53,7 +53,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 
 같은 `.gitignore` 안에서는 나중에 일치하는 규칙이 앞선 규칙을 덮어쓴다. 다만 부모 폴더가 제외되어 있으면 그 안의 파일만 허용하는 규칙으로는 다시 포함할 수 없다. 폴더 접근도 허용되어 있는지 함께 확인해야 한다. [패턴 규칙](https://git-scm.com/docs/gitignore#_pattern_format)
 
-현재 `.venv/`, `.idea/`, `__pycache__/`는 기본적으로 제외한다. 하지만 그 뒤의 `!archive/**`, `!data/**`, `!firmware/**`가 해당 폴더 내부를 다시 허용하므로, 그 안의 가상환경과 캐시 파일도 허용된다. `data`의 펌웨어 임시 작업 폴더에는 뒤에 오는 별도 제외 규칙이 적용된다.
+현재 `.venv/`, `.idea/`, `__pycache__/`는 기본적으로 제외한다. 그 뒤의 `!archive/**`, `!/data/calib/**`, `!firmware/**`가 각 허용 범위 안의 파일을 다시 포함하므로, 해당 범위 안의 가상환경과 캐시 파일도 추가할 수 있다.
 
 ## 4. 새로운 파일을 추가하는 절차
 

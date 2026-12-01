@@ -100,7 +100,12 @@ class UpdateFirmwareTests(unittest.TestCase):
         }
 
     def assert_cleaned(self):
-        self.assertEqual(list(self.data.iterdir()), [self.calibration.parent])
+        expected = {self.calibration.parent}
+        cache = self.data / "sdk-cache"
+        if cache.exists():
+            expected.add(cache)
+            self.assertEqual(list(cache.glob("firmware-update-*")), [])
+        self.assertEqual(set(self.data.iterdir()), expected)
         self.assertEqual(self.calibration.read_bytes(), b"keep calibration")
         for stage in self.stages:
             self.assertFalse(stage.exists())
@@ -471,6 +476,84 @@ class UpdateFirmwareTests(unittest.TestCase):
         with self.assertRaises(updater.UpdateError):
             updater.prepare_files(archive_path)
         self.assertFalse((self.root / "escape.c").exists())
+        self.assert_cleaned()
+
+    def make_sdk_zip(self, path=None):
+        archive_path = path or self.root / "cached SDK.zip"
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for source in self.sdk.rglob("*"):
+                if source.is_file():
+                    archive.write(source, source.relative_to(self.sdk).as_posix())
+        return archive_path
+
+    def test_zip_cache_is_reused_and_never_patched_with_project_firmware(self):
+        archive = self.make_sdk_zip()
+        files = updater.prepare_files(archive)
+        real_extract = updater.extract_sdk
+        with patch.object(updater, "extract_sdk", wraps=real_extract) as extract, \
+             contextlib.redirect_stdout(io.StringIO()):
+            with updater.temporary_sdk(archive, files):
+                pass
+            cache = next((self.data / "sdk-cache").glob("*/sdk"))
+            before = {path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}
+            for entry in files:
+                self.assertEqual((cache / entry.relative).read_bytes(), entry.original)
+            with updater.temporary_sdk(archive, files) as staging:
+                self.assertEqual((staging / files[0].relative).read_bytes(), files[0].content)
+            extract.assert_called_once()
+            self.assertEqual({path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}, before)
+        self.assert_cleaned()
+
+    def test_changed_zip_uses_a_new_original_cache(self):
+        archive = self.make_sdk_zip()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with updater.temporary_sdk(archive, updater.prepare_files(archive)):
+                pass
+            (self.sdk / "Libs/test.a").write_bytes(b"updated original library")
+            self.make_sdk_zip(archive)
+            with updater.temporary_sdk(archive, updater.prepare_files(archive)) as staging:
+                self.assertEqual((staging / "Libs/test.a").read_bytes(), b"updated original library")
+        self.assertEqual(len(list((self.data / "sdk-cache").glob("*/complete.json"))), 2)
+        self.assert_cleaned()
+
+    def test_cache_publication_retries_temporary_windows_lock(self):
+        archive = self.make_sdk_zip()
+        rename = Path.rename
+        attempts = []
+
+        def locked_once(source, destination):
+            attempts.append(source)
+            if len(attempts) == 1:
+                raise PermissionError("temporary cache file lock")
+            return rename(source, destination)
+
+        with patch.object(Path, "rename", new=locked_once), patch.object(updater.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with updater.temporary_sdk(archive, updater.prepare_files(archive)):
+                pass
+        self.assertEqual(len(attempts), 2)
+        self.assert_cleaned()
+
+    def test_incomplete_cache_is_rebuilt(self):
+        archive = self.make_sdk_zip()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with updater.temporary_sdk(archive, updater.prepare_files(archive)):
+                pass
+            cache = next((self.data / "sdk-cache").glob("*/sdk"))
+            (cache / "Libs/test.a").unlink()
+            with updater.temporary_sdk(archive, updater.prepare_files(archive)) as staging:
+                self.assertTrue((staging / "Libs/test.a").is_file())
+                self.assertTrue((cache / "Libs/test.a").is_file())
+        self.assert_cleaned()
+
+    def test_interrupted_extraction_is_not_saved_as_a_complete_cache(self):
+        archive = self.make_sdk_zip()
+        files = updater.prepare_files(archive)
+        with patch.object(updater, "extract_sdk", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            with updater.temporary_sdk(archive, files):
+                self.fail("Extraction should have stopped")
+        self.assertEqual(list((self.data / "sdk-cache").iterdir()), [])
         self.assert_cleaned()
 
     def test_cleanup_retries_temporary_windows_file_locks(self):
