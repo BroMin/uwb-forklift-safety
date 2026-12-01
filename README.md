@@ -100,13 +100,13 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 ## 저장소 구조
 
 ```
-uwb_diagnose.py 연결된 UWB 모듈 진단·실행 모드 전환
-host/           호스트 스크립트 (Raspberry Pi)
-firmware/       Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
-scripts/        빌드·플래시 셸 스크립트
-docs/           인수인계·기술문서·캘리브레이션 기록
-data/           회귀 검증용 참조 로그
-archive/        기각된 접근 (CLI TSYNC) — 근거 보존
+scan_update_modules.py  연결된 UWB 모듈 진단·실행 모드 전환
+host/                   호스트 스크립트 (Raspberry Pi)
+firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
+scripts/                빌드·플래시 셸 스크립트
+docs/                   인수인계·기술문서·캘리브레이션 기록
+data/                   회귀 검증용 참조 로그
+archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 ```
 
 ### host/
@@ -265,7 +265,7 @@ SYNCM 1         → TXTS: xx 0x... 줄이 흐르는지 확인
 
 ```bash
 python3 -m pip install pyserial
-python3 uwb_diagnose.py
+python3 scan_update_modules.py
 ```
 
 스크립트는 J-Link 또는 DWM3001로 식별되는 포트를 찾아 기본 230400 baud로 조회한다.
@@ -287,13 +287,13 @@ python3 uwb_diagnose.py
 선택 도중 Enter 또는 `q`를 입력하면 종료한다.
 전환 결과는 모듈별로 다시 조회해 표시한다. 실행 중인 모드만 바뀌며 재부팅 시에는
 보드에 저장된 기본 모드로 돌아간다. 지게차 운용 시 동기 마스터는 RX1 한 대에 설정한다.
-진단만 하려면 `python3 uwb_diagnose.py --scan-only`를 실행한다.
+진단만 하려면 `python3 scan_update_modules.py --scan-only`를 실행한다.
 
 자동 검색에서 빠진 어댑터는 `--port`로 지정한다. Windows의 포트 이름은 `COM3`과
 같은 형식이다. `--seconds`는 UWB 관측 시간을 조절한다.
 
 ```bash
-python3 uwb_diagnose.py --port /dev/ttyACM0 --seconds 5
+python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 ```
 
 ### 3. 실시간 측위

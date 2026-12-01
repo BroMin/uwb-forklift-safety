@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import uwb_diagnose as diagnose
+import scan_update_modules as diagnose
 
 
 class MockBoard:
@@ -150,7 +150,7 @@ class ModeChangeTests(unittest.TestCase):
         master.traffic.tx = 125
         master.traffic.rx[2] = 31
         results = {"COM3": self.module, "COM4": diagnose.Result("COM4", app="NONE"), "COM5": master}
-        argv = ["uwb_diagnose.py", "--port", "COM3", "--port", "COM4", "--port", "COM5", "--scan-only"]
+        argv = ["scan_update_modules.py", "--port", "COM3", "--port", "COM4", "--port", "COM5", "--scan-only"]
         with (patch.dict(sys.modules, modules),
               patch.object(sys, "argv", argv),
               patch.object(diagnose, "probe", side_effect=lambda serial, port, sn, args: results[port]),

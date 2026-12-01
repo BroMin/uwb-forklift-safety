@@ -7,7 +7,7 @@ __pycache__/
 
 !README.md
 !.gitignore
-!/uwb_diagnose.py
+!/scan_update_modules.py
 
 !archive/.gitkeep
 !archive/**
