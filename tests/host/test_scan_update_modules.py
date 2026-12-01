@@ -140,7 +140,7 @@ class ModeChangeTests(unittest.TestCase):
         with (patch("builtins.input", side_effect=["1", ""]),
               patch.object(diagnose, "set_mode") as set_mode,
               redirect_stdout(io.StringIO())):
-            self.assertEqual(diagnose.configure_modules(None, None, [self.module], self.args), 0)
+            self.assertIsNone(diagnose.configure_modules(None, None, [self.module], self.args))
         set_mode.assert_not_called()
 
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
@@ -216,7 +216,8 @@ class InteractiveMenuTests(unittest.TestCase):
         self.assertNotIn("COM3", frames[1][1])
         self.assertIn("전환 대상 [1] COM6", frames[3][1])
         self.assertNotIn("무엇을 하시겠어요?", frames[3][1])
-        self.assertIn("[1] COM6 | 확인: SIMPLETX", frames[4][1])
+        self.assertIn("[1] COM6 | SIMPLETX (태그)", frames[4][1])
+        self.assertNotIn("확인: SIMPLETX", frames[4][1])
         self.assertIn("무엇을 하시겠어요?", frames[4][1])
         self.assertNotIn("전환 대상", frames[4][1])
         self.assertTrue(output.getvalue().startswith("\x1b[?1049h"))
@@ -251,10 +252,13 @@ class InteractiveMenuTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("무엇을 하시겠어요?"), 3)
         self.assertNotIn("\x1b", output.getvalue())
 
-    def test_failed_mode_change_also_rescans_and_keeps_the_error_visible(self):
+    def test_failed_mode_change_rescans_and_clears_the_transition_message(self):
         board = diagnose.Result("COM3", app="NONE")
         output = io.StringIO()
-        with (patch.object(diagnose, "scan_modules", side_effect=[[board], [board]]) as scan,
+        with (patch.dict("os.environ", {"TERM": "xterm-256color"}),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch.object(output, "isatty", return_value=True),
+              patch.object(diagnose, "scan_modules", side_effect=[[board], [board]]) as scan,
               patch.object(diagnose, "set_mode", side_effect=diagnose.ModeChangeError("응답 없음")),
               patch("builtins.input", side_effect=["1", "1", "3", "q"]),
               redirect_stdout(output)):
@@ -262,6 +266,9 @@ class InteractiveMenuTests(unittest.TestCase):
 
         self.assertEqual(scan.call_count, 2)
         self.assertIn("[1] COM3 | 전환 실패: 응답 없음", output.getvalue())
+        final_frame = output.getvalue().rsplit(self.clear_screen, 1)[-1]
+        self.assertIn("[1] COM3 | NONE (대기)", final_frame)
+        self.assertNotIn("전환 실패", final_frame)
 
 
 if __name__ == "__main__":

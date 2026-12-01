@@ -312,18 +312,18 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
     return None, observed
 
 
-def configure_modules(serial, list_ports, results, args, *, report=print, redraw=None):
+def configure_modules(serial, list_ports, results, args, *, redraw=None):
     modules = {str(i): result for i, result in enumerate(results, 1)}
     if not modules:
-        report("선택할 모듈이 없습니다.")
+        print("선택할 모듈이 없습니다.")
         return 1
     target = prompt_choice("\n장치 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
     if not target:
-        return 0
+        return None
     if target == "all":
         selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
         if not selected:
-            report("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
+            print("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
             return 1
     else:
         selected = [(target, modules[target])]
@@ -336,7 +336,7 @@ def configure_modules(serial, list_ports, results, args, *, report=print, redraw
         print(f"  {index}. {mode_label(*mode)}")
     choice = prompt_choice("모드 번호 [1~4] (Enter로 돌아가기) > ", MODE_CHOICES)
     if not choice:
-        return 0
+        return None
 
     mode = MODE_CHOICES[choice]
     if redraw is not None:
@@ -361,20 +361,18 @@ def configure_modules(serial, list_ports, results, args, *, report=print, redraw
             if can_check_blinks:
                 anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
                 if anchor:
-                    report(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                    print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
                     continue
                 rf_status = "앵커에서 새 태그 Blink 2건 미확인" if observed else "관측 가능한 앵커 포트 없음"
             elif len(selected) != 1:
                 rf_status = "여러 모듈 전환으로 태그 송신원 구분 불가"
             else:
                 rf_status = "초기 스캔에 태그 신호 또는 SIMPLETX 장치가 있어 송신원 구분 불가"
-            report(f"{label} | 전환 실패: {error} · {rf_status}")
+            print(f"{label} | 전환 실패: {error} · {rf_status}")
             failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
-            report(f"{label} | 전환 실패: {error}")
+            print(f"{label} | 전환 실패: {error}")
             failed = True
-        else:
-            report(f"{label} | 확인: {mode_label(*mode)}")
     return int(failed)
 
 
@@ -444,12 +442,9 @@ def interactive_menu(serial, list_ports, args):
             return scan_modules(serial, list_ports, args)
 
         results = rescan()
-        messages = []
         change_failed = 0
         while True:
             show_results()
-            for message in messages:
-                print(message)
             print("\n작업 메뉴 · 무엇을 하시겠어요?")
             print("  1. 모드 변경 (다음 화면에서 장치 번호 선택)")
             print("  2. 다시 스캔")
@@ -460,13 +455,11 @@ def interactive_menu(serial, list_ports, args):
             if not action:
                 return int(change_failed or scan_failed(results))
 
-            messages = []
             if action == "1":
                 change_failed = configure_modules(
-                    serial, list_ports, results, args,
-                    report=messages.append, redraw=show_results if can_redraw else None,
+                    serial, list_ports, results, args, redraw=show_results if can_redraw else None,
                 )
-                if not messages:
+                if change_failed is None:
                     continue
             else:
                 change_failed = 0
