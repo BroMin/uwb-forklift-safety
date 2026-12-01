@@ -101,7 +101,7 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 
 ```
 host/           호스트 스크립트 (Raspberry Pi)
-firmware/       Qorvo DW3_QM33_SDK 1.1.1 수정 파일만
+firmware/       Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
 scripts/        빌드·플래시 셸 스크립트
 docs/           인수인계·기술문서·캘리브레이션 기록
 data/           회귀 검증용 참조 로그
@@ -121,15 +121,31 @@ archive/        기각된 접근 (CLI TSYNC) — 근거 보존
 | `uwb_twr_test.py` | TWR 다지점 검증 + 그래프 |
 | `uwb_tdoa_only.py` | TDoA 단독 한계 실증 |
 
-### firmware/ — SDK 어디에 넣는가
+### firmware/ — SDK와 같은 상대경로
+
+`firmware` 아래 파일은 SDK 루트를 기준으로 한 경로와 같게 배치한다.
+업데이트 스크립트가 파일을 자동 탐색하므로 별도 경로 목록은 작성하지 않는다.
 
 ```
-simpletx.c        → Src/Apps/Src/simpletx/
-task_listener.c   → Src/Apps/Src/listener/
-listener_fn.c     → Src/Apps/Src/listener/
-HAL_uart.c        → Src/HAL/Src/nrfx/
-cmd_fn.c          → Src/common/cmd/
-project_CLI.cmake → Projects/FreeRTOS/CLI/DWM3001CDK/
+firmware/
+├── update_firmware.py
+├── Projects/FreeRTOS/CLI/
+│   ├── Common/cmakefiles/CLI-FreeRTOS.cmake
+│   └── DWM3001CDK/project_CLI.cmake
+└── Src/
+    ├── HAL/Src/nrfx/HAL_uart.c
+    └── Apps/Src/
+        ├── common/
+        │   ├── CMakeLists.txt
+        │   └── cmd/cmd_fn.c
+        ├── listener/
+        │   ├── listener_fn.c
+        │   └── task_listener.c
+        └── simpletx/
+            ├── CMakeLists.txt
+            ├── simpletx.c
+            ├── simpletx.h
+            └── task_simpletx.c
 ```
 
 ---
@@ -137,6 +153,35 @@ project_CLI.cmake → Projects/FreeRTOS/CLI/DWM3001CDK/
 ## 사용법
 
 ### 1. 빌드 · 플래시
+
+Python 3.9 이상, CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요하다.
+`firmware/update_firmware.py`의 `DIRECTORY_SDK`에 원본 SDK 루트 폴더 또는 ZIP의
+절대경로를 직접 적은 뒤 저장소 루트에서 실행한다.
+
+```bash
+python3 firmware/update_firmware.py
+```
+
+검색된 장치의 번호 또는 `all`을 선택하고, SDK 경로·펌웨어 상대경로·변경 파일을
+확인한 뒤 `Y`를 입력한다. 원본 SDK를 `data` 아래 임시 폴더에 준비하고 수정 파일을
+같은 경로에 덮어쓴 뒤 빌드·업데이트한다. 원본 SDK는 변경하지 않는다.
+임시 SDK와 빌드 결과는 성공·오류·Ctrl+C 종료 시 삭제한다.
+
+SDK 준비 중에는 진행률·처리 파일 수·용량을 표시한다. ZIP은 폴더 준비와 압축 해제,
+폴더 입력은 파일 복사로 나누어 표시하며, 큰 파일을 처리하는 중에도 진행률이 갱신된다.
+폴더 준비는 폴더 수, 파일 복사·압축 해제는 처리한 바이트를 기준으로 백분율을 계산한다.
+표시는 최대 초당 2회 갱신하고, 각 단계가 완료되면 `100.0%`를 표시한다.
+
+진행 표시 예:
+
+```text
+SDK 폴더 준비: 100.0% | 5,441/5,441 폴더
+SDK 압축 해제:  42.3% | 4,900/11,800 파일 | 231.6/547.5 MiB
+SDK 압축 해제: 100.0% | 11,800/11,800 파일 | 547.5/547.5 MiB
+```
+
+역할 저장과 `SYNCM` 설정, 재부팅 후 동작 확인은 별도로 진행한다.
+기존 Raspberry Pi alias를 사용할 때는 다음 명령을 사용한다.
 
 ```bash
 cleanbuild          # SDK 재빌드

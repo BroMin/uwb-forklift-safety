@@ -308,6 +308,56 @@ def show_plan(sdk, files, selected):
     print("임시 SDK와 빌드 결과는 업데이트 종료 시 삭제합니다.")
 
 
+class SDKProgress:
+    """파일 수와 전송 바이트를 집계하며 진행 표시를 초당 두 번까지 갱신한다."""
+
+    def __init__(self, title, total_files, total_bytes=0, unit="파일"):
+        self.title = title
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self.unit = unit
+        self.files_done = 0
+        self.bytes_done = 0
+        self.last_update = 0.0
+        self.last_width = 0
+        self.terminal = sys.stdout.isatty()
+        self.display(force=True)
+
+    def display(self, *, force=False, finished=False):
+        now = time.monotonic()
+        if not force and now - self.last_update < 0.5:
+            return
+        fraction = self.bytes_done / self.total_bytes if self.total_bytes else (
+            self.files_done / self.total_files if self.total_files else 0.0
+        )
+        percent = 100.0 if finished else min(99.9, fraction * 100)
+        message = f"{self.title}: {percent:5.1f}% | {self.files_done:,}/{self.total_files:,} {self.unit}"
+        if self.total_bytes:
+            message += f" | {self.bytes_done / 1024**2:.1f}/{self.total_bytes / 1024**2:.1f} MiB"
+        if self.terminal:
+            print("\r" + message.ljust(self.last_width), end="\n" if finished else "", flush=True)
+        else:
+            print(message, flush=True)
+        self.last_width = len(message)
+        self.last_update = now
+
+    def copy_stream(self, source, target):
+        while True:
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            target.write(chunk)
+            self.bytes_done += len(chunk)
+            self.display()
+
+    def file_done(self):
+        self.files_done += 1
+        self.display()
+
+    def finish(self):
+        self.display(force=True, finished=True)
+
+
 def copy_sdk(sdk, staging):
     """SDK 원본 전체를 복사하거나 ZIP을 임시 폴더 안에만 푼다."""
     def ignore(directory, names):
@@ -323,18 +373,50 @@ def copy_sdk(sdk, staging):
     print(f"원본 SDK 준비 중: {sdk}", flush=True)
     with SDKSource(sdk) as original:
         if original.archive is None:
-            shutil.copytree(sdk, staging, ignore=ignore, dirs_exist_ok=True)
+            print("원본 SDK 파일 목록 확인 중...", flush=True)
+            total_files = total_bytes = 0
+
+            def scan_error(error):
+                raise error
+
+            for directory, subdirectories, filenames in os.walk(sdk, onerror=scan_error):
+                ignored = set(ignore(directory, subdirectories + filenames))
+                subdirectories[:] = [name for name in subdirectories if name not in ignored]
+                for name in filenames:
+                    if name not in ignored:
+                        total_files += 1
+                        total_bytes += (Path(directory) / name).stat().st_size
+            progress = SDKProgress("SDK 파일 복사", total_files, total_bytes)
+
+            def copy_file(source, destination):
+                if not Path(source).is_file():
+                    raise UpdateError(f"일반 파일이 아닌 SDK 경로입니다: {source}")
+                with open(source, "rb") as reader, open(destination, "wb") as writer:
+                    progress.copy_stream(reader, writer)
+                shutil.copystat(source, destination)
+                progress.file_done()
+                return destination
+
+            shutil.copytree(sdk, staging, ignore=ignore, copy_function=copy_file, dirs_exist_ok=True)
+            progress.finish()
         else:
-            for relative in original.directories:
-                if not any(part in SDK_IGNORED_NAMES for part in relative.parts):
-                    sdk_path(staging, relative).mkdir(parents=True, exist_ok=True)
-            for relative, info in original.members.items():
-                if any(part in SDK_IGNORED_NAMES for part in relative.parts):
-                    continue
+            directories = [relative for relative in original.directories
+                           if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
+            members = [(relative, info) for relative, info in original.members.items()
+                       if not any(part in SDK_IGNORED_NAMES for part in relative.parts)]
+            folders = SDKProgress("SDK 폴더 준비", len(directories), unit="폴더")
+            for relative in directories:
+                sdk_path(staging, relative).mkdir(parents=True, exist_ok=True)
+                folders.file_done()
+            folders.finish()
+            progress = SDKProgress("SDK 압축 해제", len(members), sum(info.file_size for _, info in members))
+            for relative, info in members:
                 destination = sdk_path(staging, relative)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with original.archive.open(info) as source, destination.open("wb") as target:
-                    shutil.copyfileobj(source, target)
+                    progress.copy_stream(source, target)
+                progress.file_done()
+            progress.finish()
 
 
 def remove_temporary_sdk(staging, data):

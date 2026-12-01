@@ -365,10 +365,13 @@ class UpdateFirmwareTests(unittest.TestCase):
                     continue
                 archive.write(source, relative.as_posix())
             archive.writestr("empty-original-directory/", b"")
+            copied_entries = [info for info in archive.infolist() if not info.is_dir()
+                              and not any(part in updater.SDK_IGNORED_NAMES for part in Path(info.filename).parts)]
         before = archive_path.read_bytes()
         files = updater.prepare_files(archive_path)
         self.assertEqual(sum(entry.original is None for entry in files), 4)
-        with contextlib.redirect_stdout(io.StringIO()), updater.temporary_sdk(archive_path, files) as staging:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), updater.temporary_sdk(archive_path, files) as staging:
             for relative in self.firmware_paths:
                 self.assertEqual((staging / relative).read_bytes(), b"new firmware\n")
             for relative in self.preserved:
@@ -377,6 +380,40 @@ class UpdateFirmwareTests(unittest.TestCase):
                 self.assertFalse((staging / relative).exists())
             self.assertTrue((staging / "empty-original-directory").is_dir())
         self.assertEqual(archive_path.read_bytes(), before)
+        self.assertIn("SDK 폴더 준비: 100.0% | 1/1 폴더", output.getvalue())
+        self.assertIn(f"SDK 압축 해제: 100.0% | {len(copied_entries):,}/{len(copied_entries):,} 파일", output.getvalue())
+        self.assertNotIn("\r", output.getvalue())
+        self.assert_cleaned()
+
+    def test_large_file_progress_updates_before_file_is_finished(self):
+        clock = [0.0]
+
+        class TimedReader(io.BytesIO):
+            def read(self, size=-1):
+                clock[0] += 1.0
+                return super().read(size)
+
+        content = b"x" * (2 * 1024 * 1024)
+        output, copied = io.StringIO(), io.BytesIO()
+        with contextlib.redirect_stdout(output), patch.object(updater.time, "monotonic", side_effect=lambda: clock[0]):
+            progress = updater.SDKProgress("SDK 압축 해제", 1, len(content))
+            progress.copy_stream(TimedReader(content), copied)
+            progress.file_done()
+            progress.finish()
+        self.assertEqual(copied.getvalue(), content)
+        self.assertIn("50.0% | 0/1 파일 | 1.0/2.0 MiB", output.getvalue())
+        self.assertIn("100.0% | 1/1 파일 | 2.0/2.0 MiB", output.getvalue())
+
+    def test_folder_progress_counts_only_copied_files(self):
+        (self.sdk / "Libs/large.bin").write_bytes(b"a" * (1024 * 1024))
+        expected = [source for source in self.sdk.rglob("*") if source.is_file()
+                    and not any(part in updater.SDK_IGNORED_NAMES for part in source.relative_to(self.sdk).parts)]
+        before = self.snapshot()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), updater.temporary_sdk(self.sdk, updater.prepare_files(self.sdk)) as staging:
+            self.assertEqual((staging / "Libs/large.bin").read_bytes(), b"a" * (1024 * 1024))
+        self.assertIn(f"SDK 파일 복사: 100.0% | {len(expected):,}/{len(expected):,} 파일 | 1.0/1.0 MiB", output.getvalue())
+        self.assertEqual(self.snapshot(), before)
         self.assert_cleaned()
 
     def test_zip_paths_cannot_escape_temporary_sdk(self):
