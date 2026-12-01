@@ -247,8 +247,13 @@ def set_mode(serial, module, mode, args):
     app, sync_master = mode
     expected = IDLE_APPS if app == "NONE" else (app,)
     with open_reader(serial, module.port, args) as reader:
-        reader.query(b"STAT", "info", args.timeout)
-        if not reader.info or reader.info["Device"] != module.device:
+        for _ in range(3):
+            if reader.query(b"STAT", "info", args.timeout):
+                break
+        if not reader.info:
+            raise ModeChangeError("전환 전 STAT 응답 없음 (3회 재조회)")
+        device = reader.info["Device"]
+        if "DWM3001CDK" not in device.upper() or (module.device and device != module.device):
             raise ModeChangeError("전환 전 장치 확인 실패")
 
         apps = reader.info.get("Apps")
@@ -287,6 +292,7 @@ def prompt_choice(prompt, choices):
 
 def observe_tag_blinks(serial, list_ports, results, args, target_port):
     current_serials = {port.device: port.serial_number for port in list_ports.comports()}
+    observed = False
     for anchor in results:
         if anchor.port == target_port or anchor.app != "LISTENER" or anchor.problem:
             continue
@@ -299,20 +305,28 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
                 while monotonic() < deadline:
                     reader.read()
                     if len(reader.traffic.tag_sequences) >= 2:
-                        return anchor.port
+                        return anchor.port, True
+                observed = True
         except (serial.SerialException, OSError):
             continue
-    return None
+    return None, observed
 
 
 def configure_modules(serial, list_ports, results, args):
-    modules = {str(i): result for i, result in enumerate(results, 1) if result.app and not result.problem}
+    modules = {str(i): result for i, result in enumerate(results, 1)}
     if not modules:
-        print("모드를 전환할 수 있는 응답 장치가 없습니다.")
+        print("선택할 모듈이 없습니다.")
         return 1
     target = prompt_choice("\n전환할 모듈 번호 또는 all (응답 장치 전체, Enter로 종료) > ", [*modules, "all"])
     if not target:
         return 0
+    if target == "all":
+        selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
+        if not selected:
+            print("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
+            return 1
+    else:
+        selected = [(target, modules[target])]
 
     for index, mode in MODE_CHOICES.items():
         print(f"  {index}. {mode_label(*mode)}")
@@ -321,7 +335,6 @@ def configure_modules(serial, list_ports, results, args):
         return 0
 
     mode = MODE_CHOICES[choice]
-    selected = modules.items() if target == "all" else [(target, modules[target])]
     # The RF address is shared by all project tags. Only use new Blink reports as
     # a fallback after starting one board when the initial scan saw no other tag.
     can_check_blinks = len(selected) == 1 and not any(
@@ -338,14 +351,18 @@ def configure_modules(serial, list_ports, results, args):
                 raise ModeChangeError("USB 일련번호가 변경됐거나 장치가 분리됐습니다.")
             set_mode(serial, module, mode, args)
         except SimpleTxStatusTimeout as error:
-            anchor = None
             if can_check_blinks:
-                anchor = observe_tag_blinks(serial, list_ports, results, args, module.port)
-            if anchor:
-                print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
+                if anchor:
+                    print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                    continue
+                rf_status = "앵커에서 새 태그 Blink 2건 미확인" if observed else "관측 가능한 앵커 포트 없음"
+            elif len(selected) != 1:
+                rf_status = "여러 모듈 전환으로 태그 송신원 구분 불가"
             else:
-                print(f"{label} | 전환 실패: {error}")
-                failed = True
+                rf_status = "초기 스캔에 태그 신호 또는 SIMPLETX 장치가 있어 송신원 구분 불가"
+            print(f"{label} | 전환 실패: {error} · {rf_status}")
+            failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
             print(f"{label} | 전환 실패: {error}")
             failed = True
