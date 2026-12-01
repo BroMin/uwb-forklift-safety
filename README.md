@@ -100,6 +100,7 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 ## 저장소 구조
 
 ```
+uwb_diagnose.py 연결된 UWB 모듈의 모드·통신 진단
 host/           호스트 스크립트 (Raspberry Pi)
 firmware/       Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
 scripts/        빌드·플래시 셸 스크립트
@@ -254,6 +255,30 @@ screenrx1
 ```
 STAT            → "Current App":"LISTENER" 확인
 SYNCM 1         → TXTS: xx 0x... 줄이 흐르는지 확인
+```
+
+### 연결된 UWB 모듈 진단
+
+보드를 J9 USB 포트로 연결한다. `screen`이나 실시간 측위 프로그램이 해당 시리얼
+포트를 사용 중이면 종료한다. `pyserial`이 설치된 Python 3.9 이상 환경에서
+저장소 루트의 진단 스크립트를 실행한다.
+
+```bash
+python3 -m pip install pyserial
+python3 uwb_diagnose.py
+```
+
+스크립트는 J-Link 또는 DWM3001로 식별되는 포트를 찾아 기본 230400 baud로 조회한다.
+`STAT` 응답에서 `LISTENER`(앵커), `SIMPLETX`(태그) 등 현재 모드와 UART 응답 시간을
+표시한다. 앵커에서는 동기 마스터 설정을 조회하고 기본 3초 동안 동기·태그 프레임
+수신 건수, 동기 송신 보고, 송신 타임아웃과 보고 형식 오류를 집계한다.
+태그의 무선 송신 여부는 앵커의 태그 수신 건수로 확인한다. 모드나 설정을 바꾸지 않는다.
+
+자동 검색에서 빠진 어댑터는 `--port`로 지정한다. Windows의 포트 이름은 `COM3`과
+같은 형식이다. `--seconds`는 UWB 관측 시간을 조절한다.
+
+```bash
+python3 uwb_diagnose.py --port /dev/ttyACM0 --seconds 5
 ```
 
 ### 3. 실시간 측위

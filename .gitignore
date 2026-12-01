@@ -7,6 +7,7 @@ __pycache__/
 
 !README.md
 !.gitignore
+!/uwb_diagnose.py
 
 !archive/.gitkeep
 !archive/**
