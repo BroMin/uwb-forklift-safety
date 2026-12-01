@@ -312,29 +312,36 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
     return None, observed
 
 
-def configure_modules(serial, list_ports, results, args):
+def configure_modules(serial, list_ports, results, args, *, report=print, redraw=None):
     modules = {str(i): result for i, result in enumerate(results, 1)}
     if not modules:
-        print("선택할 모듈이 없습니다.")
+        report("선택할 모듈이 없습니다.")
         return 1
-    target = prompt_choice("\n전환할 모듈 번호 또는 all (응답 장치 전체, Enter로 종료) > ", [*modules, "all"])
+    target = prompt_choice("\n전환할 모듈 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
     if not target:
         return 0
     if target == "all":
         selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
         if not selected:
-            print("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
+            report("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
             return 1
     else:
         selected = [(target, modules[target])]
 
+    if redraw is not None:
+        redraw()
+        selection = "응답 장치 전체" if target == "all" else f"[{target}] {modules[target].port}"
+        print(f"\n전환 대상 {selection}")
     for index, mode in MODE_CHOICES.items():
         print(f"  {index}. {mode_label(*mode)}")
-    choice = prompt_choice("전환할 모드 번호 (Enter로 종료) > ", MODE_CHOICES)
+    choice = prompt_choice("전환할 모드 번호 (Enter로 돌아가기) > ", MODE_CHOICES)
     if not choice:
         return 0
 
     mode = MODE_CHOICES[choice]
+    if redraw is not None:
+        redraw()
+        print(f"\n{mode_label(*mode)}로 변경 중...", flush=True)
     # The RF address is shared by all project tags. Only use new Blink reports as
     # a fallback after starting one board when the initial scan saw no other tag.
     can_check_blinks = len(selected) == 1 and not any(
@@ -354,20 +361,20 @@ def configure_modules(serial, list_ports, results, args):
             if can_check_blinks:
                 anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
                 if anchor:
-                    print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                    report(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
                     continue
                 rf_status = "앵커에서 새 태그 Blink 2건 미확인" if observed else "관측 가능한 앵커 포트 없음"
             elif len(selected) != 1:
                 rf_status = "여러 모듈 전환으로 태그 송신원 구분 불가"
             else:
                 rf_status = "초기 스캔에 태그 신호 또는 SIMPLETX 장치가 있어 송신원 구분 불가"
-            print(f"{label} | 전환 실패: {error} · {rf_status}")
+            report(f"{label} | 전환 실패: {error} · {rf_status}")
             failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
-            print(f"{label} | 전환 실패: {error}")
+            report(f"{label} | 전환 실패: {error}")
             failed = True
         else:
-            print(f"{label} | 확인: {mode_label(*mode)}")
+            report(f"{label} | 확인: {mode_label(*mode)}")
     return int(failed)
 
 
@@ -376,6 +383,90 @@ def positive_seconds(value):
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("0보다 큰 유한한 초를 입력하세요.")
     return seconds
+
+
+def scan_modules(serial, list_ports, args):
+    available = {port.device: port for port in sorted(list_ports.comports())}
+    ports = list(dict.fromkeys(args.port)) if args.port else [name for name, port in available.items() if is_candidate(port)]
+    if not ports:
+        return []
+
+    with ThreadPoolExecutor(max_workers=len(ports)) as executor:
+        jobs = [
+            executor.submit(probe, serial, port, getattr(available.get(port), "serial_number", None), args)
+            for port in ports
+        ]
+        return [job.result() for job in jobs]
+
+
+def print_scan(results, baud):
+    if not results:
+        print("DWM3001CDK 후보 포트가 없습니다. 다른 USB-UART 어댑터는 --port로 지정하세요.")
+        return
+
+    print(f"{baud} baud | 검사 포트 {', '.join(result.port for result in results)}")
+    # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
+    tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
+        result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
+    )
+    for index, result in enumerate(results, 1):
+        print_result(index, result, tag_observed)
+
+
+def scan_failed(results):
+    return not results or any(not result.app or result.problem for result in results)
+
+
+@contextmanager
+def terminal_screen():
+    term = os.environ.get("TERM")
+    supports_ansi = term != "dumb" and (os.name != "nt" or bool(term or os.environ.get("WT_SESSION")))
+    redraw = sys.stdin.isatty() and sys.stdout.isatty() and supports_ansi
+    if redraw:
+        print("\x1b[?1049h", end="", flush=True)
+    try:
+        yield redraw
+    finally:
+        if redraw:
+            print("\x1b[?1049l", end="", flush=True)
+
+
+def interactive_menu(serial, list_ports, args):
+    with terminal_screen() as can_redraw:
+        def show_results():
+            if can_redraw:
+                print("\x1b[2J\x1b[H", end="")
+            print_scan(results, args.baud)
+
+        def rescan():
+            print("\n모듈 스캔 중...", flush=True)
+            return scan_modules(serial, list_ports, args)
+
+        results = rescan()
+        messages = []
+        change_failed = 0
+        while True:
+            show_results()
+            for message in messages:
+                print(message)
+            print("\n무엇을 하시겠어요?")
+            print("  1. 모드 변경")
+            print("  2. 다시 스캔")
+            action = prompt_choice("작업 선택 (Enter 또는 q로 종료) > ", ("1", "2"))
+            if not action:
+                return int(change_failed or scan_failed(results))
+
+            messages = []
+            if action == "1":
+                change_failed = configure_modules(
+                    serial, list_ports, results, args,
+                    report=messages.append, redraw=show_results if can_redraw else None,
+                )
+                if not messages:
+                    continue
+            else:
+                change_failed = 0
+            results = rescan()
 
 
 def main():
@@ -395,30 +486,14 @@ def main():
     except ImportError:
         parser.exit(2, "pyserial이 필요합니다. python -m pip install pyserial\n")
 
-    available = {port.device: port for port in sorted(list_ports.comports())}
-    ports = list(dict.fromkeys(args.port)) if args.port else [name for name, port in available.items() if is_candidate(port)]
-    if not ports:
-        print("DWM3001CDK 후보 포트가 없습니다. 다른 USB-UART 어댑터는 --port로 지정하세요.")
-        return 1
-
-    print(f"{args.baud} baud | 검사 포트 {', '.join(ports)}", flush=True)
-    with ThreadPoolExecutor(max_workers=len(ports)) as executor:
-        jobs = [
-            executor.submit(probe, serial, port, getattr(available.get(port), "serial_number", None), args)
-            for port in ports
-        ]
-        results = [job.result() for job in jobs]
-    # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
-    tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
-        result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
-    )
-    for index, result in enumerate(results, 1):
-        print_result(index, result, tag_observed)
-    scan_failed = any(not result.app or result.problem for result in results)
     if args.scan_only:
-        return int(scan_failed)
-    change_failed = configure_modules(serial, list_ports, results, args)
-    return int(scan_failed or change_failed)
+        results = scan_modules(serial, list_ports, args)
+        print_scan(results, args.baud)
+        return int(scan_failed(results))
+    try:
+        return interactive_menu(serial, list_ports, args)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

@@ -181,5 +181,73 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(statuses, ["\x1b[32m정상 작동 중\x1b[0m"] * 2 + ["\x1b[31m작동 미확인\x1b[0m"] * 2)
 
 
+class InteractiveMenuTests(unittest.TestCase):
+    args = SimpleNamespace(baud=230400)
+    serial = SimpleNamespace(SerialException=OSError)
+    list_ports = SimpleNamespace(comports=lambda: [])
+    clear_screen = "\x1b[2J\x1b[H"
+
+    def test_rescan_replaces_ports_and_mode_change_rescans_before_return(self):
+        old = diagnose.Result("COM3", app="NONE")
+        new = diagnose.Result("COM6", app="NONE")
+        changed = diagnose.Result("COM6", app="SIMPLETX")
+        output = io.StringIO()
+        answers = iter(["2", "1", "1", "3", "q"])
+        frames = []
+
+        def answer(prompt):
+            frames.append((prompt, output.getvalue().rsplit(self.clear_screen, 1)[-1]))
+            return next(answers)
+
+        with (patch.dict("os.environ", {"TERM": "xterm-256color"}),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch.object(output, "isatty", return_value=True),
+              patch.object(diagnose, "scan_modules", side_effect=[[old], [new], [changed]]) as scan,
+              patch.object(diagnose, "set_mode") as set_mode,
+              patch("builtins.input", side_effect=answer),
+              redirect_stdout(output)):
+            self.assertEqual(diagnose.interactive_menu(self.serial, self.list_ports, self.args), 0)
+
+        self.assertEqual(scan.call_count, 3)
+        set_mode.assert_called_once_with(self.serial, new, diagnose.MODE_CHOICES["3"], self.args)
+        self.assertIn("무엇을 하시겠어요?", frames[0][1])
+        self.assertIn("COM3", frames[0][1])
+        self.assertIn("COM6", frames[1][1])
+        self.assertNotIn("COM3", frames[1][1])
+        self.assertIn("전환 대상 [1] COM6", frames[3][1])
+        self.assertNotIn("무엇을 하시겠어요?", frames[3][1])
+        self.assertIn("[1] COM6 | 확인: SIMPLETX", frames[4][1])
+        self.assertIn("무엇을 하시겠어요?", frames[4][1])
+        self.assertNotIn("전환 대상", frames[4][1])
+        self.assertTrue(output.getvalue().startswith("\x1b[?1049h"))
+        self.assertTrue(output.getvalue().endswith("\x1b[?1049l"))
+
+    def test_cancelling_either_selection_returns_to_menu_without_rescan(self):
+        board = diagnose.Result("COM3", app="NONE")
+        output = io.StringIO()
+        with (patch.object(diagnose, "scan_modules", return_value=[board]) as scan,
+              patch.object(diagnose, "set_mode") as set_mode,
+              patch("builtins.input", side_effect=["1", "", "1", "1", "", "q"]),
+              redirect_stdout(output)):
+            self.assertEqual(diagnose.interactive_menu(self.serial, self.list_ports, self.args), 0)
+
+        scan.assert_called_once_with(self.serial, self.list_ports, self.args)
+        set_mode.assert_not_called()
+        self.assertEqual(output.getvalue().count("무엇을 하시겠어요?"), 3)
+        self.assertNotIn("\x1b", output.getvalue())
+
+    def test_failed_mode_change_also_rescans_and_keeps_the_error_visible(self):
+        board = diagnose.Result("COM3", app="NONE")
+        output = io.StringIO()
+        with (patch.object(diagnose, "scan_modules", side_effect=[[board], [board]]) as scan,
+              patch.object(diagnose, "set_mode", side_effect=diagnose.ModeChangeError("응답 없음")),
+              patch("builtins.input", side_effect=["1", "1", "3", "q"]),
+              redirect_stdout(output)):
+            self.assertEqual(diagnose.interactive_menu(self.serial, self.list_ports, self.args), 1)
+
+        self.assertEqual(scan.call_count, 2)
+        self.assertIn("[1] COM3 | 전환 실패: 응답 없음", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
