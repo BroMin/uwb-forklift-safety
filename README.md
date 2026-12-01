@@ -123,12 +123,14 @@ archive/        기각된 접근 (CLI TSYNC) — 근거 보존
 
 ### firmware/ — SDK와 같은 상대경로
 
-`firmware` 아래 파일은 SDK 루트를 기준으로 한 경로와 같게 배치한다.
+`firmware` 아래 소스·빌드 설정 파일은 SDK 루트를 기준으로 한 경로와 같게 배치한다.
 업데이트 스크립트가 파일을 자동 탐색하므로 별도 경로 목록은 작성하지 않는다.
+업데이트 스크립트와 기기별 설정 JSON은 SDK 복사 대상에서 제외한다.
 
 ```
 firmware/
 ├── update_firmware.py
+├── update_firmware.json  # 기기별 설정: 자동 생성, Git 제외
 ├── Projects/FreeRTOS/CLI/
 │   ├── Common/cmakefiles/CLI-FreeRTOS.cmake
 │   └── DWM3001CDK/project_CLI.cmake
@@ -155,12 +157,36 @@ firmware/
 ### 1. 빌드 · 플래시
 
 Python 3.9 이상, CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요하다.
-`firmware/update_firmware.py`의 `DIRECTORY_SDK`에 원본 SDK 루트 폴더 또는 ZIP의
-절대경로를 직접 적은 뒤 저장소 루트에서 실행한다.
+설정은 스크립트와 같은 폴더의 `firmware/update_firmware.json`에서 읽는다.
+JSON이 없으면 첫 실행 시 소스의 기본값으로 생성하고, 이미 있으면 기존 값을 사용한다.
+저장소 루트에서 실행한다.
 
 ```bash
 python3 firmware/update_firmware.py
 ```
+
+처음 생성된 JSON의 `DIRECTORY_SDK`를 해당 기기의 원본 SDK 루트 폴더 또는 ZIP
+절대경로로 바꾸고 다시 실행한다. 설정을 편집하려면 장치 선택에서 `q` 또는
+Ctrl+C로 종료하면 된다. Python 소스의 설정 상수를 직접 수정할 필요는 없다.
+
+설정 예시 (`DIRECTORY_SDK`는 실제 경로로 수정):
+
+```json
+{
+  "DIRECTORY_SDK": "/absolute/path/to/DW3_QM33_SDK_1.1.1.zip",
+  "DIRECTORY_TARGET": "Projects/FreeRTOS/CLI/DWM3001CDK",
+  "BUILD_TYPE": "Debug",
+  "BUILD_JOBS": 4,
+  "DEVICE": "nrf52833_xxaa",
+  "FIRMWARE_HEX": "DWM3001CDK-CLI-FreeRTOS.hex"
+}
+```
+
+`DIRECTORY_TARGET`은 SDK 루트 기준 상대경로, `BUILD_TYPE`과 `BUILD_JOBS`는
+빌드 종류와 병렬 작업 수, `DEVICE`는 J-Link 대상 칩, `FIRMWARE_HEX`는 빌드 결과
+HEX 파일명이다. 잘못된 JSON이나 설정값은 기존 파일을 보존하고 오류로 알린다.
+이 JSON은 Git에서 제외되므로 기기별 경로 변경이 소스의 로컬 수정으로 남지 않는다.
+이후 실행과 코드 갱신 시에도 기존 JSON 설정을 유지한다.
 
 검색된 장치의 번호 또는 `all`을 선택하고, SDK 경로·펌웨어 상대경로·변경 파일을
 확인한 뒤 `Y`를 입력한다. 원본 SDK를 `data` 아래 임시 폴더에 준비하고 수정 파일을
