@@ -11,6 +11,9 @@
 #include "qplatform.h"
 #include "EventManager.h"
 #include "deca_dbg.h"
+#ifdef SIMPLETX_ACCEL_PROBE
+#include "accel_probe.h"
+#endif
 
 #define SIMPLETX_TASK_STACK_SIZE 2048
 #define TX_INTERVAL_MS 75
@@ -23,10 +26,16 @@ static void SimpleTXTask(void *arg)
 {
     (void)arg;
     simpletx_exit = 0;
+#ifdef SIMPLETX_ACCEL_PROBE
+    accel_probe_start();
+#endif
     while (!simpletx_exit) {
         simpletx_send_frame();
         qtime_msleep(TX_INTERVAL_MS);
     }
+#ifdef SIMPLETX_ACCEL_PROBE
+    accel_probe_stop();
+#endif
     simpletx_exit = 2;
     while (simpletx_exit == 2) qtime_msleep(1);
 }

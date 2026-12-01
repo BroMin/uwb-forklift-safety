@@ -27,6 +27,7 @@ import csv
 import datetime
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -74,6 +75,12 @@ TAG_K_M     = -0.643
 
 # 태그 프레임 추가 필드
 I_PSEQ, I_T1, I_SSEQ, I_T4 = 9, 10, 15, 16
+TAG_MAC = 0x0002
+ACCEL_FRAME_LEN = 31  # Includes the 2-byte FCS in the listener report.
+ACCEL_HEADER_IDX = 21
+ACCEL_HEADER = b'\xA5\x01'
+ACCEL_AXES = struct.Struct('>hhh')  # Signed X/Y/Z in mg.
+ACCEL_STALE_S = 1.0
 
 WIN           = 10   # 시계 모델 창 (AndyA 와 동일)
 PENDING       = 600  # 보류 큐. 앵커 간 로그 순서 어긋남을 흡수
@@ -259,6 +266,7 @@ class Tracker:
 
         #[9]: 계산 완료된 좌표의 대기 목록과 처리 통계 준비
         self.fixes = []               # (wall, seq, x, y, d1, dts, rsls), drain()이 가져간 뒤 목록을 비움
+        self._accel = None             # (수신 monotonic 시각, Blink 번호, (X, Y, Z) mg)
         self.stat  = defaultdict(int) # 누적 처리 횟수 및 정렬 진단값, 없는 키의 기본값은 0
         # wall은 호스트의 계산 시각 [s], 좌표/거리는 [m], dts는 RX2~4 시각차 [count], rsls는 RX1~4 신호 세기 [dBm]
 
@@ -306,7 +314,7 @@ class Tracker:
     def on_lstn(self, name, raw, lstn, rsl):
         """
         앵커의 LSTN 보고를 받아 Sync와 태그 경로로 나누고, 좌표 계산에 필요한 관측을 모음
-        name: 앵커 이름, raw: 수신 시각 [원시 count], lstn: 수신 프레임의 정수 바이트 목록
+        name: 앵커 이름, raw: 수신 시각 [원시 count], lstn: 수신 프레임 바이트
         rsl: 해당 앵커의 수신 신호 세기 [dBm]
         """
         with self.lock:
@@ -344,6 +352,11 @@ class Tracker:
             #[5]: RX1은 태그의 지연 보고를 읽고, RX2~4는 RX1 기준 번호로 정렬
             if name == MASTER:
                 gm = g
+                if mac == TAG_MAC and len(lstn) == ACCEL_FRAME_LEN:
+                    start = ACCEL_HEADER_IDX + len(ACCEL_HEADER)
+                    if bytes(lstn[ACCEL_HEADER_IDX:start]) == ACCEL_HEADER:
+                        axes = ACCEL_AXES.unpack(bytes(lstn[start:start + ACCEL_AXES.size]))
+                        self._accel = (time.monotonic(), seq, axes)
                 self._on_report(g, lstn)
             else:
                 if self.shift[name] is None and not self._align(name, g):
@@ -597,6 +610,10 @@ class Tracker:
                            d1, dts, rsls))
         self.stat['fix'] += 1
 
+    def latest_accel(self):
+        with self.lock:
+            return self._accel
+
     def drain(self):
         """
         계산 완료된 결과 목록을 반환하고 내부 대기 목록을 비움
@@ -693,7 +710,7 @@ def reader(sn, name, tr, stop):
             if not m:
                 continue
             try:
-                a = [int(x, 16) for x in m.group('lstn').split(',')] #쉼표로 구분된 16진수 바이트들을 정수 리스트로 변환
+                a = bytes(int(x, 16) for x in m.group('lstn').split(',')) # 쉼표로 구분된 16진수 값에서 프레임 바이트 복원
             except ValueError:
                 continue
             if len(a) < 11:
@@ -926,6 +943,18 @@ def main():
                           f't1없음 {s["no_t1"]:,}  '
                           f'태그모델없음 {s["no_tmodel"]:,}  '
                           f'거리이상 {s["bad_d1"]:,}')
+
+                    sample = tr.latest_accel()
+                    if sample is None:
+                        print('          태그 가속도 수신 대기')
+                    else:
+                        received, seq, (ax_mg, ay_mg, az_mg) = sample
+                        age = time.monotonic() - received
+                        if age >= ACCEL_STALE_S:
+                            print(f'          태그 가속도 수신 끊김 ({age:.1f}s 전)')
+                        else:
+                            print(f'          태그 가속도 X {ax_mg:+5d}  Y {ay_mg:+5d}  '
+                                  f'Z {az_mg:+5d} mg  (Blink {seq:02X})')
 
                 #[6-3-3]: 그래프가 있고 좌표가 쌓였으면 최근 궤적과 현재 위치 갱신
                 if ax is not None and xs:
