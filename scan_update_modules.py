@@ -6,7 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
@@ -21,6 +21,7 @@ from firmware.update_firmware import UpdateError, find_tool, parse_boards, run_j
 
 
 BAUD = 230400
+JLINK_TIMEOUT_S = 3
 J20_USB_ID = (0x1915, 0x520F)
 SERIAL_MAP = Path(__file__).resolve().parent / "data" / "id" / "usb_serial_numbers.json"
 TAG_MAC = 0x0002
@@ -170,7 +171,13 @@ class Result:
 def probe(serial, result, args):
     try:
         with open_reader(serial, result.port, args, native_usb=result.native_usb) as reader:
-            if not reader.query(b"STAT", "info", args.timeout):
+            deadline = monotonic() + args.timeout
+            first_timeout = args.timeout / 2 if result.native_usb else args.timeout
+            received = reader.query(b"STAT", "info", first_timeout)
+            remaining = deadline - monotonic()
+            if result.native_usb and not received and remaining > 0:
+                received = reader.query(b"STAT", "info", remaining)
+            if not received:
                 result.problem = "유효한 STAT 응답 없음"
             else:
                 result.device = reader.info["Device"]
@@ -226,9 +233,15 @@ def is_operating(result, tag_observed):
 
 def result_fields(index, result, tag_observed, use_color):
     mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
-    operating = is_operating(result, tag_observed)
-    status = "정상 작동 중" if operating else "작동 미확인"
-    status = color_text(status, 32 if operating else 31, use_color)
+    if not result.app or result.problem:
+        status, color = "통신 미확인", 31
+    elif result.app in IDLE_APPS:
+        status, color = "통신 정상", 32
+    elif is_operating(result, tag_observed):
+        status, color = "정상 작동 중", 32
+    else:
+        status, color = "통신 정상 · UWB 미확인", 33
+    status = color_text(status, color, use_color)
     codes = [f"[{color_text(group, 94, use_color)}]-[{role}]" for group, role in result.codes]
     fields = [f"[{index}]:", ", ".join(codes) if codes else "N/A"]
     fields.extend((f"J9S/N: {result.j9_serial or 'N/A'}", f"J20S/N: {result.j20_serial or 'N/A'}",
@@ -236,6 +249,8 @@ def result_fields(index, result, tag_observed, use_color):
     if result.pairing_problem:
         label = "SWD 검증 실패" if result.j20_serial else "짝 확인 실패"
         fields.append(f"{label} ({result.pairing_problem})")
+    if not result.port and result.problem:
+        fields.append(result.problem)
     return fields
 
 
@@ -342,10 +357,10 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
     return None, observed
 
 
-def configure_modules(serial, list_ports, results, args, *, redraw=None):
+def configure_modules(serial, list_ports, results, args, *, redraw=None, report=print):
     modules = {str(i): result for i, result in enumerate(results, 1)}
     if not modules:
-        print("선택할 모듈이 없습니다.")
+        report("선택할 모듈이 없습니다.")
         return 1
     target = prompt_choice("\n장치 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
     if not target:
@@ -353,11 +368,11 @@ def configure_modules(serial, list_ports, results, args, *, redraw=None):
     if target == "all":
         selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
         if not selected:
-            print("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
+            report("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
             return 1
     else:
         if not modules[target].port:
-            print(f"[{target}] 제어할 시리얼 포트가 없습니다.")
+            report(f"[{target}] 제어할 시리얼 포트가 없습니다.")
             return 1
         selected = [(target, modules[target])]
 
@@ -394,17 +409,17 @@ def configure_modules(serial, list_ports, results, args, *, redraw=None):
             if can_check_blinks:
                 anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
                 if anchor:
-                    print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                    report(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · STAT 미확인")
                     continue
                 rf_status = "앵커에서 새 태그 Blink 2건 미확인" if observed else "관측 가능한 앵커 포트 없음"
             elif len(selected) != 1:
                 rf_status = "여러 모듈 전환으로 태그 송신원 구분 불가"
             else:
                 rf_status = "초기 스캔에 태그 신호 또는 SIMPLETX 장치가 있어 송신원 구분 불가"
-            print(f"{label} | 전환 실패: {error} · {rf_status}")
+            report(f"{label} | 전환 실패: {error} · {rf_status}")
             failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
-            print(f"{label} | 전환 실패: {error}")
+            report(f"{label} | 전환 실패: {error}")
             failed = True
     return int(failed)
 
@@ -530,7 +545,7 @@ def read_j20_serial(executable, j9):
     # Select the generic core to avoid device-specific reset or unlock on attach.
     output = run_jlink(executable, [
         "exec SetAllowStopMode = 0", "connect", "mem32 0x10000100 1", "mem32 0x100000A4 2", "exit",
-    ], serial=j9, device="Cortex-M4", auto_connect=False, timeout=8, quiet=True)
+    ], serial=j9, device="Cortex-M4", auto_connect=False, timeout=JLINK_TIMEOUT_S, quiet=True)
     part = re.search(r"(?im)^\s*(?:0x)?10000100\s*[:=]\s*(?:0x)?00052833\b", output)
     address = re.search(
         r"(?im)^\s*(?:0x)?100000a4\s*[:=]\s*(?:0x)?([0-9a-f]{8})[ \t]+(?:0x)?([0-9a-f]{8})\b", output,
@@ -550,13 +565,54 @@ class Scan:
     notes: list[str] = field(default_factory=list)
 
 
+def probe_rows(serial, rows, args):
+    connected_count = sum(bool(row.port) for row in rows)
+    if not connected_count:
+        return rows
+
+    def inspect(row):
+        return probe(serial, row, args) if row.port else row
+
+    with ThreadPoolExecutor(max_workers=connected_count) as executor:
+        return list(executor.map(inspect, rows))
+
+
+def refresh_serial_status(serial, list_ports, scan, args):
+    ports_by_serial = defaultdict(list)
+    for port in list_ports.comports():
+        if port.serial_number:
+            ports_by_serial[port.serial_number].append(port)
+
+    rows = []
+    for previous in scan.results:
+        row = replace(previous, app="", device="", sync_master=None, traffic=Traffic(), problem="")
+        if row.serial_number:
+            candidates = ports_by_serial[row.serial_number]
+            if row.native_usb:
+                candidates = [port for port in candidates if is_j20(port)]
+            elif row.j9_serial:
+                candidates = [port for port in candidates if port.vid == 0x1366]
+            if len(candidates) == 1:
+                row.port = candidates[0].device
+            else:
+                row.port = ""
+                row.problem = "이전 시리얼 포트를 확인하지 못함 · 다시 스캔 필요"
+        rows.append(row)
+    port_counts = Counter(row.port for row in rows if row.port)
+    for row in rows:
+        if port_counts[row.port] > 1:
+            row.port = ""
+            row.problem = "시리얼 포트가 여러 행과 일치함 · 다시 스캔 필요"
+    return replace(scan, results=probe_rows(serial, rows, args))
+
+
 def discover_j9_probes(j9_ports, include_all_probes, notes):
     detected_probes = set()
     executable = None
     if include_all_probes or j9_ports:
         try:
             executable = find_tool("JLink.exe", "JLinkExe")
-            output = run_jlink(executable, ["ShowEmuList USB", "exit"], timeout=8, quiet=True)
+            output = run_jlink(executable, ["ShowEmuList USB", "exit"], timeout=JLINK_TIMEOUT_S, quiet=True)
             detected_probes = {number for serial_number in parse_boards(output)
                                if (number := j9_serial_number(serial_number))}
         except TimeoutExpired as error:
@@ -640,15 +696,9 @@ def scan_modules(serial, list_ports, args):
                 rows.append(Result(port, j20_serial=j20, native_usb=True, codes=codes))
     rows.extend(Result(port) for port in other_ports)
 
-    if rows:
-        def inspect(row):
-            if row.port:
-                row.serial_number = getattr(available.get(row.port), "serial_number", None) or ""
-                return probe(serial, row, args)
-            return row
-
-        with ThreadPoolExecutor(max_workers=len(rows)) as executor:
-            scan.results = list(executor.map(inspect, rows))
+    for row in rows:
+        row.serial_number = getattr(available.get(row.port), "serial_number", None) or ""
+    scan.results = probe_rows(serial, rows, args)
     return scan
 
 
@@ -668,7 +718,7 @@ def print_scan(scan, baud):
     widths = [max(map(terminal_width, column)) for column in zip(*rows)]
     for row in rows:
         aligned = [value + " " * (width - terminal_width(value)) for value, width in zip(row[:-1], widths)]
-        aligned.append(row[-1])
+        aligned.extend(row[len(aligned):])
         print(f"{aligned[0]} {' | '.join(aligned[1:])}")
     for note in scan.notes:
         print(note)
@@ -711,8 +761,11 @@ def interactive_menu(serial, list_ports, args):
 
         scan = rescan()
         change_failed = 0
+        change_messages = []
         while True:
             show_results()
+            if change_messages:
+                print("\n" + "\n".join(change_messages))
             print("\n작업 메뉴 · 무엇을 하시겠어요?")
             print("  1. 모드 변경 (다음 화면에서 장치 번호 선택)")
             print("  2. 다시 스캔")
@@ -724,14 +777,21 @@ def interactive_menu(serial, list_ports, args):
                 return int(change_failed or scan_failed(scan.results) or bool(scan.warnings))
 
             if action == "1":
-                change_failed = configure_modules(
+                messages = []
+                outcome = configure_modules(
                     serial, list_ports, scan.results, args, redraw=show_results if can_redraw else None,
+                    report=messages.append,
                 )
-                if change_failed is None:
+                if outcome is None:
                     continue
+                change_failed = outcome
+                change_messages = messages
+                print("\n시리얼 상태 확인 중...", flush=True)
+                scan = refresh_serial_status(serial, list_ports, scan, args)
             else:
                 change_failed = 0
-            scan = rescan()
+                change_messages = []
+                scan = rescan()
 
 
 def main():
