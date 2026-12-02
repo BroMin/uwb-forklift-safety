@@ -63,6 +63,7 @@ const char COMMENT_IDLETIME_OPTIONS[] = {"IDLE time commands"};
 extern const app_definition_t idle_app[];
 #ifdef LISTENER_ENABLED
 extern const app_definition_t helpers_app_listener[];
+extern volatile bool g_sync_master;
 #endif
 extern const app_definition_t helpers_app_fira[];
 extern struct l1_config_platform_ops l1_config_platform_ops;
@@ -399,7 +400,7 @@ REG_FN(f_listener_cfg)
 
 REG_FN(f_stat)
 {
-    const uint16_t max_stat_str = 350;
+    const uint16_t max_stat_str = 384;
     const char *ret = NULL;
     const char ver[] = FULL_VERSION;
 
@@ -408,6 +409,7 @@ REG_FN(f_stat)
     if (str)
     {
         extern const char ProjectName[];
+        const app_definition_t *app = AppGet();
         int str_len, hlen;
 
         /* Reserve space for length of JS object. */
@@ -416,7 +418,13 @@ REG_FN(f_stat)
 
         str_len += sprintf(&str[str_len], "{\"Info\":{\r\n");
         str_len += sprintf(&str[str_len], "\"Device\":\"%s\",\r\n", (char *)ProjectName);
-        str_len += sprintf(&str[str_len], "\"Current App\":\"%s\",\r\n", AppGet()->app_name);
+        str_len += sprintf(&str[str_len], "\"Current App\":\"%s\",\r\n", app->app_name);
+#ifdef LISTENER_ENABLED
+        if (app == &helpers_app_listener[0])
+        {
+            str_len += sprintf(&str[str_len], "\"Sync Master\":%s,\r\n", g_sync_master ? "true" : "false");
+        }
+#endif
         str_len += sprintf(&str[str_len], "\"Version\":\"%s\",\r\n", ver);
         str_len += sprintf(&str[str_len], "\"Build\":\"%s %s\",\r\n", __DATE__, __TIME__);
         str_len += sprintf(&str[str_len], "\"Apps\":[");

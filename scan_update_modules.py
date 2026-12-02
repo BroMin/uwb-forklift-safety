@@ -193,11 +193,17 @@ def probe(serial, result, args):
                     return result
                 result.app = reader.app
                 if result.app == "LISTENER":
-                    query_with_retry(reader, b"SYNCM", "sync_master", args.timeout)
+                    state = reader.info.get("Sync Master")
+                    if isinstance(state, bool):
+                        result.sync_master = state
+                    elif not query_with_retry(reader, b"SYNCM", "sync_master", args.timeout):
+                        if monotonic() < observation_end:
+                            reader.send(b"SYNCM")
 
             while monotonic() < observation_end:
                 reader.read()
-            result.sync_master = reader.sync_master if result.app == "LISTENER" else None
+            if result.app == "LISTENER" and result.sync_master is None:
+                result.sync_master = reader.sync_master
     except (serial.SerialException, OSError) as error:
         result.problem = f"시리얼 연결/입출력 오류 ({error})"
     return result

@@ -25,6 +25,7 @@ class MockBoard:
         self.commands = []
         self.pending = None
         self.sync_master = False
+        self.reports_sync_in_stat = False
         self.ignore_stop = False
         self.ignore_sync = False
         self.output = b""
@@ -49,9 +50,12 @@ class MockBoard:
         command = data.decode("ascii").rstrip("\r")
         self.commands.append(command)
         if command == "STAT":
+            sync_field = b""
+            if self.reports_sync_in_stat and self.app == "LISTENER":
+                sync_field = b',\r\n"Sync Master":' + json.dumps(self.sync_master).encode()
             payload = (b'{"Info":{\r\n"Device":"DWM3001CDK",\r\n"Current App":'
                        + json.dumps(self.app).encode() + b',\r\n"Apps":'
-                       + json.dumps(self.apps).encode() + b'}}')
+                       + json.dumps(self.apps).encode() + sync_field + b'}}')
             self.output += b'STAT\rJS%04X' % len(payload) + payload + b'\r\n'
             if self.pending:
                 self.app, self.pending = self.pending, None
@@ -230,6 +234,36 @@ class ModeChangeTests(unittest.TestCase):
         board.write(b"STAT\r")
         reader.read()
         self.assertEqual(reader.app, "LISTENER")
+
+    def test_scan_reads_both_sync_master_states_from_stat_without_another_command(self):
+        args = SimpleNamespace(baud=230400, timeout=1.0, seconds=0.0)
+        for state, label in ((True, "켜짐"), (False, "꺼짐")):
+            with self.subTest(state=state):
+                board = MockBoard(app="LISTENER")
+                board.reports_sync_in_stat = True
+                board.sync_master = state
+                serial = SimpleNamespace(Serial=lambda **options: board, SerialException=OSError)
+                result = diagnose.probe(serial, diagnose.Result("COM4"), args)
+
+                self.assertEqual(board.commands, ["STAT"])
+                self.assertIs(result.sync_master, state)
+                self.assertIn(f"동기 마스터 {label}", diagnose.mode_label(result.app, result.sync_master))
+
+    def test_scan_retries_legacy_sync_master_read_during_observation(self):
+        reader = SimpleNamespace(query=Mock(side_effect=[True, False, False]), send=Mock(),
+                                 info={"Device": "DWM3001CDK"}, app="LISTENER", sync_master=None)
+
+        def receive_sync():
+            reader.sync_master = False
+
+        reader.read = receive_sync
+        with (patch.object(diagnose, "open_reader", return_value=nullcontext(reader)),
+              patch.object(diagnose, "monotonic", side_effect=[10.0, 10.1, 10.2, 10.7, 11.2, 11.3, 13.2])):
+            result = diagnose.probe(SimpleNamespace(SerialException=OSError), diagnose.Result("COM4"),
+                                    SimpleNamespace(timeout=1.0, seconds=3.0))
+
+        reader.send.assert_called_once_with(b"SYNCM")
+        self.assertIs(result.sync_master, False)
 
     def test_scan_aligns_long_codes_and_korean_modes_with_terminal_colors(self):
         anchor = diagnose.Result("/dev/ttyACM1", "C9271905EE87", app="LISTENER")
