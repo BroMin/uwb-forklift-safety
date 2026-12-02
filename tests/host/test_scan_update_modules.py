@@ -2,13 +2,20 @@ import io
 import json
 import re
 import sys
-from subprocess import TimeoutExpired
 import unittest
 from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import scan_update_modules as diagnose
+
+
+class UsbPort(SimpleNamespace):
+    def __init__(self, device, serial_number="", *, vid=0x1915, pid=0x520F):
+        super().__init__(device=device, serial_number=serial_number, vid=vid, pid=pid)
+
+    def __lt__(self, other):
+        return self.device < other.device
 
 
 class MockBoard:
@@ -129,7 +136,7 @@ class ModeChangeTests(unittest.TestCase):
         second_module = diagnose.Result("COM6", app="LISTENER", device="DWM3001CDK")
         results = [self.module, diagnose.Result("COM4", problem="STAT 응답 없음"),
                    diagnose.Result("COM5", "old-serial", app="LISTENER", device="DWM3001CDK"), second_module]
-        ports = SimpleNamespace(comports=lambda: [SimpleNamespace(device="COM5", serial_number="new-serial")])
+        ports = SimpleNamespace(comports=lambda: [UsbPort("COM3"), UsbPort("COM5", "new-serial"), UsbPort("COM6")])
         with (patch("builtins.input", side_effect=["ALL", "3"]),
               patch.object(diagnose, "set_mode") as set_mode,
               redirect_stdout(io.StringIO()) as output):
@@ -146,7 +153,7 @@ class ModeChangeTests(unittest.TestCase):
         set_mode.assert_not_called()
 
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
-        list_ports = SimpleNamespace(comports=lambda: [])
+        list_ports = SimpleNamespace(comports=lambda: [UsbPort("COM3"), UsbPort("COM4"), UsbPort("COM5")])
         modules = {"serial": SimpleNamespace(), "serial.tools": SimpleNamespace(list_ports=list_ports)}
         master = diagnose.Result("COM5", app="LISTENER", sync_master=True)
         master.traffic.tx = 125
@@ -161,11 +168,11 @@ class ModeChangeTests(unittest.TestCase):
             self.assertEqual(diagnose.main(), 0)
         prompt.assert_not_called()
         fields = [" | ".join(field.strip() for field in line.split(" | "))
-                  for line in output.getvalue().splitlines()[1:]]
+                  for line in output.getvalue().splitlines() if line.startswith("[")]
         self.assertEqual(fields, [
-            "[1]: N/A | J9S/N: N/A | J20S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
-            "[2]: N/A | J9S/N: N/A | J20S/N: N/A | COM4 | NONE (대기) | 통신 정상",
-            "[3]: N/A | J9S/N: N/A | J20S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
+            "[1]: S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
+            "[2]: S/N: N/A | COM4 | NONE (대기) | 통신 정상",
+            "[3]: S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
         ])
 
     def test_terminal_status_colours_follow_uwb_activity_and_errors(self):
@@ -175,16 +182,16 @@ class ModeChangeTests(unittest.TestCase):
         anchor.traffic.rx[1] = 125
         output = io.StringIO()
         with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
-            diagnose.print_scan(diagnose.Scan([master, anchor]), 230400)
+            diagnose.print_scan(diagnose.Scan([master, anchor]))
             master.traffic.tx_timeouts = 1
             anchor.traffic.rx.clear()
-            diagnose.print_scan(diagnose.Scan([master, anchor]), 230400)
+            diagnose.print_scan(diagnose.Scan([master, anchor]))
         statuses = [line.rsplit(" | ", 1)[1] for line in output.getvalue().splitlines() if line.startswith("[")]
         self.assertEqual(statuses, ["\x1b[32m정상 작동 중\x1b[0m"] * 2
                          + ["\x1b[33m통신 정상 · UWB 미확인\x1b[0m"] * 2)
 
     def test_native_usb_retries_initial_stat_within_the_original_timeout(self):
-        row = diagnose.Result("COM4", native_usb=True, j20_serial="C9271905EE87")
+        row = diagnose.Result("COM4", "C9271905EE87")
         reader = SimpleNamespace(query=Mock(side_effect=[False, True]), app="NONE",
                                  info={"Device": "DWM3001CDK"})
         with (patch.object(diagnose, "open_reader", return_value=nullcontext(reader)),
@@ -195,34 +202,65 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(diagnose.result_fields(1, result, False, False)[-1], "통신 정상")
         self.assertEqual(diagnose.result_fields(2, diagnose.Result("COM5"), False, False)[-1], "통신 미확인")
 
+    def test_scan_accepts_stat_during_uwb_observation(self):
+        row = diagnose.Result("COM4", "C9271905EE87")
+        reader = SimpleNamespace(query=Mock(side_effect=[False, False, True]), info=None,
+                                 app="LISTENER", sync_master=True, send=Mock())
+
+        def receive_late_stat():
+            reader.info = {"Device": "DWM3001CDK", "Current App": "LISTENER"}
+            reader.traffic.tx = 1
+
+        reader.read = receive_late_stat
+        with (patch.object(diagnose, "open_reader", return_value=nullcontext(reader)),
+              patch.object(diagnose, "monotonic", side_effect=[10.0, 10.5, 11.0, 11.5, 11.6, 14.1])):
+            result = diagnose.probe(SimpleNamespace(SerialException=OSError), row,
+                                    SimpleNamespace(timeout=1.0, seconds=3.0))
+        reader.send.assert_called_once_with(b"STAT")
+        self.assertEqual(reader.query.call_args_list,
+                         [call(b"STAT", "info", 0.5), call(b"STAT", "info", 0.5), call(b"SYNCM", "sync_master", 0.5)])
+        self.assertEqual((result.app, result.sync_master, result.problem), ("LISTENER", True, ""))
+        self.assertEqual(diagnose.result_fields(1, result, False, False)[-1], "정상 작동 중")
+
+    def test_stat_resynchronizes_after_a_truncated_listener_report(self):
+        board = MockBoard(app="LISTENER")
+        reader = diagnose.SerialReader(board)
+        board.output = b'JS0120{"LSTN":[00,'
+        reader.read()
+        board.write(b"STAT\r")
+        reader.read()
+        self.assertEqual(reader.app, "LISTENER")
+
     def test_scan_aligns_long_codes_and_korean_modes_with_terminal_colors(self):
-        anchor = diagnose.Result("/dev/ttyACM1", app="NONE", codes=(("PI4", "RX1"),),
-                                 j9_serial="000760197764", j20_serial="C9271905EE87")
-        tag = diagnose.Result("/dev/ttyACM10", codes=(("PI4", "TAG"), ("PI5", "태그")),
-                              j9_serial="000760145556", pairing_problem="시간 초과")
+        anchor = diagnose.Result("/dev/ttyACM1", "C9271905EE87", app="LISTENER")
+        tag = diagnose.Result("/dev/ttyACM10", "EE6079B561E6", app="SIMPLETX")
         unknown = diagnose.Result("COM3")
+        confirmed = {("000760197764", "C9271905EE87"): [("PI4", "RX1")],
+                     ("000760145556", "EE6079B561E6"): [("PI4", "TAG"), ("PI5", "태그")]}
         output = io.StringIO()
         with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
-            diagnose.print_scan(diagnose.Scan([anchor, tag, unknown]), 230400)
+            diagnose.print_scan(diagnose.Scan([anchor, tag, unknown], confirmed=confirmed))
 
-        rows = output.getvalue().splitlines()[1:]
-        self.assertIn("\x1b[94mPI5\x1b[0m", rows[1])
-        self.assertIn("짝 확인 실패", rows[1])
+        j20, matches = output.getvalue().split("<J20>\n", 1)[1].split("\n<확인된 모듈>\n", 1)
+        rows = j20.strip().splitlines()
+        confirmed_rows = matches.strip().splitlines()
+        self.assertIn("\x1b[94mPI5\x1b[0m", confirmed_rows[1])
 
         def separator_positions(row):
             plain = re.sub(r"\x1b\[\d+m", "", row)
             return [match.start() + len(re.findall(r"[가-힣]", plain[:match.start()]))
                     for match in re.finditer(r"\|", plain)]
 
-        self.assertEqual(len(separator_positions(rows[0])), 5)
-        self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1])[:5])
+        self.assertEqual(len(separator_positions(rows[0])), 3)
+        self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1]))
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
+        self.assertEqual(separator_positions(confirmed_rows[0]), separator_positions(confirmed_rows[1]))
 
 
 class InteractiveMenuTests(unittest.TestCase):
     args = SimpleNamespace(baud=230400)
     serial = SimpleNamespace(SerialException=OSError)
-    list_ports = SimpleNamespace(comports=lambda: [])
+    list_ports = SimpleNamespace(comports=lambda: [UsbPort(f"COM{i}") for i in range(3, 7)])
     clear_screen = "\x1b[2J\x1b[H"
 
     def test_full_rescan_replaces_ports_and_mode_change_only_refreshes_status(self):
@@ -277,9 +315,9 @@ class InteractiveMenuTests(unittest.TestCase):
             self.assertEqual(diagnose.interactive_menu(self.serial, self.list_ports, self.args), 0)
 
         self.assertIn("작업 번호 [1/2]", prompt.call_args_list[0].args[0])
-        self.assertIn("장치 번호 또는 all", prompt.call_args_list[2].args[0])
+        self.assertIn("<J20> 목록 번호 또는 all", prompt.call_args_list[2].args[0])
         self.assertIn("모드 번호 [1~4]", prompt.call_args_list[3].args[0])
-        self.assertIn("장치 번호는 모드 변경에서 선택합니다.", output.getvalue())
+        self.assertIn("J20 목록 번호는 모드 변경에서 선택합니다.", output.getvalue())
         set_mode.assert_called_once_with(self.serial, boards[4], diagnose.MODE_CHOICES["3"], self.args)
 
     def test_cancelling_either_selection_returns_to_menu_without_rescan(self):
@@ -316,168 +354,124 @@ class InteractiveMenuTests(unittest.TestCase):
         self.assertIn("[1] COM3 | 전환 실패: 응답 없음", final_frame)
 
 
-class PortPairingTests(unittest.TestCase):
-    class SerialPort(SimpleNamespace):
-        def __lt__(self, other):
-            return self.device < other.device
+class PortInventoryTests(unittest.TestCase):
+    args = SimpleNamespace(port=None)
 
-    def test_status_refresh_reopens_only_the_same_usb_serial_on_its_new_port(self):
-        anchor = diagnose.Result("COM3", "C9271905EE87", app="LISTENER", sync_master=True,
-                                 native_usb=True, j9_serial="000760197764", j20_serial="C9271905EE87")
+    def test_refresh_reopens_only_the_same_j20_serial_on_its_new_port(self):
+        anchor = diagnose.Result("COM3", "C9271905EE87", app="LISTENER", sync_master=True)
         anchor.traffic.tx = 12
-        disconnected = diagnose.Result("COM4", "EE6079B561E6", app="NONE",
-                                        native_usb=True, j20_serial="EE6079B561E6")
+        disconnected = diagnose.Result("COM4", "EE6079B561E6", app="NONE")
         ports = SimpleNamespace(comports=lambda: [
-            self.SerialPort(device="COM3", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
-            self.SerialPort(device="COM4", vid=0x1366, pid=0x0105, serial_number="EE6079B561E6"),
-            self.SerialPort(device="COM7", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+            UsbPort("COM3", "D23412345678"),
+            UsbPort("COM4", "EE6079B561E6", vid=0x1366, pid=0x0105),
+            UsbPort("COM7", "C9271905EE87"),
+            UsbPort("COM9", "000760197764", vid=0x1366, pid=0x0105),
         ])
-        scan = diagnose.Scan([anchor, disconnected], warnings=["기존 경고"])
-        with patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row) as probe:
-            refreshed = diagnose.refresh_serial_status(None, ports, scan, None)
+        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
+        scan = diagnose.Scan([anchor, disconnected])
+        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row) as probe):
+            refreshed = diagnose.refresh_serial_status(None, ports, scan, self.args)
         same_board, unavailable = refreshed.results
         self.assertEqual((same_board.port, same_board.app, same_board.traffic.tx), ("COM7", "", 0))
-        self.assertEqual(same_board.j9_serial, "000760197764")
         self.assertEqual((unavailable.port, unavailable.app), ("", ""))
         self.assertIn("다시 스캔 필요", unavailable.problem)
-        self.assertEqual(refreshed.warnings, scan.warnings)
+        self.assertEqual(refreshed.confirmed, {("000760197764", "C9271905EE87"): [("PI4", "RX1")]})
         self.assertEqual((anchor.port, anchor.traffic.tx), ("COM3", 12))
-        probe.assert_called_once_with(None, same_board, None)
+        probe.assert_called_once_with(None, same_board, self.args)
 
-    def test_mixed_connections_use_ficr_and_only_probe_one_port_per_board(self):
+    def test_lists_each_usb_port_and_shows_only_complete_registered_modules(self):
         ports = SimpleNamespace(comports=lambda: [
-            self.SerialPort(device="/dev/ttyACM0", vid=0x1366, pid=0x0105, serial_number="000760197764"),
-            self.SerialPort(device="/dev/ttyACM1", vid=0x1915, pid=0x520F, serial_number="c9271905ee87"),
-            self.SerialPort(device="/dev/ttyACM2", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
-        ])
-        words = {
-            "760197764": "1905EE87 00000927",
-            "760144486": "00000001 00000888",
-        }
-
-        def commander(executable, commands, **options):
-            if commands[0] == "ShowEmuList USB":
-                return "\n".join(f"S/N: {number}" for number in words)
-            self.assertEqual(options["device"], "Cortex-M4")
-            self.assertFalse(options["auto_connect"])
-            self.assertEqual(options["timeout"], 3)
-            self.assertEqual(commands, ["exec SetAllowStopMode = 0", "connect",
-                                        "mem32 0x10000100 1", "mem32 0x100000A4 2", "exit"])
-            return f"10000100 = 00052833\n100000A4 = {words[options['serial']]}\n"
-
-        registry = {("PI4", "RX1"): ("760197764", ""),
-                    ("PI4", "RX2"): ("760144486", "")}
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
-              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
-              patch.object(diagnose, "run_jlink", side_effect=commander),
-              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row) as probe):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
-        self.assertEqual(scan.warnings, [])
-        self.assertEqual([(row.j9_serial, row.j20_serial, row.port, row.codes) for row in scan.results], [
-            ("000760197764", "C9271905EE87", "/dev/ttyACM1", (("PI4", "RX1"),)),
-            ("000760144486", "", "", (("PI4", "RX2"),)),
-            ("", "D23412345678", "/dev/ttyACM2", ()),
-        ])
-        self.assertEqual([call.args[1].port for call in probe.call_args_list], ["/dev/ttyACM1", "/dev/ttyACM2"])
-        self.assertTrue(all(call.args[1].native_usb for call in probe.call_args_list))
-
-    def test_swd_failure_keeps_both_ports_separate(self):
-        port = SimpleNamespace(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87")
-        ports = SimpleNamespace(comports=lambda: [port])
-        registry = {("PI4", "RX1"): ("760197764", "")}
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
-              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
-              patch.object(diagnose, "run_jlink", side_effect=["S/N: 760197764", "bad memory response"]),
-              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
-        j9, j20 = scan.results
-        self.assertEqual((j9.j9_serial, j9.j20_serial), ("000760197764", ""))
-        self.assertIn("FICR", j9.pairing_problem)
-        self.assertEqual((j20.j9_serial, j20.j20_serial), ("", "C9271905EE87"))
-
-    def test_registered_rx1_pairs_without_swd_and_other_j9s_stay_single(self):
-        ports = SimpleNamespace(comports=lambda: [
-            self.SerialPort(device="/dev/ttyACM0", vid=0x1366, pid=0x0105, serial_number="000760197764"),
-            self.SerialPort(device="/dev/ttyACM1", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
-            self.SerialPort(device="/dev/ttyACM3", vid=0x1366, pid=0x0105, serial_number="000760144486"),
+            UsbPort("/dev/ttyACM0", "000760197764", vid=0x1366, pid=0x0105),
+            UsbPort("/dev/ttyACM1", "000760144486", vid=0x1366, pid=0x0105),
+            UsbPort("/dev/ttyACM2", "c9271905ee87"),
+            UsbPort("/dev/ttyACM3", "E914A9383573"),
+            UsbPort("/dev/ttyUSB0", "foreign", vid=0x0403, pid=0x6001),
         ])
         registry = {("PI4", "RX1"): ("760197764", "C9271905EE87"),
-                    ("PI4", "RX2"): ("760144486", "")}
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
-              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
-              patch.object(diagnose, "run_jlink", return_value="S/N: 760197764\nS/N: 760144486") as jlink,
-              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=False))
-        jlink.assert_called_once_with("JLinkExe", ["ShowEmuList USB", "exit"], timeout=3, quiet=True)
-        rx1, rx2 = scan.results
-        self.assertEqual((rx1.port, rx1.j9_serial, rx1.j20_serial, rx1.codes),
-                         ("/dev/ttyACM1", "000760197764", "C9271905EE87", (("PI4", "RX1"),)))
-        self.assertEqual((rx2.port, rx2.j20_serial, rx2.pairing_problem), ("/dev/ttyACM3", "", ""))
+                    ("PI4", "RX2"): ("760144486", "EE6079B561E6"),
+                    ("PI4", "RX3"): ("760143773", "E914A9383573")}
+        output = io.StringIO()
 
-    def test_verifying_registered_pair_keeps_fallback_and_reports_last_timeout_output(self):
-        ports = SimpleNamespace(comports=lambda: [
-            self.SerialPort(device="COM3", vid=0x1366, pid=0x0105, serial_number="000760197764"),
-            self.SerialPort(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+        def respond(serial, row, args):
+            row.app = "NONE"
+            return row
+
+        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+              patch("subprocess.Popen", side_effect=AssertionError("scan started an external process")),
+              patch.object(diagnose, "probe", side_effect=respond) as probe,
+              redirect_stdout(output)):
+            scan = diagnose.scan_modules(None, ports, self.args)
+            diagnose.print_scan(scan)
+        self.assertEqual(scan.warnings, [])
+        self.assertCountEqual([call.args[1].port for call in probe.call_args_list], ["/dev/ttyACM2", "/dev/ttyACM3"])
+        self.assertEqual(output.getvalue().splitlines(), [
+            "<J9>",
+            "[1]: S/N: 000760197764 | /dev/ttyACM0",
+            "[2]: S/N: 000760144486 | /dev/ttyACM1",
+            "",
+            "<J20>",
+            "[1]: S/N: C9271905EE87 | /dev/ttyACM2 | NONE (대기) | 통신 정상",
+            "[2]: S/N: E914A9383573 | /dev/ttyACM3 | NONE (대기) | 통신 정상",
+            "",
+            "<확인된 모듈>",
+            "[1]: PI4-RX1 | J9-S/N: 000760197764 | J20-S/N: C9271905EE87",
+            "",
+            "이 목록은 data/id/usb_serial_numbers.json의 등록 정보를 기준으로 표시하며,"
+            " 실제 보드의 J9·J20 조합과 다를 수 있습니다.",
         ])
-        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
-        timeout = TimeoutExpired(["JLinkExe", "-CommandFile", "/tmp/commands.jlink"], 3,
-                                 output=b"J-Link>connect\nConnecting to target via SWD\n")
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
-              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
-              patch.object(diagnose, "run_jlink", side_effect=["S/N: 760197764", timeout]),
-              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=True))
-        self.assertEqual(len(scan.results), 1)
-        self.assertEqual(scan.results[0].j20_serial, "C9271905EE87")
-        self.assertEqual(scan.results[0].pairing_problem,
-                         "3초 시간 초과 · 마지막 출력 Connecting to target via SWD")
 
-    def test_verified_address_takes_priority_over_wrong_registered_pair(self):
+    def test_explicit_port_filter_leaves_j9_visible_without_querying_it(self):
         ports = SimpleNamespace(comports=lambda: [
-            self.SerialPort(device="COM3", vid=0x1366, pid=0x0105, serial_number="000760197764"),
-            self.SerialPort(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
-            self.SerialPort(device="COM5", vid=0x1915, pid=0x520F, serial_number="D23412345678"),
+            UsbPort("COM3", "000760197764", vid=0x1366, pid=0x0105),
+            UsbPort("COM4", "C9271905EE87"),
+            UsbPort("COM5", vid=None, pid=None),
         ])
-        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
-              patch.object(diagnose, "find_tool", return_value="JLinkExe"),
-              patch.object(diagnose, "run_jlink", return_value="S/N: 760197764"),
-              patch.object(diagnose, "read_j20_serial", return_value="D23412345678"),
-              patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row)):
-            scan = diagnose.scan_modules(None, ports, SimpleNamespace(port=None, verify_pairs=True))
-        self.assertEqual([(row.j9_serial, row.j20_serial) for row in scan.results],
-                         [("000760197764", "D23412345678"), ("", "C9271905EE87")])
-        self.assertIn("J20 기록 C9271905EE87와 SWD로 확인한 D23412345678", scan.warnings[0])
+        args = SimpleNamespace(port=["COM3", "COM5", "COM6", "COM3"])
+        with patch.object(diagnose, "probe") as probe:
+            scan = diagnose.scan_modules(None, ports, args)
+        self.assertEqual(scan.j9_ports, {"COM3": "000760197764"})
+        self.assertEqual(scan.results, [])
+        self.assertEqual(scan.confirmed, {})
+        probe.assert_not_called()
 
-    def test_conflicts_are_local_to_each_pi_group_and_render_in_red(self):
+    def test_registry_conflicts_stay_within_each_group(self):
         data = {"PI4": {"RX1": {"J9": "000760197764", "J20": "C9271905EE87"}},
                 "PI5": {"RX3": {"J9": "760197764", "J20": "C9271905EE87"}}}
         source = SimpleNamespace(name="usb_serial_numbers.json", read_text=lambda **kwargs: json.dumps(data))
+        j9_ports = {"COM3": "000760197764"}
+        j20_ports = {"COM4": "C9271905EE87"}
         warnings = []
         serial_map = diagnose.load_serial_map(source, warnings)
-        self.assertEqual(diagnose.matching_codes(serial_map, "760197764", "C9271905EE87", warnings),
-                         (("PI4", "RX1"), ("PI5", "RX3")))
+        pair = ("000760197764", "C9271905EE87")
+        self.assertEqual(diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings),
+                         {pair: [("PI4", "RX1"), ("PI5", "RX3")]})
         self.assertEqual(warnings, [])
 
         data["PI4"]["RX2"] = {"J9": "760197764", "J20": "D11112345678"}
         serial_map = diagnose.load_serial_map(source, warnings)
-        codes = diagnose.matching_codes(serial_map, "760197764", "C9271905EE87", warnings)
-        row = diagnose.Result("COM4", j9_serial="000760197764", j20_serial="C9271905EE87", codes=codes)
+        confirmed = diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
+        self.assertEqual(confirmed, {pair: [("PI5", "RX3")]})
         output = io.StringIO()
         with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
-            diagnose.print_scan(diagnose.Scan([row], warnings), 230400)
-        self.assertIn("[\x1b[94mPI4\x1b[0m]-[N/A]", output.getvalue())
-        self.assertIn("[\x1b[94mPI5\x1b[0m]-[RX3]", output.getvalue())
+            diagnose.print_scan(diagnose.Scan(warnings=warnings, confirmed=confirmed))
+        self.assertIn("\x1b[94mPI5\x1b[0m-RX3", output.getvalue())
         self.assertIn("\n\n\x1b[31m<S/N 충돌 경고>\x1b[0m\n", output.getvalue())
         self.assertIn("PI4-RX1, PI4-RX2에 중복 등록", output.getvalue())
-        self.assertIn("J20 기록 D11112345678와 SWD로 확인한 C9271905EE87", output.getvalue())
 
-    def test_native_usb_opens_with_dtr_and_j9_keeps_dtr_low(self):
+    def test_duplicate_connected_serials_do_not_confirm_a_module(self):
+        registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
+        warnings = []
+        confirmed = diagnose.confirmed_modules(registry, {"COM3": "000760197764"},
+                                               {"COM4": "C9271905EE87", "COM5": "c9271905ee87"}, warnings)
+        self.assertEqual(confirmed, {})
+        self.assertIn("C9271905EE87가 여러 포트에서 감지됐습니다 (COM4, COM5)", warnings[0])
+
+    def test_j20_opens_with_dtr(self):
         board = MockBoard()
         serial = SimpleNamespace(Serial=lambda **options: board)
-        for native_usb in (True, False):
-            with diagnose.open_reader(serial, "COM4", ModeChangeTests.args, native_usb=native_usb):
-                self.assertIs(board.dtr, native_usb)
+        with diagnose.open_reader(serial, "COM4", ModeChangeTests.args):
+            self.assertTrue(board.dtr)
 
 
 if __name__ == "__main__":
