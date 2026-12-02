@@ -6,6 +6,7 @@ from contextlib import ExitStack, closing, contextmanager
 import csv
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 import os
 from pathlib import Path
 import secrets
@@ -31,7 +32,7 @@ MAGIC = b"UBW1"
 HEADER = Struct("<4sIIIII")
 FRAME_SIZE = 512
 KB_PER_BLOCK = Decimal(FRAME_SIZE) / 1000
-MAX_BLOCKS_PER_SECOND = 8192
+WIRE_RATE_SIZE = 1 << 32
 PAYLOAD = b"\xa5" * (FRAME_SIZE - HEADER.size)
 START, DATA, END = 1, 2, 3
 DEFAULT_SECONDS = 10
@@ -41,7 +42,7 @@ RESULT_DIR = Path(__file__).resolve().parents[1] / "data" / "usb_bandwidth"
 SWEEP_COLUMNS = (
     "transport", "port", "requested_kb_s", "applied_kb_s", "seconds",
     "sent_blocks", "received_blocks", "lost_blocks", "lost_bytes", "loss_pct",
-    "corrupt_blocks", "reordered_blocks", "tx_mb_s", "rx_mb_s",
+    "corrupt_blocks", "reordered_blocks", "tx_mb_s", "rx_mb_s", "queue_waits",
     "port_status", "trial_status", "error",
 )
 
@@ -97,6 +98,15 @@ class Capture:
     @property
     def missing(self):
         return self.result[0] - self.received
+
+    @property
+    def valid_counts(self):
+        return self.missing >= 0 and self.next_sequence <= self.result[0]
+
+    @property
+    def loss_pct(self):
+        sent = self.result[0]
+        return self.missing * 100 / sent if self.valid_counts and sent > 0 else None
 
     @property
     def successful(self):
@@ -229,11 +239,13 @@ def units(size, elapsed):
 def print_result(capture, host_time, cpu_seconds, record_sizes, *, transport="J20"):
     sent, elapsed_ms, busy = capture.result
     fw_time = elapsed_ms / 1000
-    print(f"모듈   {sent:,}블록 · {sent * FRAME_SIZE:,} B · {fw_time:.3f}초")
-    print(f"모듈 속도   {units(sent * FRAME_SIZE, fw_time)} · 큐 대기 {busy:,}회")
+    loss_pct = capture.loss_pct
+    loss_rate = f"{loss_pct:.6f}%" if loss_pct is not None else "계산 불가"
+    print(f"실측 송신 {units(sent * FRAME_SIZE, fw_time)} · "
+          f"실측 수신 {units(capture.received * FRAME_SIZE, host_time)} · 유실률 {loss_rate}")
+    print(f"모듈   {sent:,}블록 · {sent * FRAME_SIZE:,} B · {fw_time:.3f}초 · 큐 대기 {busy:,}회")
     print(f"호스트 {capture.received:,}유효 블록 · {host_time:.3f}초 · CPU {cpu_seconds:.3f}초")
-    print(f"호스트 속도 {units(capture.received * FRAME_SIZE, host_time)}")
-    loss = f"{capture.missing:,}" if capture.missing >= 0 and capture.next_sequence <= sent else "카운터 불일치"
+    loss = f"{capture.missing:,}" if capture.valid_counts else "카운터 불일치"
     print(f"누락 {loss} · 손상 {capture.corrupt:,} · 중복/역순 {capture.reordered:,}")
 
     if not record_sizes:
@@ -309,22 +321,66 @@ def write_trial(writer, ports, results, failures, transport, seconds, requested,
         }
         if port in results:
             capture, host_time, _ = results[port]
-            sent, elapsed_ms, _ = capture.result
-            valid_count = capture.missing >= 0 and capture.next_sequence <= sent
+            sent, elapsed_ms, busy = capture.result
+            loss_pct = capture.loss_pct
             row.update(
                 sent_blocks=sent, received_blocks=capture.received,
-                lost_blocks=capture.missing if valid_count else "",
-                lost_bytes=capture.missing * FRAME_SIZE if valid_count else "",
-                loss_pct=f"{capture.missing * 100 / sent:.6f}" if valid_count and sent > 0 else "",
-                corrupt_blocks=capture.corrupt, reordered_blocks=capture.reordered,
+                lost_blocks=capture.missing if capture.valid_counts else "",
+                lost_bytes=capture.missing * FRAME_SIZE if capture.valid_counts else "",
+                loss_pct=f"{loss_pct:.6f}" if loss_pct is not None else "",
+                corrupt_blocks=capture.corrupt, reordered_blocks=capture.reordered, queue_waits=busy,
                 tx_mb_s=f"{sent * FRAME_SIZE / elapsed_ms / 1000:.6f}" if elapsed_ms > 0 else "",
                 rx_mb_s=f"{capture.received * FRAME_SIZE / host_time / 1_000_000:.6f}" if host_time > 0 else "",
                 port_status="passed" if capture.successful else "failed",
-                error="" if valid_count else "invalid frame counts",
+                error="" if capture.valid_counts else "invalid frame counts",
             )
         else:
             row.update(port_status="error", error=failures[port])
         writer.writerow(row)
+
+
+def save_sweep_plot(path):
+    """Plot measured TX/RX throughput against the loss recorded in a sweep CSV."""
+    if path.suffix.lower() != ".csv":
+        raise ValueError("CSV 파일을 지정하세요.")
+
+    columns = ("tx_mb_s", "rx_mb_s", "loss_pct")
+    points = {}
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        rows = csv.DictReader(source)
+        if not {"port", *columns}.issubset(rows.fieldnames or ()):
+            raise ValueError("그래프에 필요한 포트·송수신 속도·유실률 열이 없습니다.")
+        for row in rows:
+            try:
+                tx, rx, loss = (float(row[column]) for column in columns)
+            except (TypeError, ValueError):
+                continue
+            if row["port"] and all(map(isfinite, (tx, rx, loss))) and min(tx, rx) >= 0 and 0 <= loss <= 100:
+                points.setdefault(row["port"], []).append((tx, rx, loss))
+    if not points:
+        raise ValueError("그래프로 그릴 유효한 측정 행이 없습니다.")
+
+    # FigureCanvasAgg renders to a file on a Pi without a desktop session.
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(10, 4.7), dpi=150, constrained_layout=True)
+    FigureCanvasAgg(fig)
+    fig.suptitle("Block loss vs. measured serial throughput")
+    axes = fig.subplots(1, 2, sharey=True)
+    for port, series in points.items():
+        tx, rx, loss = zip(*series)
+        axes[0].scatter(tx, loss, s=25, alpha=0.85, label=port, clip_on=False)
+        axes[1].scatter(rx, loss, s=25, alpha=0.85, label=port, clip_on=False)
+    for axis, label in zip(axes, ("Measured TX (MB/s)", "Measured RX (MB/s)")):
+        axis.set(xlabel=label, xlim=(0, None), ylim=(0, min(105, max(1, axis.get_ylim()[1]))))
+        axis.ticklabel_format(axis="x", style="plain", useOffset=False)
+        axis.grid(alpha=0.28)
+    axes[0].set_ylabel("Missing blocks (%)")
+    axes[1].legend(title="Port", loc="best", fontsize="small")
+    image = path.with_suffix(".png")
+    fig.savefig(image)
+    return image
 
 
 def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=()):
@@ -354,6 +410,7 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
             print(f"CSV 기록 · {path}", flush=True)
 
         all_trials_ok = True
+        best = {}
         prepared = {}
         try:
             for port, (reader, mode) in original.items():
@@ -363,10 +420,11 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                     apply_mode(reader, ("NONE", None), COMMAND_TIMEOUT)
                 except (OSError, ModeChangeError) as error:
                     raise ModeChangeError(f"[{port}] 테스트 모드 준비 실패. {error}") from error
-            trials = sweep or ((None, rate),)
+            total = sweep[2] if sweep else 1
+            trials = sweep_trials(sweep) if sweep else ((None, rate),)
             for i, (requested, trial_rate) in enumerate(trials, 1):
                 if sweep:
-                    print(f"\n[{i}/{len(trials)}] 요청 {requested:f} KB/s", flush=True)
+                    print(f"\n[{i}/{total}] 요청 {requested:f} KB/s", flush=True)
                 limit = f"포트당 {trial_rate * KB_PER_BLOCK:.3f} KB/s 제한" if trial_rate else "최대 속도"
                 print(f"{transport} {len(ports)}대 동시 측정 · {seconds}초 · {limit}", flush=True)
                 results, failures = measure_together(prepared, seconds, trial_rate, transport=transport)
@@ -377,8 +435,14 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                     log.flush()
                     report_trial(ports, results, failures, record_sizes, transport, successful=trial_ok)
                     print("속도별 결과 · " + ("통과" if trial_ok else "실패"))
+                    if trial_ok and all(host_time > 0 for _, host_time, _ in results.values()):
+                        for port, (capture, host_time, _) in results.items():
+                            sent, elapsed_ms, _ = capture.result
+                            tx_bps = sent * FRAME_SIZE * 1000 / elapsed_ms
+                            if port not in best or tx_bps > best[port][0]:
+                                best[port] = tx_bps, capture.received * FRAME_SIZE / host_time, requested
                 if failures:
-                    if sweep and i < len(trials):
+                    if sweep and i < total:
                         print("포트 응답 실패 · 남은 속도 시험을 중단합니다.", file=sys.stderr)
                     break
         finally:
@@ -386,8 +450,23 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                 restore_failed = restore_modes(prepared)
 
     successful = all_trials_ok and not restore_failed
+    if sweep:
+        try:
+            image = save_sweep_plot(path)
+            print(f"그래프 저장 · {image}")
+        except ImportError:
+            print("그래프 생략 · matplotlib을 설치한 뒤 --plot-csv로 다시 그릴 수 있습니다.", file=sys.stderr)
+        except (OSError, ValueError) as error:
+            print(f"그래프 생략 · {error}", file=sys.stderr)
     if not sweep:
         report_trial(ports, results, failures, record_sizes, transport, successful=successful)
+    elif best:
+        print("\n무손실 최고 실측값 · 선택한 포트가 모두 통과한 시험 기준")
+        for port, (tx_bps, rx_bps, requested) in best.items():
+            print(f"[{port}] 송신 {tx_bps / 1_000_000:.6f} MB/s · 수신 {rx_bps / 1_000_000:.6f} MB/s"
+                  f" · 요청 {requested:f} KB/s")
+    else:
+        print("\n모든 선택 포트의 무손실 최고 실측값을 확인하지 못했습니다.")
     print("\n전체 결과 · " + ("통과" if successful else "실패"))
     return 0 if successful else 1
 
@@ -397,8 +476,10 @@ def parse_rate(value):
         rate = Decimal(value)
     except InvalidOperation:
         raise argparse.ArgumentTypeError("KB/s를 숫자로 입력하세요.") from None
-    if not rate.is_finite() or not 0 <= rate <= MAX_BLOCKS_PER_SECOND * KB_PER_BLOCK:
-        raise argparse.ArgumentTypeError("송신 속도는 0~4194.304 KB/s 범위여야 합니다.")
+    if not rate.is_finite() or rate < 0:
+        raise argparse.ArgumentTypeError("송신 속도는 0 이상의 유한한 값이어야 합니다.")
+    if rate >= WIRE_RATE_SIZE * KB_PER_BLOCK:
+        raise argparse.ArgumentTypeError("송신 속도가 펌웨어 명령의 32비트 블록/s 표현 범위를 넘습니다.")
     if 0 < rate < KB_PER_BLOCK:
         raise argparse.ArgumentTypeError("제한 속도는 0.512 KB/s 이상이어야 합니다.")
     return rate
@@ -414,9 +495,14 @@ def sweep_rates(start, end, step):
         raise ValueError("속도 범위는 0 < 시작 <= 끝이어야 합니다.")
     if step < KB_PER_BLOCK:
         raise ValueError("속도 간격은 0.512 KB/s 이상이어야 합니다.")
-    count = int((end - start) // step) + 1
-    requested = (start + i * step for i in range(count))
-    return tuple((rate, int(rate // KB_PER_BLOCK)) for rate in requested)
+    return start, step, int((end - start) // step) + 1
+
+
+def sweep_trials(sweep):
+    start, step, count = sweep
+    for index in range(count):
+        requested = start + index * step
+        yield requested, int(requested // KB_PER_BLOCK)
 
 
 def main(argv=None):
@@ -429,12 +515,24 @@ def main(argv=None):
     rates.add_argument("--rate", type=blocks_per_second, default=0, metavar="KB/s",
                        help="포트당 송신 속도 제한 (1 KB = 1,000 B, 0은 최대 속도)")
     rates.add_argument("--rate-sweep", nargs=3, type=parse_rate, metavar=("시작", "끝", "간격"),
-                       help="포트당 KB/s 범위 자동 측정 및 CSV 저장 (예 10 100 10)")
+                       help="포트당 KB/s 범위 자동 측정 및 CSV/PNG 저장 (예 10 100 10)")
+    rates.add_argument("--plot-csv", type=Path, metavar="CSV", help="기존 측정 CSV를 PNG로 변환")
     parser.add_argument("--non-interactive", action="store_true", help="포트 선택을 묻지 않습니다.")
     parser.add_argument("--imu-bytes", type=int, metavar="B", help="전송 형식 기준 IMU 1개 크기")
     parser.add_argument("--cir-bytes", type=int, metavar="B", help="전송 형식 기준 CIR 1개 크기")
     parser.add_argument("--position-bytes", type=int, metavar="B", help="전송 형식 기준 위치 레코드 1개 크기")
     args = parser.parse_args(argv)
+    if args.plot_csv:
+        try:
+            image = save_sweep_plot(args.plot_csv)
+        except ImportError:
+            print("그래프 생성에는 matplotlib이 필요합니다.", file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as error:
+            print(f"그래프 생성 실패 · {error}", file=sys.stderr)
+            return 1
+        print(f"그래프 저장 · {image}")
+        return 0
     if not 1 <= args.seconds <= 30:
         parser.error("--seconds는 1~30 범위여야 합니다.")
     try:

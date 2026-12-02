@@ -33,6 +33,7 @@
 #include "task.h"
 #include "InterfUsb.h"
 #include "qtime.h"
+#include <stdlib.h>
 #include <string.h>
 #endif
 
@@ -810,7 +811,6 @@ REG_FN(f_setapp)
 #define BANDWIDTH_TEST_FRAME_SIZE 512
 #define BANDWIDTH_TEST_TIMEOUT_MS 2000
 #define BANDWIDTH_TEST_MAX_SECONDS 30
-#define BANDWIDTH_TEST_MAX_RATE 8192
 
 enum bandwidth_test_kind
 {
@@ -894,7 +894,7 @@ static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, unsigned
     while ((elapsed = bandwidth_test_ms(started)) < seconds * 1000U)
     {
         /* A zero rate fills the queue as fast as it will accept data. */
-        if (rate != 0 && count > elapsed * rate / 1000U)
+        if (rate != 0 && (uint64_t)count * 1000U > (uint64_t)elapsed * rate)
         {
             qtime_msleep_yield(1);
             continue;
@@ -921,11 +921,18 @@ static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, unsigned
 
 static const char *bandwidth_test_command(char *text, bool uart)
 {
-    unsigned int seconds, rate, session;
-    char extra;
-    if (sscanf(text, "%*s %u %u %u %c", &seconds, &rate, &session, &extra) != 3 ||
-        seconds == 0 || seconds > BANDWIDTH_TEST_MAX_SECONDS || rate > BANDWIDTH_TEST_MAX_RATE ||
+    unsigned int seconds, session;
+    char rate_text[16], extra;
+    if (sscanf(text, "%*s %u %15s %u %c", &seconds, rate_text, &session, &extra) != 3 ||
+        seconds == 0 || seconds > BANDWIDTH_TEST_MAX_SECONDS ||
         (uart ? !is_uart_allowed() : is_uart_allowed() || UsbGetState() != USB_CONFIGURED))
+    {
+        return CMD_FN_RET_KO;
+    }
+
+    char *rate_end;
+    uint64_t rate = strtoull(rate_text, &rate_end, 10);
+    if (rate_text[0] < '0' || rate_text[0] > '9' || *rate_end || rate > UINT32_MAX)
     {
         return CMD_FN_RET_KO;
     }
@@ -934,7 +941,7 @@ static const char *bandwidth_test_command(char *text, bool uart)
     {
         bandwidth_test_uart_active(true);
     }
-    bool success = bandwidth_test_run(seconds, rate, session, uart);
+    bool success = bandwidth_test_run(seconds, (uint32_t)rate, session, uart);
     if (uart)
     {
         if (!success)

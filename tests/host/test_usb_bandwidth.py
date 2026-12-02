@@ -264,16 +264,19 @@ class UsbBandwidthTests(unittest.TestCase):
                               stderr.getvalue() if timed_out else output.getvalue())
 
     def test_rate_converts_decimal_kilobytes_to_whole_blocks(self):
-        for value, expected in (("0", 0), ("0.512", 1), ("99.999", 195), ("100", 195), ("4194.304", 8192)):
+        cases = (("0", 0), ("0.512", 1), ("99.999", 195), ("100", 195),
+                 ("4194.304", 8192), ("5000", 9765), ("2199023255.040", 2**32 - 1))
+        for value, expected in cases:
             with self.subTest(value=value):
                 self.assertEqual(bench.blocks_per_second(value), expected)
-        for invalid in ("NaN", "inf", "-1", "0.511", "4194.305", "abc"):
+        for invalid in ("NaN", "inf", "-1", "0.511", "2199023255.552", "abc"):
             with self.subTest(invalid=invalid), self.assertRaises(ArgumentTypeError):
                 bench.blocks_per_second(invalid)
 
     def test_sweep_converts_each_requested_rate_without_overshooting_end(self):
-        self.assertEqual(bench.sweep_rates(Decimal("1.5"), Decimal("3"), Decimal("0.6")),
-                         ((Decimal("1.5"), 2), (Decimal("2.1"), 4), (Decimal("2.7"), 5)))
+        plan = bench.sweep_rates(Decimal("1.5"), Decimal("3"), Decimal("0.6"))
+        self.assertEqual(list(bench.sweep_trials(plan)),
+                         [(Decimal("1.5"), 2), (Decimal("2.1"), 4), (Decimal("2.7"), 5)])
         for invalid in (("0", "4", "1"), ("4", "1", "1"), ("1", "4", "0.511")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 bench.sweep_rates(*map(Decimal, invalid))
@@ -282,17 +285,22 @@ class UsbBandwidthTests(unittest.TestCase):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("SIMPLETX")}
         sweep = bench.sweep_rates(Decimal("10"), Decimal("30"), Decimal("10"))
         original_measure = bench.measure
+        _, middle, last = [rate for _, rate in bench.sweep_trials(sweep)]
+        output = io.StringIO()
 
         def lose_one(connection, seconds, rate, *, transport):
             capture, elapsed, cpu = original_measure(connection, seconds, rate, transport=transport)
-            if connection is boards["COM1"] and rate == sweep[1][1]:
-                capture.result = (2, 1000, 0)
+            if rate == middle:
+                if connection is boards["COM1"]:
+                    capture.result = (2, 1000, 20)
+            elif rate == last:
+                capture.result = (1, 1100, 0)
             return capture, elapsed, cpu
 
         with (TemporaryDirectory() as tmp, patch.object(bench, "RESULT_DIR", Path(tmp)),
               patch.object(bench, "open_serial_port", side_effect=lambda serial, port, **kw: boards[port]),
               patch.object(bench, "measure", side_effect=lose_one), patch.object(scan, "sleep"),
-              redirect_stdout(io.StringIO())):
+              redirect_stdout(output)):
             result = bench.benchmark(None, list(boards), 1, 0, {}, sweep=sweep)
             with next(Path(tmp).glob("j20_*.csv")).open(encoding="utf-8", newline="") as log:
                 rows = list(csv.DictReader(log))
@@ -304,6 +312,12 @@ class UsbBandwidthTests(unittest.TestCase):
         self.assertEqual((failed["lost_blocks"], failed["lost_bytes"], failed["loss_pct"]), ("1", "512", "50.000000"))
         self.assertEqual((failed["port_status"], failed["trial_status"]), ("failed", "failed"))
         self.assertEqual((peer["port_status"], peer["trial_status"]), ("passed", "failed"))
+        self.assertEqual((failed["tx_mb_s"], failed["queue_waits"]), ("0.001024", "20"))
+        self.assertIn("유실률 50.000000%", output.getvalue())
+        top = output.getvalue().split("무손실 최고 실측값", 1)[1]
+        self.assertIn("[COM1] 송신 0.000512 MB/s", top)
+        self.assertIn("[COM2] 송신 0.000512 MB/s", top)
+        self.assertEqual(top.count("요청 10 KB/s"), 2)
         self.assertEqual((rows[4]["requested_kb_s"], rows[4]["trial_status"]), ("30", "passed"))
         self.assertEqual((boards["COM1"].app, boards["COM1"].sync_master, boards["COM2"].app),
                          ("LISTENER", True, "SIMPLETX"))
@@ -325,6 +339,22 @@ class UsbBandwidthTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["port_status"], rows[0]["lost_blocks"], rows[0]["error"]), ("error", "", "no END"))
         self.assertEqual(board.app, "SIMPLETX")
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is optional")
+    def test_offline_plot_uses_existing_csv_and_skips_unknown_loss(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            path = Path(tmp) / "sweep.csv"
+            path.write_text(
+                "port,tx_mb_s,rx_mb_s,loss_pct\n"
+                "/dev/ttyACM1,0.100,0.100,0\n"
+                "/dev/ttyACM2,0.140,0.129,8\n"
+                "/dev/ttyACM3,,,\n",
+                encoding="utf8",
+            )
+            self.assertEqual(bench.main(["--plot-csv", str(path)]), 0)
+            png = path.with_suffix(".png").read_bytes()
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertGreater(len(png), 2000)
 
     def test_interrupt_restores_original_modes_before_closing_ports(self):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("SIMPLETX")}
