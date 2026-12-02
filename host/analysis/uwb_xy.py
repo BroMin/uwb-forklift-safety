@@ -31,7 +31,8 @@ import numpy as np
 from ..common.constants import (
     CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC,
 )
-from ..common.positioning import fit_predict, make_xy_solver, read_timestamp, tof_cnt, unwrap_packet_sequence, unwrapper
+from ..common.positioning import fit_predict, make_xy_solver, tof_cnt
+from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 from .uwb_position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
 NAMES = (MASTER, *SLAVES)

@@ -127,6 +127,7 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 | `analysis/uwb_tdoa_only.py` | TDoA 단독 한계 실증 |
 | `common/uwb_config.py`, `common/uwb_serial.py` | 실행 설정, USB 시리얼 탐색 및 연결 |
 | `common/constants.py`, `common/positioning.py` | 공용 상수, 시각 보정 및 좌표 계산 |
+| `common/uwb_protocol.py` | UWB 타임스탬프 읽기와 장치 시각·패킷 번호 순환 처리 |
 
 ### firmware/ — SDK와 같은 상대경로
 

@@ -36,8 +36,9 @@ from collections import defaultdict
 import numpy as np
 
 from ..common.constants import CLOCK_WINDOW, CNT_M, I_MAC, I_SEQ, SEQ_WRAP, SYNC_MAC
-from ..common.positioning import solve_xy as solve_ranges_xy, tof_cnt, unwrapper
+from ..common.positioning import solve_xy as solve_ranges_xy, tof_cnt
 from ..common.uwb_config import load_run_config
+from ..common.uwb_protocol import unwrapper
 
 # 앵커 배치와 보고 형식
 

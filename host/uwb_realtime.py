@@ -39,15 +39,17 @@ if __package__:
     from .common.constants import (
         CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, LOG_DIR, PI_GROUPS, SEQ_WRAP, SYNC_MAC, U,
     )
-    from .common.positioning import fit_predict, make_xy_solver, read_timestamp, tof_cnt, unwrapper
+    from .common.positioning import fit_predict, make_xy_solver, tof_cnt
     from .common.uwb_config import RUN_CONFIG, load_run_config
+    from .common.uwb_protocol import read_timestamp, unwrapper
     from .common.uwb_serial import find_uwb_ports, open_serial_port
 else:
     from common.constants import (
         CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, LOG_DIR, PI_GROUPS, SEQ_WRAP, SYNC_MAC, U,
     )
-    from common.positioning import fit_predict, make_xy_solver, read_timestamp, tof_cnt, unwrapper
+    from common.positioning import fit_predict, make_xy_solver, tof_cnt
     from common.uwb_config import RUN_CONFIG, load_run_config
+    from common.uwb_protocol import read_timestamp, unwrapper
     from common.uwb_serial import find_uwb_ports, open_serial_port
 
 # 실시간 추적 설정과 보고 형식

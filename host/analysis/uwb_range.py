@@ -35,8 +35,9 @@ import numpy as np
 from ..common.constants import (
     C, CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
-from ..common.positioning import fit_predict, read_timestamp, unwrap_packet_sequence, unwrapper
+from ..common.positioning import fit_predict
 from ..common.uwb_config import load_run_config
+from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 
 DEBUG = False
 MASTER = load_run_config().master

@@ -43,7 +43,8 @@ import numpy as np
 from ..common.constants import (
     CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
-from ..common.positioning import fit_predict, read_timestamp, unwrap_packet_sequence, unwrapper
+from ..common.positioning import fit_predict
+from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 from .uwb_position import MASTER
 
 # 로그 정규식
