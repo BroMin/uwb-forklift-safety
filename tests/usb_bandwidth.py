@@ -368,11 +368,12 @@ def save_sweep_plot(path):
     FigureCanvasAgg(fig)
     fig.suptitle("Block loss vs. measured serial throughput")
     axes = fig.subplots(1, 2, sharey=True)
-    for port, series in points.items():
-        tx, rx, loss = zip(*series)
-        axes[0].scatter(tx, loss, s=25, alpha=0.85, label=port, clip_on=False)
-        axes[1].scatter(rx, loss, s=25, alpha=0.85, label=port, clip_on=False)
-    for axis, label in zip(axes, ("Measured TX (MB/s)", "Measured RX (MB/s)")):
+    labels = ("Measured TX (MB/s)", "Measured RX (MB/s)")
+    for index, (axis, label) in enumerate(zip(axes, labels)):
+        for port, series in points.items():
+            speed, loss = zip(*sorted((sample[index], sample[2]) for sample in series))
+            axis.plot(speed, loss, marker="o", markersize=4, linewidth=1.2,
+                      alpha=0.85, label=port, clip_on=False)
         axis.set(xlabel=label, xlim=(0, None), ylim=(0, min(105, max(1, axis.get_ylim()[1]))))
         axis.ticklabel_format(axis="x", style="plain", useOffset=False)
         axis.grid(alpha=0.28)
