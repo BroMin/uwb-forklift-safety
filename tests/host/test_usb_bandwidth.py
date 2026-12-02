@@ -356,6 +356,36 @@ class UsbBandwidthTests(unittest.TestCase):
             self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
             self.assertGreater(len(png), 2000)
 
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def test_plot_compares_requested_and_measured_tx_in_kb_s(self):
+        from matplotlib.figure import Figure
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.csv"
+            path.write_text(
+                "port,requested_kb_s,tx_mb_s,rx_mb_s,loss_pct\n"
+                "/dev/ttyACM1,100,0.0625,0.062,1\n"
+                "/dev/ttyACM2,40,0.03125,,\n"
+                "/dev/ttyACM1,50,0.050,0.050,0\n"
+                "/dev/ttyACM3,200,,,\n",
+                encoding="utf8",
+            )
+            with patch.object(Figure, "savefig", autospec=True, side_effect=Figure.savefig) as savefig:
+                image = bench.save_sweep_plot(path)
+            self.assertTrue(image.is_file())
+
+        tx_loss, rx_loss, rate_axis = savefig.call_args.args[0].axes
+        first, second, ideal = rate_axis.lines
+        self.assertEqual((list(first.get_xdata()), list(first.get_ydata())), ([50, 100], [50, 62.5]))
+        self.assertEqual((list(second.get_xdata()), list(second.get_ydata())), ([40], [31.25]))
+        self.assertEqual(list(ideal.get_xdata()), list(ideal.get_ydata()))
+        self.assertEqual(ideal.get_linestyle(), "--")
+        self.assertEqual(rate_axis.get_xlim(), rate_axis.get_ylim())
+        self.assertEqual(first.get_color(), tx_loss.lines[0].get_color())
+        self.assertEqual(first.get_color(), rx_loss.lines[0].get_color())
+        self.assertEqual(len(tx_loss.lines), 1)
+        self.assertEqual(len(rx_loss.lines), 1)
+
     def test_interrupt_restores_original_modes_before_closing_ports(self):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("SIMPLETX")}
         with (patch.object(bench, "open_serial_port", side_effect=lambda serial, port, **kw: boards[port]),

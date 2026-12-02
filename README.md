@@ -466,9 +466,10 @@ python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --rate-sweep 10 100 10 --seco
 발생한 누락량을 알 수 없으면 관련 셀을 비워 둔다. 각 속도의 기록을 완료하는 즉시
 저장하며, 시험을 마치거나 중단하면 기존 모드를 복원한다.
 
-Matplotlib이 있으면 각 포트의 실측 송신·수신 속도에 따른 유실률을 두 그래프로 그려
-같은 이름의 PNG를 CSV 옆에 저장한다. 종료 보고가 없어 유실률을 알 수 없는 행은
-그래프에서 건너뛴다. 저장된 CSV는 장비 연결 없이 다시 그릴 수 있다.
+Matplotlib이 있으면 같은 이름의 PNG를 CSV 옆에 저장한다. 실측 송신·수신 속도별
+유실률과 요청 송신 속도 대비 실측 송신 속도를 표시한다. 요청 대비 그래프의 두 축은
+KB/s 단위이며, 점선 `y = x`는 요청값과 실측값이 일치하는 경우를 보여준다. 유실률을
+알 수 없는 행은 유실률 그래프에서 건너뛴다. 저장된 CSV는 장비 연결 없이 다시 그릴 수 있다.
 
 ```bash
 python3 tests/usb_bandwidth.py --plot-csv data/usb_bandwidth/j20_YYYYMMDDTHHMMSS_ffffffZ.csv

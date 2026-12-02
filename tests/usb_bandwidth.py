@@ -340,45 +340,85 @@ def write_trial(writer, ports, results, failures, transport, seconds, requested,
 
 
 def save_sweep_plot(path):
-    """Plot measured TX/RX throughput against the loss recorded in a sweep CSV."""
+    """Plot sweep loss and how closely measured TX follows the requested rate."""
     if path.suffix.lower() != ".csv":
         raise ValueError("CSV 파일을 지정하세요.")
 
-    columns = ("tx_mb_s", "rx_mb_s", "loss_pct")
-    points = {}
+    tx_loss, rx_loss, requested_tx = {}, {}, {}
     with path.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.DictReader(source)
-        if not {"port", *columns}.issubset(rows.fieldnames or ()):
+        if not {"port", "tx_mb_s", "rx_mb_s", "loss_pct"}.issubset(rows.fieldnames or ()):
             raise ValueError("그래프에 필요한 포트·송수신 속도·유실률 열이 없습니다.")
         for row in rows:
+            port = row["port"]
             try:
-                tx, rx, loss = (float(row[column]) for column in columns)
+                tx = float(row["tx_mb_s"])
             except (TypeError, ValueError):
                 continue
-            if row["port"] and all(map(isfinite, (tx, rx, loss))) and min(tx, rx) >= 0 and 0 <= loss <= 100:
-                points.setdefault(row["port"], []).append((tx, rx, loss))
-    if not points:
+            if not port or not isfinite(tx) or tx < 0:
+                continue
+
+            try:
+                requested = float(row.get("requested_kb_s") or 0)
+            except ValueError:
+                requested = 0
+            if isfinite(requested) and requested > 0:
+                requested_tx.setdefault(port, []).append((requested, tx * 1000))
+
+            try:
+                rx, loss = float(row["rx_mb_s"]), float(row["loss_pct"])
+            except (TypeError, ValueError):
+                continue
+            if isfinite(rx) and rx >= 0 and 0 <= loss <= 100:
+                tx_loss.setdefault(port, []).append((tx, loss))
+                rx_loss.setdefault(port, []).append((rx, loss))
+
+    panels = []
+    if tx_loss:
+        panels.extend((
+            (tx_loss, "Measured TX (MB/s)", "Missing blocks (%)"),
+            (rx_loss, "Measured RX (MB/s)", ""),
+        ))
+    if requested_tx:
+        panels.append((requested_tx, "Requested TX (KB/s)", "Measured TX (KB/s)"))
+    if not panels:
         raise ValueError("그래프로 그릴 유효한 측정 행이 없습니다.")
 
     # FigureCanvasAgg renders to a file on a Pi without a desktop session.
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    fig = Figure(figsize=(10, 4.7), dpi=150, constrained_layout=True)
+    fig = Figure(figsize=(5 * len(panels), 4.7), dpi=150, constrained_layout=True)
     FigureCanvasAgg(fig)
-    fig.suptitle("Block loss vs. measured serial throughput")
-    axes = fig.subplots(1, 2, sharey=True)
-    labels = ("Measured TX (MB/s)", "Measured RX (MB/s)")
-    for index, (axis, label) in enumerate(zip(axes, labels)):
+    fig.suptitle("Serial bandwidth sweep")
+    axes = fig.subplots(1, len(panels), squeeze=False)[0]
+    if tx_loss:
+        axes[1].sharey(axes[0])
+        axes[1].tick_params(labelleft=False)
+
+    ports = dict.fromkeys((*tx_loss, *requested_tx))
+    colors = {port: f"C{index % 10}" for index, port in enumerate(ports)}
+    for axis, (points, xlabel, ylabel) in zip(axes, panels):
         for port, series in points.items():
-            speed, loss = zip(*sorted((sample[index], sample[2]) for sample in series))
-            axis.plot(speed, loss, marker="o", markersize=4, linewidth=1.2,
-                      alpha=0.85, label=port, clip_on=False)
-        axis.set(xlabel=label, xlim=(0, None), ylim=(0, min(105, max(1, axis.get_ylim()[1]))))
+            x, y = zip(*sorted(series))
+            axis.plot(x, y, marker="o", markersize=4, linewidth=1.2, alpha=0.85,
+                      color=colors[port], label=port, clip_on=False)
+        axis.set(xlabel=xlabel, ylabel=ylabel, xlim=(0, None))
         axis.ticklabel_format(axis="x", style="plain", useOffset=False)
         axis.grid(alpha=0.28)
-    axes[0].set_ylabel("Missing blocks (%)")
-    axes[1].legend(title="Port", loc="best", fontsize="small")
+
+    if tx_loss:
+        axes[0].set_ylim(0, min(105, max(1, axes[0].get_ylim()[1])))
+        axes[1].legend(title="Port", loc="best", fontsize="small")
+    if requested_tx:
+        axis = axes[-1]
+        limit = max(axis.get_xlim()[1], axis.get_ylim()[1])
+        axis.plot([0, limit], [0, limit], "--", color="0.35", linewidth=1,
+                  label="Ideal (y = x)", zorder=1)
+        axis.set(xlim=(0, limit), ylim=(0, limit), aspect="equal")
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        axis.legend(loc="best", fontsize="small")
+
     image = path.with_suffix(".png")
     fig.savefig(image)
     return image
