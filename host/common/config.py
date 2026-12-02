@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from .constants import ANCHOR_ROLES
-from .uwb_serial import unique_json_keys
+from .serial import unique_json_keys
 
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_position.py — 저장 로그의 동기 품질과 태그 좌표 분석
+position.py — 저장 로그의 동기 품질과 태그 좌표 분석
 
 구조
     RX1 (기본 마스터) : 앵커 + 시각 기준. 주기적으로 동기 프레임 송신,
@@ -23,9 +23,9 @@ uwb_position.py — 저장 로그의 동기 품질과 태그 좌표 분석
     --range 로 주입한다. TWR 이 붙으면 이 값만 실측으로 바꾸면 된다.
 
 사용법
-    python3 -m host.analysis.uwb_position <log> --range 2.0
-    python3 -m host.analysis.uwb_position <log> --range 2.0 --plot
-    python3 -m host.analysis.uwb_position <log> --check
+    python3 -m host.analysis.position <log> --range 2.0
+    python3 -m host.analysis.position <log> --range 2.0 --plot
+    python3 -m host.analysis.position <log> --check
 """
 
 import argparse
@@ -37,8 +37,8 @@ import numpy as np
 
 from ..common.constants import CLOCK_WINDOW, CNT_M, I_MAC, I_SEQ, SEQ_WRAP, SYNC_MAC
 from ..common.positioning import solve_xy as solve_ranges_xy, tof_cnt
-from ..common.uwb_config import load_run_config
-from ..common.uwb_protocol import unwrapper
+from ..common.config import load_run_config
+from ..common.protocol import unwrapper
 
 # 앵커 배치와 보고 형식
 

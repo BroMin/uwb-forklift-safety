@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_realtime.py — 실시간 태그 측위
+realtime.py — 실시간 태그 측위
 
 마스터의 Sync와 태그 Blink에 실린 시각 보고를 이용해 태그의 (x,y)를 추정한다.
 같은 Blink의 앵커 4대 수신과 후속 t1 보고를 모아 TWR 기준거리와 TDoA 거리차를 계산한다.
@@ -18,10 +18,10 @@ CSV에 왕복 측정량과 거리차 보정 전 dt를 저장하므로 --replay�
 실시간 수신 전에 설정된 마스터를 LISTENER/SYNCM 1로 준비한다.
 
 사용법
-    python3 host/uwb_realtime.py --k -0.5885 --delta -0.268
-    python3 host/uwb_realtime.py --k -0.5885 --delta -0.268 --plot
-    python3 host/uwb_realtime.py --quiet                     # 좌표별 출력 생략, 통계는 출력
-    python3 host/uwb_realtime.py --replay <csv> --delta -0.30 # 저장 CSV의 좌표 재계산
+    python3 host/realtime.py --k -0.5885 --delta -0.268
+    python3 host/realtime.py --k -0.5885 --delta -0.268 --plot
+    python3 host/realtime.py --quiet                     # 좌표별 출력 생략, 통계는 출력
+    python3 host/realtime.py --replay <csv> --delta -0.30 # 저장 CSV의 좌표 재계산
 """
 
 import argparse
@@ -40,17 +40,17 @@ if __package__:
         CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, LOG_DIR, PI_GROUPS, SEQ_WRAP, SYNC_MAC, U,
     )
     from .common.positioning import fit_predict, make_xy_solver, tof_cnt
-    from .common.uwb_config import RUN_CONFIG, load_run_config
-    from .common.uwb_protocol import read_timestamp, unwrapper
-    from .common.uwb_serial import find_uwb_ports, open_serial_port
+    from .common.config import RUN_CONFIG, load_run_config
+    from .common.protocol import read_timestamp, unwrapper
+    from .common.serial import find_uwb_ports, open_serial_port
 else:
     from common.constants import (
         CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, LOG_DIR, PI_GROUPS, SEQ_WRAP, SYNC_MAC, U,
     )
     from common.positioning import fit_predict, make_xy_solver, tof_cnt
-    from common.uwb_config import RUN_CONFIG, load_run_config
-    from common.uwb_protocol import read_timestamp, unwrapper
-    from common.uwb_serial import find_uwb_ports, open_serial_port
+    from common.config import RUN_CONFIG, load_run_config
+    from common.protocol import read_timestamp, unwrapper
+    from common.serial import find_uwb_ports, open_serial_port
 
 # 실시간 추적 설정과 보고 형식
 PENDING       = 600  # 보류 큐. 앵커 간 로그 순서 어긋남을 흡수

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_range.py — 방식 B 거리 측정 (B2/B3 검증용)
+range.py — 방식 B 거리 측정 (B2/B3 검증용)
 
 태그가 보고한 t1(자기 송신 시각), t4(동기 수신 시각)로 태그 시계를
 설정된 마스터 시계에 맞춰 거리를 계산한다. 앵커 좌표는 사용하지 않는다.
@@ -19,9 +19,9 @@ k(태그 송수신 안테나 지연 차)는 미지수다. 한 지점에서 역�
     ToF_1(B) = 2·d_B + k     →  빼면 k 소거, 기울기가 2 면 원리 확인
 
 사용법
-    python3 -m host.analysis.uwb_range <log>                    # ToF 만 출력 (k 미지)
-    python3 -m host.analysis.uwb_range <log> --true 1.32        # 참값 주면 k 역산
-    python3 -m host.analysis.uwb_range <logA> --true 1.0 \
+    python3 -m host.analysis.range <log>                    # ToF 만 출력 (k 미지)
+    python3 -m host.analysis.range <log> --true 1.32        # 참값 주면 k 역산
+    python3 -m host.analysis.range <logA> --true 1.0 \
             --pair <logB> --true2 2.0             # 두 지점 → k 와 기울기 검증
 """
 
@@ -36,8 +36,8 @@ from ..common.constants import (
     C, CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
 from ..common.positioning import fit_predict
-from ..common.uwb_config import load_run_config
-from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
+from ..common.config import load_run_config
+from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 
 DEBUG = False
 MASTER = load_run_config().master

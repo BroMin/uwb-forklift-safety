@@ -16,7 +16,7 @@ from time import monotonic, sleep
 from unicodedata import category, east_asian_width
 
 from host.common.constants import BAUD
-from host.common.uwb_serial import (
+from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
 

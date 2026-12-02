@@ -117,17 +117,17 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 
 | 파일 | 용도 |
 |---|---|
-| `uwb_realtime.py` | **실시간 측위** |
-| `uwb_web.py` | 웹 뷰어 (브라우저로 실시간 확인) |
-| `uwb_logger.py` | RX1~RX4의 J20 원시 로그 수집 |
-| `analysis/uwb_xy.py` | 저장 로그로 좌표 계산 및 캘리브레이션 |
-| `analysis/uwb_position.py` | 저장 로그의 동기 품질과 좌표 분석 |
-| `analysis/uwb_range.py` | TWR 거리 검증 |
-| `analysis/uwb_twr_test.py` | TWR 다지점 검증과 그래프 |
-| `analysis/uwb_tdoa_only.py` | TDoA 단독 한계 실증 |
-| `common/uwb_config.py`, `common/uwb_serial.py` | 실행 설정, USB 시리얼 탐색 및 연결 |
+| `realtime.py` | **실시간 측위** |
+| `web.py` | 웹 뷰어 (브라우저로 실시간 확인) |
+| `logger.py` | RX1~RX4의 J20 원시 로그 수집 |
+| `analysis/xy.py` | 저장 로그로 좌표 계산 및 캘리브레이션 |
+| `analysis/position.py` | 저장 로그의 동기 품질과 좌표 분석 |
+| `analysis/range.py` | TWR 거리 검증 |
+| `analysis/twr_test.py` | TWR 다지점 검증과 그래프 |
+| `analysis/tdoa_only.py` | TDoA 단독 한계 실증 |
+| `common/config.py`, `common/serial.py` | 실행 설정, USB 시리얼 탐색 및 연결 |
 | `common/constants.py`, `common/positioning.py` | 공용 상수, 시각 보정 및 좌표 계산 |
-| `common/uwb_protocol.py` | UWB 타임스탬프 읽기와 장치 시각·패킷 번호 순환 처리 |
+| `common/protocol.py` | UWB 타임스탬프 읽기와 장치 시각·패킷 번호 순환 처리 |
 
 ### firmware/ — SDK와 같은 상대경로
 
@@ -339,7 +339,7 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 
 ### 3. 실시간 측위
 
-`host/uwb_realtime.py`는 저장소 루트의 `run.config`를 읽는다. 기본 설정은 다음과 같다.
+`host/realtime.py`는 저장소 루트의 `run.config`를 읽는다. 기본 설정은 다음과 같다.
 
 ```json
 {
@@ -375,18 +375,18 @@ PI5의 J20을 사용하려면 해당 그룹의 J20 일련번호를 먼저 등록
 `--mode 1`과 `--mode 2`는 실행할 때만 `device_group`을 각각 `PI5`, `PI4`로 바꾼다. `com_port`는
 `run.config`에서 읽는다. 등록되지 않았거나 감지되지 않은 포트는 앵커 이름과 함께 표시된다.
 실행 전에 스캐너나 `screen`에서 열어 둔 포트를 닫는다.
-`host/uwb_logger.py`는 J20을 사용하고, `--mode`로 PI4 또는 PI5를 선택한다.
+`host/logger.py`는 J20을 사용하고, `--mode`로 PI4 또는 PI5를 선택한다.
 등록된 RX1~RX4 보고를 `~/uwb_logs/uwb_*.txt` 한 파일에 모아 저장한다.
 각 줄에 앵커 이름이 붙으므로 저장 경로를 분석 도구에 그대로 전달할 수 있다.
 
 ```bash
-python3 host/uwb_realtime.py --k -0.5885 --delta -0.268
+python3 host/realtime.py --k -0.5885 --delta -0.268
 ```
 
 다른 터미널에서 뷰어:
 
 ```bash
-python3 host/uwb_web.py --span 4 --true 1.2,0
+python3 host/web.py --span 4 --true 1.2,0
 ```
 
 브라우저에서 `http://<라즈베리파이>:8000`
@@ -396,8 +396,8 @@ python3 host/uwb_web.py --span 4 --true 1.2,0
 저장소 루트에서 로거를 실행하고, 종료 후 화면에 나온 로그 경로를 분석 명령에 넣는다.
 
 ```bash
-python3 host/uwb_logger.py --mode 2
-python3 -m host.analysis.uwb_position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
+python3 host/logger.py --mode 2
+python3 -m host.analysis.position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
 ```
 
 ### 4. 캘리브레이션
@@ -405,7 +405,7 @@ python3 -m host.analysis.uwb_position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt 
 `docs/CALIBRATION.md` 참조. **거리와 방위를 2단계로 분리해야 한다.**
 
 ```bash
-python3 -m host.analysis.uwb_xy --calib \
+python3 -m host.analysis.xy --calib \
   data/calib/D1.txt:0.5,0 data/calib/D2.txt:1.0,0 data/calib/D3.txt:1.6,0 \
   data/calib/A1.txt:1.0,0.6
 ```

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-uwb_twr_test.py — 마스터와 태그 사이의 거리 실험
+twr_test.py — 마스터와 태그 사이의 거리 실험
 
 TDoA·좌표를 빼고 거리 하나만 본다.
 
@@ -24,11 +24,11 @@ K 는 태그 안테나 지연으로 미지수다. 여러 지점을 재면
 
 사용법
 
-    python3 -m host.analysis.uwb_twr_test A.txt:0.5 B.txt:1.0 C.txt:1.6
+    python3 -m host.analysis.twr_test A.txt:0.5 B.txt:1.0 C.txt:1.6
 
-    python3 -m host.analysis.uwb_twr_test A.txt:0.5 B.txt:1.0 C.txt:1.6 --plot
+    python3 -m host.analysis.twr_test A.txt:0.5 B.txt:1.0 C.txt:1.6 --plot
 
-    python3 -m host.analysis.uwb_twr_test C.txt --k -0.84
+    python3 -m host.analysis.twr_test C.txt --k -0.84
         # 참값 없이 거리만
 """
 
@@ -44,8 +44,8 @@ from ..common.constants import (
     CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
 from ..common.positioning import fit_predict
-from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
-from .uwb_position import MASTER
+from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
+from .position import MASTER
 
 # 로그 정규식
 #

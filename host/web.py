@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-uwb_web.py — 실시간 좌표 웹 뷰어
+web.py — 실시간 좌표 웹 뷰어
 
-uwb_realtime.py가 추가하는 CSV 행을 읽어 브라우저에서 궤적과 통계를 표시한다.
+realtime.py가 추가하는 CSV 행을 읽어 브라우저에서 궤적과 통계를 표시한다.
 앵커 배치와 기준 앵커는 run.config에서 읽는다.
 
 사용법
-    터미널 1:  python3 host/uwb_realtime.py --k -0.784 --delta -0.304
-    터미널 2:  python3 host/uwb_web.py
+    터미널 1:  python3 host/realtime.py --k -0.784 --delta -0.304
+    터미널 2:  python3 host/web.py
     브라우저:  http://<라즈베리파이>:8000
 
-    python3 host/uwb_web.py --csv ~/uwb_logs/fix_xxx.csv
-    python3 host/uwb_web.py --port 9000 --true 1.0,0
+    python3 host/web.py --csv ~/uwb_logs/fix_xxx.csv
+    python3 host/web.py --port 9000 --true 1.0,0
 """
 
 import argparse
@@ -24,9 +24,9 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
-    from .common.uwb_config import load_run_config
+    from .common.config import load_run_config
 else:
-    from common.uwb_config import load_run_config
+    from common.config import load_run_config
 
 # CSV 추적과 표시 상태
 
@@ -317,7 +317,7 @@ def main():
         STATE['true'] = [float(v) for v in args.true.split(',')]
 
     path = os.path.expanduser(args.csv) if args.csv else newest_csv()
-    print(f'CSV  {path or "(대기 — uwb_realtime.py 를 먼저 실행하세요)"}')
+    print(f'CSV  {path or "(대기 — realtime.py 를 먼저 실행하세요)"}')
     threading.Thread(target=tail, args=(path,), daemon=True).start()
 
     print(f'브라우저에서 열기')

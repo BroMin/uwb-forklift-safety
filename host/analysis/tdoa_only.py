@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_tdoa_only.py — TDoA 만으로 위치가 풀리는지 직접 확인
+tdoa_only.py — TDoA 만으로 위치가 풀리는지 직접 확인
 
 TWR 없이, 거리 차이 3개만으로 (x, y, r1) 세 미지수를 푼다.
 이론적으로는 풀린다. 앵커가 충분히 벌어져 있다면.
@@ -13,7 +13,7 @@ TWR 없이, 거리 차이 3개만으로 (x, y, r1) 세 미지수를 푼다.
 참값을 알고 있으므로 추정이 얼마나 벗어나는지도 같이 본다.
 
 사용법
-    python3 -m host.analysis.uwb_tdoa_only <log> --true-x 1.6 --true-y 0.0
+    python3 -m host.analysis.tdoa_only <log> --true-x 1.6 --true-y 0.0
 """
 
 import argparse
@@ -23,7 +23,7 @@ import numpy as np
 
 from ..common.constants import CNT_M, SEQ_WRAP
 from ..common.positioning import solve_xy, tof_cnt
-from .uwb_position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
+from .position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
 NAMES = [MASTER, *SLAVES]
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
@@ -42,7 +42,7 @@ def median_tdoa(path):
         return None
     g0 = G[MASTER]
 
-    # 앵커 간 SeqNum 바퀴 보정 (uwb_position.py 와 동일 원리)
+    # 앵커 간 SeqNum 바퀴 보정 (position.py 와 동일 원리)
     shift = {}
     for n in NAMES[1:]:
         if n not in G:

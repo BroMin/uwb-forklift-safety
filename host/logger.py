@@ -9,10 +9,10 @@ import threading
 
 if __package__:
     from .common.constants import ANCHOR_ROLES, LOG_DIR, PI_GROUPS
-    from .common.uwb_serial import find_uwb_ports, open_serial_port
+    from .common.serial import find_uwb_ports, open_serial_port
 else:
     from common.constants import ANCHOR_ROLES, LOG_DIR, PI_GROUPS
-    from common.uwb_serial import find_uwb_ports, open_serial_port
+    from common.serial import find_uwb_ports, open_serial_port
 
 
 # 앵커별 수신과 공용 로그 기록

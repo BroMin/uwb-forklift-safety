@@ -13,7 +13,7 @@
 - `!*/`: 폴더를 다시 허용해 Git이 내부의 파일까지 확인할 수 있게 한다. 파일 자체의 제외 규칙은 유지된다.
 - 이후 `!`로 시작하는 규칙으로 필요한 파일을 다시 허용한다.
 
-예를 들어 `!host/*.py`는 `host` 바로 아래의 Python 파일을 허용한다. `host/uwb_realtime.py`는 해당하지만 `host/helpers/parser.py`는 해당하지 않는다.
+예를 들어 `!host/*.py`는 `host` 바로 아래의 Python 파일을 허용한다. `host/realtime.py`는 해당하지만 `host/helpers/parser.py`는 해당하지 않는다.
 
 **허용과 추적은 별개다.** `.gitignore`에서 허용한 새 파일은 `git add`할 수 있는 대상이 되며, 자동으로 추가되지는 않는다. `git add`로 스테이징하고 `git commit`으로 변경을 기록한다. 이미 추적 중인 파일에는 `.gitignore`의 제외 규칙이 적용되지 않는다. [Git 공식 문서](https://git-scm.com/docs/gitignore)
 

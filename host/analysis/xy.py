@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_xy.py — 저장 로그의 좌표 산출과 K·DELTA 보정
+xy.py — 저장 로그의 좌표 산출과 K·DELTA 보정
 
     거리   TWR   d1 = (ToF1 - K) / 2
     방위   TDoA  r_i = d1 + tdoa_i + DELTA
@@ -15,11 +15,11 @@ uwb_xy.py — 저장 로그의 좌표 산출과 K·DELTA 보정
 
 사용법
     # 캘리브레이션 (참값 x,y 를 아는 지점 2개 이상)
-    python3 -m host.analysis.uwb_xy --calib A2.txt:0.5,0 B2.txt:1.0,0 C2.txt:1.6,0
+    python3 -m host.analysis.xy --calib A2.txt:0.5,0 B2.txt:1.0,0 C2.txt:1.6,0
 
     # 좌표 산출
-    python3 -m host.analysis.uwb_xy C2.txt --k -0.84 --delta -0.30
-    python3 -m host.analysis.uwb_xy C2.txt --k -0.84 --delta -0.30 --true 1.6,0
+    python3 -m host.analysis.xy C2.txt --k -0.84 --delta -0.30
+    python3 -m host.analysis.xy C2.txt --k -0.84 --delta -0.30 --true 1.6,0
 """
 
 import argparse
@@ -32,8 +32,8 @@ from ..common.constants import (
     CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC,
 )
 from ..common.positioning import fit_predict, make_xy_solver, tof_cnt
-from ..common.uwb_protocol import read_timestamp, unwrap_packet_sequence, unwrapper
-from .uwb_position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
+from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
+from .position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
 NAMES = (MASTER, *SLAVES)
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
@@ -166,7 +166,7 @@ def extract(path):
     t = t[np.abs(t - med) < 3 * mad]
     tof1 = float(np.median(t)) * CNT_M
 
-    # --- TDoA (uwb_position 재사용)
+    # --- TDoA (position 재사용)
     tx2, sync2, tags2 = parse(path)
     models, _ = build_models(tx2, sync2, CLOCK_WINDOW)
     # 비트 오류로 MAC 이 깨진 프레임이 섞일 수 있다.

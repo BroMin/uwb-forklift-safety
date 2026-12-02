@@ -171,6 +171,6 @@ python display/tests/02_random_zone.py
 4. 위험 등급에 따라 해당 구역 색상 변경
 5. 측위 데이터 미수신 또는 오류 시 별도 경고 상태 처리
 
-최종적으로 `display_controller.py`를 구현하고 `host/uwb_realtime.py`와 연동할 예정입니다.
+최종적으로 `display_controller.py`를 구현하고 `host/realtime.py`와 연동할 예정입니다.
 
 현재 테스트 코드는 Raspberry Pi 5의 PioMatter 환경을 기준으로 작성되었습니다.
