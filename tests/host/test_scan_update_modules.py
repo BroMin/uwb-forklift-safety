@@ -156,6 +156,24 @@ class ModeChangeTests(unittest.TestCase):
             self.assertIsNone(diagnose.configure_modules(None, None, [self.module], self.args))
         set_mode.assert_not_called()
 
+    def test_comma_separated_selection_changes_each_valid_port_once_in_input_order(self):
+        serial = SimpleNamespace(SerialException=OSError)
+        results = [diagnose.Result(f"COM{index}", app="NONE") for index in range(1, 5)]
+        ports = SimpleNamespace(comports=lambda: [UsbPort(row.port) for row in results])
+        answers = ["1, 9", "1,,2", "all, 2", "3, 1, 2, 3", "4"]
+        output = io.StringIO()
+        with (patch("builtins.input", side_effect=answers),
+              patch.object(diagnose, "set_mode") as set_mode,
+              redirect_stdout(output)):
+            result = diagnose.configure_modules(serial, ports, results, self.args, redraw=lambda: None)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(set_mode.call_args_list, [
+            call(serial, results[index], diagnose.MODE_CHOICES["4"], self.args) for index in (2, 0, 1)
+        ])
+        self.assertEqual(output.getvalue().count("목록 번호를 쉼표로 구분해"), 3)
+        self.assertIn("전환 대상 [3] COM3, [1] COM1, [2] COM2", output.getvalue())
+
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
         list_ports = SimpleNamespace(comports=lambda: [UsbPort("COM3"), UsbPort("COM4"), UsbPort("COM5")])
         modules = {"serial": SimpleNamespace(), "serial.tools": SimpleNamespace(list_ports=list_ports)}
@@ -174,9 +192,9 @@ class ModeChangeTests(unittest.TestCase):
         fields = [" | ".join(field.strip() for field in line.split(" | "))
                   for line in output.getvalue().splitlines() if line.startswith("[")]
         self.assertEqual(fields, [
-            "[1]: S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
-            "[2]: S/N: N/A | COM4 | NONE (대기) | 통신 정상",
-            "[3]: S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
+            "[1]: N/A | S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
+            "[2]: N/A | S/N: N/A | COM4 | NONE (대기) | 통신 정상",
+            "[3]: N/A | S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
         ])
 
     def test_terminal_status_colours_follow_uwb_activity_and_errors(self):
@@ -285,7 +303,7 @@ class ModeChangeTests(unittest.TestCase):
             return [match.start() + len(re.findall(r"[가-힣]", plain[:match.start()]))
                     for match in re.finditer(r"\|", plain)]
 
-        self.assertEqual(len(separator_positions(rows[0])), 3)
+        self.assertEqual(len(separator_positions(rows[0])), 4)
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1]))
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
         self.assertEqual(separator_positions(confirmed_rows[0]), separator_positions(confirmed_rows[1]))
@@ -441,12 +459,12 @@ class PortInventoryTests(unittest.TestCase):
         self.assertCountEqual([call.args[1].port for call in probe.call_args_list], ["/dev/ttyACM2", "/dev/ttyACM3"])
         self.assertEqual(output.getvalue().splitlines(), [
             "<J9>",
-            "[1]: S/N: 000760197764 | /dev/ttyACM0",
-            "[2]: S/N: 000760144486 | /dev/ttyACM1",
+            "[1]: PI4-RX1 | S/N: 000760197764 | /dev/ttyACM0",
+            "[2]: N/A     | S/N: 000760144486 | /dev/ttyACM1",
             "",
             "<J20>",
-            "[1]: S/N: C9271905EE87 | /dev/ttyACM2 | NONE (대기) | 통신 정상",
-            "[2]: S/N: E914A9383573 | /dev/ttyACM3 | NONE (대기) | 통신 정상",
+            "[1]: PI4-RX1 | S/N: C9271905EE87 | /dev/ttyACM2 | NONE (대기) | 통신 정상",
+            "[2]: N/A     | S/N: E914A9383573 | /dev/ttyACM3 | NONE (대기) | 통신 정상",
             "",
             "<확인된 모듈>",
             "[1]: PI4-RX1 | J9-S/N: 000760197764 | J20-S/N: C9271905EE87",

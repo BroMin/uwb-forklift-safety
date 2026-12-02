@@ -235,7 +235,7 @@ def is_operating(result, tag_observed):
     return result.app == "SIMPLETX" and tag_observed
 
 
-def result_fields(index, result, tag_observed, use_color):
+def result_fields(index, result, tag_observed, use_color, *, codes=()):
     mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
     if not result.app or result.problem:
         status, color = "통신 미확인", 31
@@ -247,10 +247,15 @@ def result_fields(index, result, tag_observed, use_color):
         status, color = "통신 정상 · UWB 미확인", 33
     status = color_text(status, color, use_color)
     number = j20_serial_number(result.serial_number) or result.serial_number or "N/A"
-    fields = [f"[{index}]:", f"S/N: {number}", result.port or "N/A", mode, status]
+    fields = [f"[{index}]:", format_module_codes(codes, use_color),
+              f"S/N: {number}", result.port or "N/A", mode, status]
     if not result.port and result.problem:
         fields.append(result.problem)
     return fields
+
+
+def format_module_codes(codes, use_color):
+    return ", ".join(f"{color_text(group, 94, use_color)}-{role}" for group, role in codes) or "N/A"
 
 
 def color_text(value, color, enabled):
@@ -320,7 +325,7 @@ def set_mode(serial, module, mode, args):
                     raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
 
 
-def prompt_choice(prompt, choices, *, invalid_message="목록에 있는 번호를 입력하세요."):
+def prompt_choice(prompt, choices, *, multiple=False, invalid_message="목록에 있는 번호를 입력하세요."):
     while True:
         try:
             answer = input(prompt).strip().lower()
@@ -331,6 +336,10 @@ def prompt_choice(prompt, choices, *, invalid_message="목록에 있는 번호�
             return ""
         if answer in choices:
             return answer
+        if multiple:
+            numbers = dict.fromkeys(value.strip() for value in answer.split(","))
+            if all(number.isdecimal() and number in choices for number in numbers):
+                return ",".join(numbers)
         print(invalid_message)
 
 
@@ -361,23 +370,36 @@ def configure_modules(serial, list_ports, results, args, *, redraw=None, report=
     if not modules:
         report("<J20> 목록에 선택할 포트가 없습니다.")
         return 1
-    target = prompt_choice("\n<J20> 목록 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
+    target = prompt_choice(
+        "\n<J20> 목록 번호 또는 all (예시 1, 2, 3 / Enter로 돌아가기) > ",
+        [*modules, "all"], multiple=True,
+        invalid_message="<J20> 목록 번호를 쉼표로 구분해 입력하거나 all을 입력하세요.",
+    )
     if not target:
         return None
+    failed = False
     if target == "all":
         selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
         if not selected:
             report("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
             return 1
     else:
-        if not modules[target].port:
-            report(f"[{target}] 제어할 시리얼 포트가 없습니다.")
+        selected = []
+        for index in target.split(","):
+            module = modules[index]
+            if module.port:
+                selected.append((index, module))
+            else:
+                report(f"[{index}] 제어할 시리얼 포트가 없습니다.")
+                failed = True
+        if not selected:
             return 1
-        selected = [(target, modules[target])]
 
     if redraw is not None:
         redraw()
-        selection = "응답 장치 전체" if target == "all" else f"[{target}] {modules[target].port}"
+        selection = "응답 장치 전체" if target == "all" else ", ".join(
+            f"[{index}] {module.port}" for index, module in selected
+        )
         print(f"\n전환 대상 {selection}")
     for index, mode in MODE_CHOICES.items():
         print(f"  {index}. {mode_label(*mode)}")
@@ -394,7 +416,6 @@ def configure_modules(serial, list_ports, results, args, *, redraw=None, report=
     can_check_blinks = len(selected) == 1 and not any(
         result.app == "SIMPLETX" or result.traffic.rx[TAG_MAC] for result in results
     )
-    failed = False
     for index, module in selected:
         label = f"[{index}] {module.port}"
         try:
@@ -614,8 +635,13 @@ def print_rows(rows):
 
 
 def print_scan(scan):
+    use_color = sys.stdout.isatty()
+    j9_codes = {j9: codes for (j9, _), codes in scan.confirmed.items()}
+    j20_codes = {j20: codes for (_, j20), codes in scan.confirmed.items()}
+
     print("<J9>")
-    print_rows([[f"[{index}]:", f"S/N: {serial or 'N/A'}", port]
+    print_rows([[f"[{index}]:", format_module_codes(j9_codes.get(serial, ()), use_color),
+                 f"S/N: {serial or 'N/A'}", port]
                 for index, (port, serial) in enumerate(scan.j9_ports.items(), 1)])
 
     results = scan.results
@@ -623,14 +649,15 @@ def print_scan(scan):
     tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
         result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
     )
-    use_color = sys.stdout.isatty()
     print("\n<J20>")
-    print_rows([result_fields(index, result, tag_observed, use_color) for index, result in enumerate(results, 1)])
+    print_rows([result_fields(index, result, tag_observed, use_color,
+                              codes=j20_codes.get(j20_serial_number(result.serial_number), ()) if result.port else ())
+                for index, result in enumerate(results, 1)])
 
     print("\n<확인된 모듈>")
     rows = []
     for index, ((j9, j20), codes) in enumerate(scan.confirmed.items(), 1):
-        names = ", ".join(f"{color_text(group, 94, use_color)}-{role}" for group, role in codes)
+        names = format_module_codes(codes, use_color)
         rows.append([f"[{index}]:", names, f"J9-S/N: {j9}", f"J20-S/N: {j20}"])
     print_rows(rows)
     print("\n이 목록은 data/id/usb_serial_numbers.json의 등록 정보를 기준으로 표시하며, 실제 보드의 J9·J20 조합과 다를 수 있습니다.")
