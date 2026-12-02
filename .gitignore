@@ -8,6 +8,7 @@ __pycache__/
 !README.md
 !.gitignore
 !/scan_update_modules.py
+!/run.config
 
 !archive/.gitkeep
 !archive/**

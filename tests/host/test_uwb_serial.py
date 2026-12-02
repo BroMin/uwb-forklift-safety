@@ -1,6 +1,7 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import sys
 import threading
 from types import SimpleNamespace
 import unittest
@@ -30,7 +31,7 @@ class J20HostTests(unittest.TestCase):
             SimpleNamespace(device="COM6", vid=0x1915, pid=0x520F, serial_number="F123456789AB"),
         ])
 
-        selected, warnings = uwb_serial.find_j20_ports(
+        selected, _, warnings = uwb_serial.find_uwb_ports(
             ports, "PI4", ("RX1", "RX2", "RX3", "RX4"), serial_map_path=source,
         )
         self.assertEqual(selected, {"RX1": "COM9"})
@@ -38,9 +39,48 @@ class J20HostTests(unittest.TestCase):
         self.assertIn("[PI4-RX3] J20 포트 없음 (S/N E914A9383573)", warnings)
         self.assertIn("[PI4-RX4] J20 일련번호 중복 등록 (S/N F123456789AB)", warnings)
 
-        selected, warnings = uwb_serial.find_j20_ports(ports, "PI5", ("RX1",), serial_map_path=source)
+        selected, _, warnings = uwb_serial.find_uwb_ports(ports, "PI5", ("RX1",), serial_map_path=source)
         self.assertEqual(selected, {})
         self.assertIn("[PI5-RX1] J20 일련번호 미등록", warnings)
+
+    def test_realtime_uses_configured_group_and_j9_for_anchors_and_identifies_tag(self):
+        config = SimpleNamespace(read_text=lambda **kwargs: '{"com_port":"J9","device_group":"LAB"}')
+        registry = {("LAB", "RX1"): ("760197764", "C9271905EE87"),
+                    ("LAB", "TAG"): ("760145556", "C3C960C24C28"),
+                    ("PI4", "RX1"): ("760144486", "EE6079B561E6")}
+        ports = SimpleNamespace(comports=lambda: [
+            SimpleNamespace(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+            SimpleNamespace(device="COM9", vid=0x1366, pid=0x0105, serial_number="000760197764"),
+            SimpleNamespace(device="COM8", vid=0x1366, pid=0x0105, serial_number="000760145556"),
+            SimpleNamespace(device="COM5", vid=0x1366, pid=0x0105, serial_number="000760144486"),
+        ])
+        serial = SimpleNamespace()
+        modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
+        output = io.StringIO()
+        with (patch.dict(sys.modules, modules), patch.object(sys, "argv", ["uwb_realtime.py"]),
+              patch.object(uwb_realtime, "RUN_CONFIG", config),
+              patch.object(uwb_serial, "load_serial_map", return_value=(registry, {})),
+              patch.object(uwb_realtime.threading, "Thread") as thread,
+              patch.object(uwb_realtime.os, "makedirs"), patch.object(uwb_realtime.time, "sleep"),
+              patch("builtins.open", mock_open()), redirect_stdout(output), redirect_stderr(io.StringIO())):
+            thread.return_value.is_alive.return_value = False
+            with self.assertRaises(SystemExit) as result:
+                uwb_realtime.main()
+
+        self.assertEqual(result.exception.code, 1)
+        thread.assert_called_once()
+        thread_args = thread.call_args.kwargs["args"]
+        self.assertEqual(thread_args[:3], (serial, "COM9", "RX1"))
+        self.assertEqual(thread_args[-1], "J9")
+        self.assertIn("[LAB-TAG] J9 S/N 760145556 | COM8", output.getvalue())
+
+    def test_run_config_rejects_invalid_settings(self):
+        for data in ('{"com_port":"UART","device_group":"PI4"}', '{"com_port":"J20","device_group":" "}',
+                     '{"com_port":"J9","com_port":"J20","device_group":"PI4"}'):
+            with self.subTest(data=data):
+                config = SimpleNamespace(read_text=lambda **kwargs: data)
+                with self.assertRaises(ValueError):
+                    uwb_realtime.load_run_config(config)
 
     def test_realtime_receives_reports_on_the_resolved_j20_port(self):
         listener = (b'{"LSTN":[41,88,01,26,00,FF,FF,02,00,00,00],'

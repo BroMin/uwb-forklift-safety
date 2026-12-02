@@ -8,9 +8,9 @@ import sys
 import threading
 
 if __package__:
-    from .uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+    from .uwb_serial import PI_GROUPS, find_uwb_ports, open_serial_port
 else:
-    from uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+    from uwb_serial import PI_GROUPS, find_uwb_ports, open_serial_port
 
 
 LOG_DIR = os.path.expanduser("~/uwb_logs")
@@ -22,7 +22,7 @@ def log_port(serial, port, name, stop):
     filename = f"{LOG_DIR}/{name}_{timestamp}.txt"
 
     try:
-        with closing(open_j20(serial, port, timeout=1)) as connection, open(filename, "w", encoding="utf-8") as log:
+        with closing(open_serial_port(serial, port, timeout=1)) as connection, open(filename, "w", encoding="utf-8") as log:
             print(f"[{name}] J20 접속 {port} → {filename}")
             while not stop.is_set():
                 line = connection.readline().decode("utf-8", errors="ignore")
@@ -48,7 +48,7 @@ def main():
         parser.exit(2, "pyserial이 필요합니다. python3 -m pip install pyserial\n")
 
     group = PI_GROUPS[args.mode]
-    ports, warnings = find_j20_ports(list_ports, group, LOG_NAMES)
+    ports, _, warnings = find_uwb_ports(list_ports, group, LOG_NAMES)
     for warning in warnings:
         print(warning, file=sys.stderr)
     if not ports:

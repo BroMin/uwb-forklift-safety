@@ -104,6 +104,7 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 
 ```
 scan_update_modules.py  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
+run.config              실시간 측위에 사용할 포트 종류와 일련번호 그룹
 host/                   호스트 스크립트 (Raspberry Pi)
 firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
 scripts/                빌드·플래시 셸 스크립트
@@ -312,6 +313,11 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 | `2` | 동기 마스터 앵커 (`LISTENER`, `SYNCM 1`) |
 | `3` | 태그 (`SIMPLETX`) |
 | `4` | 대기 (`NONE`) |
+| `5` | 일련번호표에 등록된 모드 적용 |
+
+`5`는 선택한 J20 각각의 일련번호로 번호표에서 `MODE`를 읽어 적용한다. `MODE`는 `J9`, `J20`과
+같은 항목에 둔다. 허용값은 `LISTENER`(일반 앵커), `SYNC_MASTER`(동기 마스터 앵커), `SIMPLETX`(태그),
+`NONE`(대기)이다. 같은 J20에 여러 모드가 등록됐거나 유효한 `MODE`가 없으면 해당 장치를 건너뛴다.
 
 모듈·모드 선택 중 Enter 또는 `q`를 입력하면 첫 메뉴로 돌아간다.
 첫 메뉴에서 Enter 또는 `q`를 입력하면 종료한다. 모드 변경 후에는 이전에 찾은 보드의
@@ -329,12 +335,25 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 
 ### 3. 실시간 측위
 
-`host/uwb_realtime.py`와 `host/uwb_logger.py`는
-[보드 시리얼 번호표](data/id/usb_serial_numbers.json)의 J20 일련번호로 현재 USB CDC 포트를 찾는다.
-기본 `--mode 2`는 `PI4`, `--mode 1`은 `PI5`를 사용한다. PI5에서 실행하려면 먼저 해당 그룹에
-J20 일련번호를 등록한다. 실시간 측위에는 RX1~RX4의 J20 연결과 태그의 UWB 송신이 필요하다.
-등록되지 않았거나 감지되지 않은 포트는 실행할 때 앵커 이름과 함께 표시된다.
-실행 전에 스캐너나 `screen`에서 열어 둔 J20 포트를 닫는다.
+`host/uwb_realtime.py`는 저장소 루트의 `run.config`를 읽는다. 기본 설정은 다음과 같다.
+
+```json
+{
+    "com_port": "J20",
+    "device_group": "PI4"
+}
+```
+
+`com_port`는 `J9` 또는 `J20`이며, `device_group`은 [보드 시리얼 번호표](data/id/usb_serial_numbers.json)의
+최상위 그룹 키다. 선택한 그룹의 RX1~RX4를 해당 일련번호로 찾아 수신하고, TAG 일련번호와
+시리얼 연결 상태를 시작할 때 표시한다. 위치 계산에 필요한 태그 데이터는 앵커가 UWB로 수신한다.
+J9으로 수신하려면 보드 펌웨어에서 J-Link를 통한 UART 데이터 통신이 동작해야 한다.
+PI5의 J20을 사용하려면 해당 그룹의 J20 일련번호를 먼저 등록한다.
+
+`--mode 1`과 `--mode 2`는 실행할 때만 `device_group`을 각각 `PI5`, `PI4`로 바꾼다. `com_port`는
+`run.config`에서 읽는다. 등록되지 않았거나 감지되지 않은 포트는 앵커 이름과 함께 표시된다.
+실행 전에 스캐너나 `screen`에서 열어 둔 포트를 닫는다.
+`host/uwb_logger.py`는 J20을 사용하고, `--mode`로 PI4 또는 PI5를 선택한다.
 
 ```bash
 python3 host/uwb_realtime.py --k -0.5885 --delta -0.268

@@ -6,14 +6,15 @@ RX1(마스터)의 Sync와 태그 Blink에 실린 시각 보고를 이용해 태�
 같은 Blink의 앵커 4대 수신과 후속 t1 보고를 모아 TWR 기준거리와 TDoA 거리차를 계산한다.
 
 구조
-    J20 USB CDC 4채널 수신 (스레드 4개)
+    USB 시리얼 4채널 수신 (스레드 4개)
         → 줄 파싱 → 시계 모델 갱신(deque)
         → 태그 패킷 짝맞춤 → 기준거리/거리차 → 선형 초기해 및 Gauss-Newton → 좌표
         → 터미널 출력 + CSV 저장 (+ 선택적 실시간 그래프)
 
 TAG_K_M과 ANT_DELAY_M의 기본값은 미검증 보정값이다. 실험에 맞는 --k/--delta를 지정한다.
 CSV에 왕복 측정량과 거리차 보정 전 dt를 저장하므로 --replay로 보정값을 바꿔 재계산할 수 있다.
-실시간 수신은 등록된 J20 일련번호로 포트를 찾으며, RX1의 LISTENER/SYNCM 1 상태는 별도로 준비한다.
+실시간 수신은 run.config의 포트 종류와 그룹에 등록된 일련번호를 사용한다.
+RX1의 LISTENER/SYNCM 1 상태는 별도로 준비한다.
 
 사용법
     python3 uwb_realtime.py --k -0.5885 --delta -0.268
@@ -25,7 +26,9 @@ CSV에 왕복 측정량과 거리차 보정 전 dt를 저장하므로 --replay�
 import argparse
 import csv
 import datetime
+import json
 import os
+from pathlib import Path
 import re
 import sys
 import threading
@@ -34,9 +37,9 @@ from collections import defaultdict, deque
 import numpy as np
 
 if __package__:
-    from .uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+    from .uwb_serial import PI_GROUPS, find_uwb_ports, open_serial_port, unique_json_keys
 else:
-    from uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+    from uwb_serial import PI_GROUPS, find_uwb_ports, open_serial_port, unique_json_keys
 
 #CONFIGURATIONS =========================================================================================================================================================================================================================================
 C     = 299_792_458.0
@@ -72,6 +75,7 @@ SYNC_MAC = 0x0001
 I_SEQ, I_MAC = 2, 7
 
 LOG_DIR = os.path.expanduser('~/uwb_logs')
+RUN_CONFIG = Path(__file__).resolve().parents[1] / 'run.config'
 
 LINE_RE = re.compile(r'JS[0-9A-Fa-f]{4}\{"LSTN":\[(?P<lstn>[^\]]+)\].*?'
                      r'"TS40":"0x(?P<ts>[0-9A-Fa-f]+)".*?'
@@ -600,24 +604,24 @@ class Tracker:
 
 
 #READER =================================================================================================================================================================================================================================================
-def reader(serial, port, name, tr, stop):
+def reader(serial, port, name, tr, stop, transport='J20'):
     """
-    앵커 한 대의 J20 포트를 읽고 줄 단위 보고를 공유 Tracker로 전달하는 스레드 함수
-    port: 확인된 J20 시리얼 포트 경로
+    앵커 한 대의 USB 시리얼 보고를 읽고 공유 Tracker로 전달하는 스레드 함수
+    port: 설정에 따라 찾은 시리얼 포트 경로
     name: 앵커 이름
     tr:   공유 트래커
     stop: 공통 종료 신호
-    종료 신호 또는 읽기 오류로 반복을 빠져나오면 J20 포트를 닫음
+    종료 신호 또는 읽기 오류로 반복을 빠져나오면 포트를 닫음
     """
     #[3]: 포트 연결 시도 (읽기 타임아웃 0.2초, 연결 실패 시 이 reader 종료)
     try:
-        ser = open_j20(serial, port, timeout=0.2)
+        ser = open_serial_port(serial, port, timeout=0.2)
     except (serial.SerialException, OSError) as e:
-        print(f'[{name}] J20 오픈 실패 ({port}): {e}', file=sys.stderr)
+        print(f'[{name}] {transport} 오픈 실패 ({port}): {e}', file=sys.stderr)
         return
 
     #[4]: 접속 확인 후 종료 신호가 올 때까지 수신 데이터를 해석해 트래커에 전달
-    print(f'[{name}] J20 접속 {port}')
+    print(f'[{name}] {transport} 접속 {port}')
     buf = ''
     while not stop.is_set():
         #[4-1]: 도착한 바이트 읽기 (없으면 1바이트를 최대 0.2초 기다림)
@@ -735,6 +739,19 @@ def replay(path, delta, tag_k=None):
 
 
 #MAIN ===================================================================================================================================================================================================================================================
+def load_run_config(path):
+    config = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=unique_json_keys)
+    if not isinstance(config, dict):
+        raise ValueError('설정은 JSON 객체여야 합니다.')
+    com_port = config.get('com_port')
+    device_group = config.get('device_group')
+    if not isinstance(com_port, str) or com_port.strip().upper() not in ('J9', 'J20'):
+        raise ValueError('com_port에는 J9 또는 J20을 지정하세요.')
+    if not isinstance(device_group, str) or not device_group.strip():
+        raise ValueError('device_group에는 일련번호표의 그룹 코드명을 지정하세요.')
+    return com_port.strip().upper(), device_group.strip()
+
+
 def main():
     """
     실행 옵션을 읽고, 저장 CSV 재계산 또는 실시간 측위 실행을 준비함
@@ -754,8 +771,7 @@ def main():
         '--mode',
         type=int,
         choices=PI_GROUPS,
-        default=2,
-        help='1=Pi5, 2=Pi4 (default: 2)'
+        help='run.config의 device_group을 덮어씀 (1=PI5, 2=PI4)'
     )
     args = ap.parse_args()
     #---[1-3]: --replay로 CSV 경로를 지정하면 재계산 후 main() 종료
@@ -764,19 +780,28 @@ def main():
         return
 
     try:
+        transport, group = load_run_config(RUN_CONFIG)
+    except (OSError, ValueError) as error:
+        ap.exit(1, f'실행 설정 읽기 실패 ({RUN_CONFIG}): {error}\n')
+    if args.mode is not None:
+        group = PI_GROUPS[args.mode]
+
+    try:
         import serial
         from serial.tools import list_ports
     except ImportError:
         ap.exit(2, 'pyserial이 필요합니다. python3 -m pip install pyserial\n')
 
-    group = PI_GROUPS[args.mode]
-    anchor_ports, warnings = find_j20_ports(list_ports, group, ANCHORS)
+    anchor_ports, registered, warnings = find_uwb_ports(
+        list_ports, group, ANCHORS, transport=transport, optional_roles=('TAG',),
+    )
+    tag_port = anchor_ports.pop('TAG', None)
     for warning in warnings:
         print(warning, file=sys.stderr)
     if not anchor_ports:
-        ap.exit(1, f'{group}에서 수신할 J20 앵커 포트가 없습니다.\n')
+        ap.exit(1, f'{group}에서 수신할 {transport} 앵커 포트가 없습니다.\n')
     if len(anchor_ports) < len(ANCHORS):
-        print('좌표 계산에는 RX1~RX4의 J20 포트가 모두 필요합니다.', file=sys.stderr)
+        print(f'좌표 계산에는 RX1~RX4의 {transport} 포트가 모두 필요합니다.', file=sys.stderr)
 
     #[2]: 결과 저장 준비 및 실행 정보 출력
     #---[2-1]: 로그 폴더와 날짜 및 시각 기반 파일명 준비
@@ -805,10 +830,11 @@ def main():
     tr   = Tracker(args.k, args.delta)
     stop = threading.Event()
     #---[3-2]: 앵커마다 reader 스레드 시작
-    print(f'RX MODE {args.mode}: {group} J20')
+    print(f'수신 설정 {group} · {transport}')
+    print(f'[{group}-TAG] {transport} S/N {registered.get("TAG") or "N/A"} | {tag_port or "시리얼 미연결"}')
     readers = []
     for name, port in anchor_ports.items():
-        thread = threading.Thread(target=reader, args=(serial, port, name, tr, stop), daemon=True)
+        thread = threading.Thread(target=reader, args=(serial, port, name, tr, stop, transport), daemon=True)
         thread.start()
         readers.append(thread)
 
@@ -872,7 +898,7 @@ def main():
                           f'rsl {min(rsls):6.1f}dBm', end='')
 
             if not any(thread.is_alive() for thread in readers):
-                ap.exit(1, '수신 중인 J20 앵커 포트가 없습니다.\n')
+                ap.exit(1, f'수신 중인 {transport} 앵커 포트가 없습니다.\n')
 
             #[6-3]: 이전 갱신 후 0.3초가 지나면 파일 버퍼 및 화면 갱신
             now = time.time()

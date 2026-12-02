@@ -174,6 +174,40 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("목록 번호를 쉼표로 구분해"), 3)
         self.assertIn("전환 대상 [3] COM3, [1] COM1, [2] COM2", output.getvalue())
 
+    def test_registered_mode_option_applies_each_serials_mode_and_skips_missing_or_conflicting_entries(self):
+        data = {
+            "PI4": {"RX1": {"J20": "C9271905EE87", "MODE": "SYNC_MASTER"},
+                    "RX2": {"J20": "EE6079B561E6", "MODE": "LISTENER"},
+                    "RX3": {"J20": "E914A9383573"},
+                    "TAG": {"J20": "C3C960C24C28", "MODE": "SIMPLETX"}},
+            "PI5": {"TAG": {"J20": "C3C960C24C28", "MODE": "NONE"}},
+        }
+        source = SimpleNamespace(name="usb_serial_numbers.json", read_text=lambda **kwargs: json.dumps(data))
+        results = [diagnose.Result(f"COM{index}", serial_number, app="NONE")
+                   for index, serial_number in enumerate(("c9271905ee87", "EE6079B561E6",
+                                                         "E914A9383573", "C3C960C24C28"), 1)]
+        ports = SimpleNamespace(comports=lambda: [UsbPort(row.port, row.serial_number) for row in results])
+        serial = SimpleNamespace(SerialException=OSError)
+        args = SimpleNamespace(port=None)
+        with (patch.object(diagnose, "SERIAL_MAP", source),
+              patch.object(diagnose, "probe_rows", return_value=results)):
+            scan = diagnose.scan_modules(serial, ports, args)
+        self.assertTrue(any("서로 다른 MODE" in warning for warning in scan.warnings))
+
+        report = Mock()
+        with (patch("builtins.input", side_effect=["all", "5"]),
+              patch.object(diagnose, "set_mode") as set_mode, redirect_stdout(io.StringIO())):
+            status = diagnose.configure_modules(serial, ports, scan.results, args,
+                                                registered_modes=scan.registered_modes, report=report)
+
+        self.assertEqual(status, 0)
+        self.assertEqual(set_mode.call_args_list, [
+            call(serial, results[0], ("LISTENER", True), args),
+            call(serial, results[1], ("LISTENER", False), args),
+        ])
+        self.assertEqual(report.call_args_list, [call(f"[{index}] COM{index} | 적용 가능한 등록 MODE 없음")
+                                                 for index in (3, 4)])
+
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
         list_ports = SimpleNamespace(comports=lambda: [UsbPort("COM3"), UsbPort("COM4"), UsbPort("COM5")])
         modules = {"serial": SimpleNamespace(), "serial.tools": SimpleNamespace(list_ports=list_ports)}
@@ -368,7 +402,7 @@ class InteractiveMenuTests(unittest.TestCase):
 
         self.assertIn("작업 번호 [1/2]", prompt.call_args_list[0].args[0])
         self.assertIn("<J20> 목록 번호 또는 all", prompt.call_args_list[2].args[0])
-        self.assertIn("모드 번호 [1~4]", prompt.call_args_list[3].args[0])
+        self.assertIn("모드 번호 [1~5]", prompt.call_args_list[3].args[0])
         self.assertIn("J20 목록 번호는 모드 변경에서 선택합니다.", output.getvalue())
         set_mode.assert_called_once_with(self.serial, boards[4], diagnose.MODE_CHOICES["3"], self.args)
 
@@ -421,7 +455,7 @@ class PortInventoryTests(unittest.TestCase):
         ])
         registry = {("PI4", "RX1"): ("760197764", "C9271905EE87")}
         scan = diagnose.Scan([anchor, disconnected])
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+        with (patch.object(diagnose, "load_serial_map", return_value=(registry, {})),
               patch.object(diagnose, "probe", side_effect=lambda serial, row, args: row) as probe):
             refreshed = diagnose.refresh_serial_status(None, ports, scan, self.args)
         same_board, unavailable = refreshed.results
@@ -451,7 +485,7 @@ class PortInventoryTests(unittest.TestCase):
             row.app = "NONE"
             return row
 
-        with (patch.object(diagnose, "load_serial_map", return_value=registry),
+        with (patch.object(diagnose, "load_serial_map", return_value=(registry, {})),
               patch("subprocess.Popen", side_effect=AssertionError("scan started an external process")),
               patch.object(diagnose, "probe", side_effect=respond) as probe,
               redirect_stdout(output)):
@@ -499,7 +533,7 @@ class PortInventoryTests(unittest.TestCase):
         j9_ports = {"COM3": "000760197764"}
         j20_ports = {"COM4": "C9271905EE87"}
         warnings = []
-        serial_map = diagnose.load_serial_map(source, warnings)
+        serial_map, _ = diagnose.load_serial_map(source, warnings)
         pair = ("000760197764", "C9271905EE87")
         self.assertEqual(diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings),
                          {pair: [("PI4", "RX1"), ("PI5", "RX3")]})
@@ -508,7 +542,7 @@ class PortInventoryTests(unittest.TestCase):
         self.assertEqual(warnings, [])
 
         data["PI4"]["RX2"] = {"J9": "760197764", "J20": "D11112345678"}
-        serial_map = diagnose.load_serial_map(source, warnings)
+        serial_map, _ = diagnose.load_serial_map(source, warnings)
         confirmed = diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
         self.assertEqual(confirmed, {pair: [("PI5", "RX3")]})
         self.assertEqual(diagnose.registered_port_codes(serial_map, 0)["760197764"],

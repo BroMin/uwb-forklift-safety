@@ -1,4 +1,4 @@
-"""USB CDC discovery and serial settings for DWM3001CDK host tools."""
+"""USB serial discovery and settings for DWM3001CDK host tools."""
 
 from collections import Counter, defaultdict
 import json
@@ -8,9 +8,14 @@ import re
 
 
 BAUD = 230400
+J9_USB_VID = 0x1366
 J20_USB_ID = (0x1915, 0x520F)
 PI_GROUPS = {1: "PI5", 2: "PI4"}
 SERIAL_MAP = Path(__file__).resolve().parents[1] / "data" / "id" / "usb_serial_numbers.json"
+
+
+def is_j9(port):
+    return port.vid == J9_USB_VID
 
 
 def is_j20(port):
@@ -42,15 +47,16 @@ def load_serial_map(path, warnings):
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except (ValueError, OSError) as error:
         warnings.append(f"{path.name} 읽기 실패 ({error})")
-        return {}
+        return {}, {}
     if not isinstance(data, dict):
         warnings.append(f"{path.name}의 최상위 항목은 코드별 객체여야 합니다.")
-        return {}
+        return {}, {}
 
     serial_map = {}
+    mode_values = {}
     for group, modules in data.items():
         if not isinstance(modules, dict):
             warnings.append(f"{group} 항목은 보드 코드별 객체여야 합니다.")
@@ -70,44 +76,56 @@ def load_serial_map(path, warnings):
                     use_by_number[port, number].append(role)
                 numbers.append(number)
             serial_map[group, role] = tuple(numbers)
+            if entry.get("MODE") not in (None, "", "-"):
+                mode_values[group, role] = entry["MODE"]
         for (port, number), roles in use_by_number.items():
             if len(roles) > 1:
                 codes = ", ".join(f"{group}-{role}" for role in roles)
                 warnings.append(f"{port} {number}가 {codes}에 중복 등록됐습니다.")
-    return serial_map
+    return serial_map, mode_values
 
 
-def find_j20_ports(list_ports, group, roles, *, serial_map_path=SERIAL_MAP):
-    """Resolve registered roles to unique, currently connected J20 serial ports."""
+def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=(), serial_map_path=SERIAL_MAP):
+    """Resolve roles in one registry group using the requested USB connector."""
     warnings = []
-    serial_map = load_serial_map(serial_map_path, warnings)
-    registered = {role: j20 for (entry_group, role), (_, j20) in serial_map.items()
-                  if entry_group == group and j20}
-    counts = Counter(registered.values())
+    serial_map, _ = load_serial_map(serial_map_path, warnings)
+    port_index, normalize, is_connector = {
+        "J9": (0, j9_serial_number, is_j9),
+        "J20": (1, j20_serial_number, is_j20),
+    }[transport]
+    registered = {role: numbers[port_index] for (entry_group, role), numbers in serial_map.items()
+                  if entry_group == group}
+    if not registered:
+        warnings.append(f"{serial_map_path.name}에 {group} 그룹이 없습니다.")
+        return {}, registered, warnings
+
+    counts = Counter(number for number in registered.values() if number)
     devices = defaultdict(list)
     for port in list_ports.comports():
-        if is_j20(port) and (number := j20_serial_number(port.serial_number)):
+        if is_connector(port) and (number := normalize(port.serial_number)):
             devices[number].append(port.device)
 
     selected = {}
-    for role in roles:
+    for role in (*roles, *optional_roles):
         number = registered.get(role)
         candidates = devices.get(number, [])
+        if role in optional_roles and not candidates:
+            continue
         if not number:
-            warnings.append(f"[{group}-{role}] J20 일련번호 미등록")
+            warnings.append(f"[{group}-{role}] {transport} 일련번호 미등록")
         elif counts[number] != 1:
-            warnings.append(f"[{group}-{role}] J20 일련번호 중복 등록 (S/N {number})")
+            warnings.append(f"[{group}-{role}] {transport} 일련번호 중복 등록 (S/N {number})")
         elif not candidates:
-            warnings.append(f"[{group}-{role}] J20 포트 없음 (S/N {number})")
+            warnings.append(f"[{group}-{role}] {transport} 포트 없음 (S/N {number})")
         elif len(candidates) > 1:
-            warnings.append(f"[{group}-{role}] J20 포트 중복 (S/N {number} · {', '.join(candidates)})")
+            warnings.append(f"[{group}-{role}] {transport} 포트 중복 (S/N {number} · {', '.join(candidates)})")
         else:
             selected[role] = candidates[0]
-    return selected, warnings
+    return selected, registered, warnings
 
 
-def open_j20(serial, port, *, timeout, baudrate=BAUD, write_timeout=None):
-    """Assert CDC DTR when opening a J20 port."""
+def open_serial_port(serial, port, *, timeout, baudrate=BAUD, write_timeout=None):
+    """Open the resolved USB serial port with DTR asserted."""
     connection = serial.Serial(
         baudrate=baudrate, timeout=timeout, write_timeout=write_timeout,
         exclusive=True if os.name == "posix" else None,
