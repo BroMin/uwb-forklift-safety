@@ -119,7 +119,7 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 | `uwb_realtime.py` | **실시간 측위** |
 | `uwb_web.py` | 웹 뷰어 (브라우저로 실시간 확인) |
 | `uwb_xy.py` | 캘리브레이션 |
-| `uwb_logger.py` | UART 4채널 로그 수집 |
+| `uwb_logger.py` | RX1·RX2의 J20 로그 수집 |
 | `uwb_position.py` | 배치 분석. **앵커 좌표 정의** — 다른 스크립트가 참조 |
 | `uwb_range.py` | TWR 거리 검증 |
 | `uwb_twr_test.py` | TWR 다지점 검증 + 그래프 |
@@ -251,14 +251,10 @@ SAVE
 ### 2. 동기 마스터 켜기
 
 `SYNCM` 은 NVM 에 저장되지 않으므로 **전원 재인가마다 필요**하다.
+아래 스캐너의 모드 변경 메뉴에서 RX1의 J20 번호를 골라 동기 마스터 앵커로 설정한다.
 
-```bash
-screenrx1
-```
-```
-STAT            → "Current App":"LISTENER" 확인
-SYNCM 1         → TXTS: xx 0x... 줄이 흐르는지 확인
-```
+J20의 수동 CLI에서는 `STAT`으로 `LISTENER`를 확인한 뒤 `SYNCM 1`을 입력한다.
+동기 송신이 시작되면 `TXTS: xx 0x...` 보고가 출력된다.
 
 ### 연결된 UWB 모듈 진단·모드 전환
 
@@ -333,11 +329,14 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 
 ### 3. 실시간 측위
 
-현재 `host/uwb_realtime.py`는 자체 `SN_MAPS`의 J9 일련번호로 포트를 찾는다.
-진단 스크립트에서 확인한 J20을 실시간 측위에 쓰려면 호스트의 포트 매핑도 J20 기준으로 바꿔야 한다.
+`host/uwb_realtime.py`와 `host/uwb_logger.py`는
+[보드 시리얼 번호표](data/id/usb_serial_numbers.json)의 J20 일련번호로 현재 USB CDC 포트를 찾는다.
+기본 `--mode 2`는 `PI4`, `--mode 1`은 `PI5`를 사용한다. PI5에서 실행하려면 먼저 해당 그룹에
+J20 일련번호를 등록한다. 실시간 측위에는 RX1~RX4의 J20 연결과 태그의 UWB 송신이 필요하다.
+등록되지 않았거나 감지되지 않은 포트는 실행할 때 앵커 이름과 함께 표시된다.
+실행 전에 스캐너나 `screen`에서 열어 둔 J20 포트를 닫는다.
 
 ```bash
-screenclean
 python3 host/uwb_realtime.py --k -0.5885 --delta -0.268
 ```
 

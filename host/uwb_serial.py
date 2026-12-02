@@ -1,0 +1,119 @@
+"""USB CDC discovery and serial settings for DWM3001CDK host tools."""
+
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import re
+
+
+BAUD = 230400
+J20_USB_ID = (0x1915, 0x520F)
+PI_GROUPS = {1: "PI5", 2: "PI4"}
+SERIAL_MAP = Path(__file__).resolve().parents[1] / "data" / "id" / "usb_serial_numbers.json"
+
+
+def is_j20(port):
+    return (port.vid, port.pid) == J20_USB_ID
+
+
+def j9_serial_number(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        return value.lstrip("0")
+    return ""
+
+
+def j20_serial_number(value):
+    if isinstance(value, str) and re.fullmatch(r"[C-F][0-9A-F]{11}", value, re.IGNORECASE):
+        return value.upper()
+    return ""
+
+
+def unique_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"중복 JSON 키 {key!r}")
+        result[key] = value
+    return result
+
+
+def load_serial_map(path, warnings):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as error:
+        warnings.append(f"{path.name} 읽기 실패 ({error})")
+        return {}
+    if not isinstance(data, dict):
+        warnings.append(f"{path.name}의 최상위 항목은 코드별 객체여야 합니다.")
+        return {}
+
+    serial_map = {}
+    for group, modules in data.items():
+        if not isinstance(modules, dict):
+            warnings.append(f"{group} 항목은 보드 코드별 객체여야 합니다.")
+            continue
+        use_by_number = defaultdict(list)
+        for role, entry in modules.items():
+            if not isinstance(entry, dict):
+                warnings.append(f"{group}-{role} 항목은 J9/J20 객체여야 합니다.")
+                continue
+            numbers = []
+            for port, normalize in (("J9", j9_serial_number), ("J20", j20_serial_number)):
+                value = entry.get(port)
+                number = normalize(value)
+                if not number and value not in (None, "", "-"):
+                    warnings.append(f"{group}-{role}의 {port} 일련번호 형식이 잘못됐습니다 ({value!r}).")
+                if number:
+                    use_by_number[port, number].append(role)
+                numbers.append(number)
+            serial_map[group, role] = tuple(numbers)
+        for (port, number), roles in use_by_number.items():
+            if len(roles) > 1:
+                codes = ", ".join(f"{group}-{role}" for role in roles)
+                warnings.append(f"{port} {number}가 {codes}에 중복 등록됐습니다.")
+    return serial_map
+
+
+def find_j20_ports(list_ports, group, roles, *, serial_map_path=SERIAL_MAP):
+    """Resolve registered roles to unique, currently connected J20 serial ports."""
+    warnings = []
+    serial_map = load_serial_map(serial_map_path, warnings)
+    registered = {role: j20 for (entry_group, role), (_, j20) in serial_map.items()
+                  if entry_group == group and j20}
+    counts = Counter(registered.values())
+    devices = defaultdict(list)
+    for port in list_ports.comports():
+        if is_j20(port) and (number := j20_serial_number(port.serial_number)):
+            devices[number].append(port.device)
+
+    selected = {}
+    for role in roles:
+        number = registered.get(role)
+        candidates = devices.get(number, [])
+        if not number:
+            warnings.append(f"[{group}-{role}] J20 일련번호 미등록")
+        elif counts[number] != 1:
+            warnings.append(f"[{group}-{role}] J20 일련번호 중복 등록 (S/N {number})")
+        elif not candidates:
+            warnings.append(f"[{group}-{role}] J20 포트 없음 (S/N {number})")
+        elif len(candidates) > 1:
+            warnings.append(f"[{group}-{role}] J20 포트 중복 (S/N {number} · {', '.join(candidates)})")
+        else:
+            selected[role] = candidates[0]
+    return selected, warnings
+
+
+def open_j20(serial, port, *, timeout, baudrate=BAUD, write_timeout=None):
+    """Assert CDC DTR when opening a J20 port."""
+    connection = serial.Serial(
+        baudrate=baudrate, timeout=timeout, write_timeout=write_timeout,
+        exclusive=True if os.name == "posix" else None,
+    )
+    connection.dtr = True
+    connection.rts = False
+    connection.port = port
+    connection.open()
+    return connection

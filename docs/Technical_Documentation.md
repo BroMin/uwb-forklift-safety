@@ -340,9 +340,9 @@ if (g_sync_master) {
 
 | 파일 | 용도 |
 |---|---|
-| `uwb_logger.py` | UART 4채널 로그 수집 |
+| `uwb_logger.py` | RX1·RX2의 J20 로그 수집 |
 | `uwb_position.py` | 배치 분석 — 로그 파일 → 좌표 |
-| `uwb_realtime.py` | **실시간 측위** — UART 직결, CSV 저장, 그래프 |
+| `uwb_realtime.py` | **실시간 측위** — J20 USB CDC 수신, CSV 저장, 그래프 |
 | `uwb_sync_analysis.py` | 동기 품질 분석 (외부 비콘 방식용, 참고) |
 | `uwb_benchmark.py` | 연산 부하 측정 |
 | `tsync_offset.py` / `tsync_analysis.py` | CLI TSYNC 검증 (기각된 방식, 근거 보존) |

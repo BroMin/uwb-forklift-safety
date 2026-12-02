@@ -6,14 +6,14 @@ RX1(마스터)의 Sync와 태그 Blink에 실린 시각 보고를 이용해 태�
 같은 Blink의 앵커 4대 수신과 후속 t1 보고를 모아 TWR 기준거리와 TDoA 거리차를 계산한다.
 
 구조
-    UART 4채널 수신 (스레드 4개)
+    J20 USB CDC 4채널 수신 (스레드 4개)
         → 줄 파싱 → 시계 모델 갱신(deque)
         → 태그 패킷 짝맞춤 → 기준거리/거리차 → 선형 초기해 및 Gauss-Newton → 좌표
         → 터미널 출력 + CSV 저장 (+ 선택적 실시간 그래프)
 
 TAG_K_M과 ANT_DELAY_M의 기본값은 미검증 보정값이다. 실험에 맞는 --k/--delta를 지정한다.
 CSV에 왕복 측정량과 거리차 보정 전 dt를 저장하므로 --replay로 보정값을 바꿔 재계산할 수 있다.
-실시간 수신은 Linux 포트 경로를 사용하며, RX1의 LISTENER/SYNCM 1 상태는 별도로 준비한다.
+실시간 수신은 등록된 J20 일련번호로 포트를 찾으며, RX1의 LISTENER/SYNCM 1 상태는 별도로 준비한다.
 
 사용법
     python3 uwb_realtime.py --k -0.5885 --delta -0.268
@@ -33,30 +33,16 @@ import time
 from collections import defaultdict, deque
 import numpy as np
 
+if __package__:
+    from .uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+else:
+    from uwb_serial import PI_GROUPS, find_j20_ports, open_j20
+
 #CONFIGURATIONS =========================================================================================================================================================================================================================================
 C     = 299_792_458.0
 U     = 15.65e-12
 WRAP  = 2 ** 40
 CNT_M = U * C # 4.69 mm
-BAUD  = 230400
-
-SN_MAPS = {
-    # Mode 1: Raspberry Pi 5
-    1: {
-        '760226605': 'RX1',
-        '760226558': 'RX2',
-        '760225121': 'RX3',
-        '760226526': 'RX4',
-    },
-
-    # Mode 2: Raspberry Pi 4
-    2: {
-        '760197764': 'RX1',
-        '760144486': 'RX2',
-        '760143773': 'RX3',
-        '760197326': 'RX4',
-    },
-}
 
 ANCHORS = {'RX1': (0.00, 0.00),
            'RX2': (0.00, -0.45),
@@ -614,51 +600,24 @@ class Tracker:
 
 
 #READER =================================================================================================================================================================================================================================================
-def find_port(sn):
+def reader(serial, port, name, tr, stop):
     """
-    Linux의 시리얼 장치 목록에서 보드 일련번호가 포함된 UART 포트를 찾음
-    sn: 보드 일련번호 문자열, 반환: if00 포트 경로 또는 None
-    """
-    #[1]: 보드 일련번호와 if00이 이름에 포함된 첫 번째 장치 경로 반환
-    base = '/dev/serial/by-id/'
-    try:
-        for e in os.listdir(base):
-            if sn in e and 'if00' in e:
-                return os.path.join(base, e)
-    except OSError:
-        pass
-    #[2]: 장치 목록에 접근할 수 없거나 일치하는 포트가 없으면 None 반환
-    return None
-
-def reader(sn, name, tr, stop):
-    """
-    앵커 한 대의 UART를 읽고, 줄 단위 보고를 해석해 공유 Tracker로 전달하는 스레드 함수
-    sn:   보드 일련번호
+    앵커 한 대의 J20 포트를 읽고 줄 단위 보고를 공유 Tracker로 전달하는 스레드 함수
+    port: 확인된 J20 시리얼 포트 경로
     name: 앵커 이름
     tr:   공유 트래커
     stop: 공통 종료 신호
-    종료 신호 또는 읽기 오류로 반복을 빠져나오면 UART 포트를 닫음
+    종료 신호 또는 읽기 오류로 반복을 빠져나오면 J20 포트를 닫음
     """
-    #[1]: 시리얼 통신 라이브러리 불러오기
-    import serial
-
-    #[2]: 보드 일련번호에 해당하는 포트 찾기 (없으면 이 reader 종료)
-    port = find_port(sn)
-    if not port:
-        print(f'[{name}] 포트 없음 (SN={sn})')
-        return
-
     #[3]: 포트 연결 시도 (읽기 타임아웃 0.2초, 연결 실패 시 이 reader 종료)
     try:
-        ser = serial.Serial(port     = port,
-                            baudrate = BAUD,
-                            timeout  = 0.2)
-    except Exception as e:
-        print(f'[{name}] 오픈 실패: {e}')
+        ser = open_j20(serial, port, timeout=0.2)
+    except (serial.SerialException, OSError) as e:
+        print(f'[{name}] J20 오픈 실패 ({port}): {e}', file=sys.stderr)
         return
 
     #[4]: 접속 확인 후 종료 신호가 올 때까지 수신 데이터를 해석해 트래커에 전달
-    print(f'[{name}] 접속 {port}')
+    print(f'[{name}] J20 접속 {port}')
     buf = ''
     while not stop.is_set():
         #[4-1]: 도착한 바이트 읽기 (없으면 1바이트를 최대 0.2초 기다림)
@@ -794,7 +753,7 @@ def main():
     ap.add_argument(
         '--mode',
         type=int,
-        choices=[1, 2],
+        choices=PI_GROUPS,
         default=2,
         help='1=Pi5, 2=Pi4 (default: 2)'
     )
@@ -804,7 +763,20 @@ def main():
         replay(args.replay, args.delta, args.k)
         return
 
-    
+    try:
+        import serial
+        from serial.tools import list_ports
+    except ImportError:
+        ap.exit(2, 'pyserial이 필요합니다. python3 -m pip install pyserial\n')
+
+    group = PI_GROUPS[args.mode]
+    anchor_ports, warnings = find_j20_ports(list_ports, group, ANCHORS)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    if not anchor_ports:
+        ap.exit(1, f'{group}에서 수신할 J20 앵커 포트가 없습니다.\n')
+    if len(anchor_ports) < len(ANCHORS):
+        print('좌표 계산에는 RX1~RX4의 J20 포트가 모두 필요합니다.', file=sys.stderr)
 
     #[2]: 결과 저장 준비 및 실행 정보 출력
     #---[2-1]: 로그 폴더와 날짜 및 시각 기반 파일명 준비
@@ -833,12 +805,12 @@ def main():
     tr   = Tracker(args.k, args.delta)
     stop = threading.Event()
     #---[3-2]: 앵커마다 reader 스레드 시작
-    selected_map = SN_MAPS[args.mode]
-    print(f'RX MODE {args.mode}: Raspberry Pi {5 if args.mode == 1 else 4}')
-    for sn, name in selected_map.items():
-        threading.Thread(target = reader,
-                         args   = (sn, name, tr, stop),
-                         daemon = True).start()
+    print(f'RX MODE {args.mode}: {group} J20')
+    readers = []
+    for name, port in anchor_ports.items():
+        thread = threading.Thread(target=reader, args=(serial, port, name, tr, stop), daemon=True)
+        thread.start()
+        readers.append(thread)
 
         
 
@@ -898,6 +870,9 @@ def main():
                           f'해 {np.hypot(x - ANCHORS[MASTER][0], y - ANCHORS[MASTER][1]):5.2f} m   '
                           f'방위 {np.degrees(np.arctan2(y - ANCHORS[MASTER][1], x - ANCHORS[MASTER][0])):+7.1f}°   '
                           f'rsl {min(rsls):6.1f}dBm', end='')
+
+            if not any(thread.is_alive() for thread in readers):
+                ap.exit(1, '수신 중인 J20 앵커 포트가 없습니다.\n')
 
             #[6-3]: 이전 갱신 후 0.3초가 지나면 파일 버퍼 및 화면 갱신
             now = time.time()
