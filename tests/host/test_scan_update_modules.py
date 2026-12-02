@@ -438,6 +438,8 @@ class PortInventoryTests(unittest.TestCase):
             UsbPort("/dev/ttyACM1", "000760144486", vid=0x1366, pid=0x0105),
             UsbPort("/dev/ttyACM2", "c9271905ee87"),
             UsbPort("/dev/ttyACM3", "E914A9383573"),
+            UsbPort("/dev/ttyACM4", "000760123456", vid=0x1366, pid=0x0105),
+            UsbPort("/dev/ttyACM5", "D23412345678"),
             UsbPort("/dev/ttyUSB0", "foreign", vid=0x0403, pid=0x6001),
         ])
         registry = {("PI4", "RX1"): ("760197764", "C9271905EE87"),
@@ -456,15 +458,18 @@ class PortInventoryTests(unittest.TestCase):
             scan = diagnose.scan_modules(None, ports, self.args)
             diagnose.print_scan(scan)
         self.assertEqual(scan.warnings, [])
-        self.assertCountEqual([call.args[1].port for call in probe.call_args_list], ["/dev/ttyACM2", "/dev/ttyACM3"])
+        self.assertCountEqual([call.args[1].port for call in probe.call_args_list],
+                              ["/dev/ttyACM2", "/dev/ttyACM3", "/dev/ttyACM5"])
         self.assertEqual(output.getvalue().splitlines(), [
             "<J9>",
             "[1]: PI4-RX1 | S/N: 000760197764 | /dev/ttyACM0",
-            "[2]: N/A     | S/N: 000760144486 | /dev/ttyACM1",
+            "[2]: PI4-RX2 | S/N: 000760144486 | /dev/ttyACM1",
+            "[3]: N/A     | S/N: 000760123456 | /dev/ttyACM4",
             "",
             "<J20>",
             "[1]: PI4-RX1 | S/N: C9271905EE87 | /dev/ttyACM2 | NONE (대기) | 통신 정상",
-            "[2]: N/A     | S/N: E914A9383573 | /dev/ttyACM3 | NONE (대기) | 통신 정상",
+            "[2]: PI4-RX3 | S/N: E914A9383573 | /dev/ttyACM3 | NONE (대기) | 통신 정상",
+            "[3]: N/A     | S/N: D23412345678 | /dev/ttyACM5 | NONE (대기) | 통신 정상",
             "",
             "<확인된 모듈>",
             "[1]: PI4-RX1 | J9-S/N: 000760197764 | J20-S/N: C9271905EE87",
@@ -498,12 +503,16 @@ class PortInventoryTests(unittest.TestCase):
         pair = ("000760197764", "C9271905EE87")
         self.assertEqual(diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings),
                          {pair: [("PI4", "RX1"), ("PI5", "RX3")]})
+        self.assertEqual(diagnose.registered_port_codes(serial_map, 0)["760197764"],
+                         [("PI4", "RX1"), ("PI5", "RX3")])
         self.assertEqual(warnings, [])
 
         data["PI4"]["RX2"] = {"J9": "760197764", "J20": "D11112345678"}
         serial_map = diagnose.load_serial_map(source, warnings)
         confirmed = diagnose.confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
         self.assertEqual(confirmed, {pair: [("PI5", "RX3")]})
+        self.assertEqual(diagnose.registered_port_codes(serial_map, 0)["760197764"],
+                         [("PI4", "N/A"), ("PI5", "RX3")])
         output = io.StringIO()
         with redirect_stdout(output), patch.object(output, "isatty", return_value=True):
             diagnose.print_scan(diagnose.Scan(warnings=warnings, confirmed=confirmed))

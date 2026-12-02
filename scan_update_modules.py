@@ -517,6 +517,16 @@ class Scan:
     warnings: list[str] = field(default_factory=list)
     j9_ports: dict[str, str] = field(default_factory=dict)
     confirmed: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
+    serial_map: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+
+def registered_port_codes(serial_map, port_index):
+    matches = defaultdict(lambda: defaultdict(list))
+    for (group, role), numbers in serial_map.items():
+        if number := numbers[port_index]:
+            matches[number][group].append(role)
+    return {number: [(group, roles[0] if len(roles) == 1 else "N/A") for group, roles in groups.items()]
+            for number, groups in matches.items()}
 
 
 def unique_connected_serials(port_serials, normalize, label, warnings):
@@ -569,7 +579,8 @@ def scan_ports(serial, j9_ports, rows, args):
     serial_map = load_serial_map(SERIAL_MAP, warnings)
     j20_ports = {row.port: row.serial_number for row in rows if row.port}
     matches = confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
-    return Scan(probe_rows(serial, rows, args), warnings, j9_ports, matches)
+    return Scan(results=probe_rows(serial, rows, args), warnings=warnings, j9_ports=j9_ports,
+                confirmed=matches, serial_map=serial_map)
 
 
 def detect_ports(list_ports, selected=None):
@@ -636,11 +647,11 @@ def print_rows(rows):
 
 def print_scan(scan):
     use_color = sys.stdout.isatty()
-    j9_codes = {j9: codes for (j9, _), codes in scan.confirmed.items()}
-    j20_codes = {j20: codes for (_, j20), codes in scan.confirmed.items()}
+    j9_codes = registered_port_codes(scan.serial_map, 0)
+    j20_codes = registered_port_codes(scan.serial_map, 1)
 
     print("<J9>")
-    print_rows([[f"[{index}]:", format_module_codes(j9_codes.get(serial, ()), use_color),
+    print_rows([[f"[{index}]:", format_module_codes(j9_codes.get(j9_serial_number(serial), ()), use_color),
                  f"S/N: {serial or 'N/A'}", port]
                 for index, (port, serial) in enumerate(scan.j9_ports.items(), 1)])
 
@@ -651,7 +662,7 @@ def print_scan(scan):
     )
     print("\n<J20>")
     print_rows([result_fields(index, result, tag_observed, use_color,
-                              codes=j20_codes.get(j20_serial_number(result.serial_number), ()) if result.port else ())
+                              codes=j20_codes.get(j20_serial_number(result.serial_number), ()))
                 for index, result in enumerate(results, 1)])
 
     print("\n<확인된 모듈>")
