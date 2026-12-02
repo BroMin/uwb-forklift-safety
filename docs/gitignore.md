@@ -34,6 +34,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!host/analysis/*.py`, `!host/common/*.py` | 분석 도구와 공용 모듈 디렉토리 바로 아래의 Python 파일 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |
+| `!tests/usb_bandwidth.py` | J20 USB 대역폭 실장비 테스트 실행 파일 |
 | `!tests/host/.gitkeep`, `!tests/host/*.py` | `tests/host` 바로 아래의 `.gitkeep`와 Python 파일 |
 
 현재 `!docs`는 폴더 접근을 허용하는 규칙이다. 내부 파일 전체를 허용하는 규칙은 아니다. 폴더 접근은 앞의 `!*/`로도 허용되어 있다.

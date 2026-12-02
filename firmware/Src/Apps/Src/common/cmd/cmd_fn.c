@@ -28,6 +28,13 @@
 #include "llhw.h"
 #include <stdio.h>
 #include "qirq.h"
+#ifdef USB_ENABLE
+#include "FreeRTOS.h"
+#include "task.h"
+#include "InterfUsb.h"
+#include "qtime.h"
+#include <string.h>
+#endif
 
 #define CMD_COLUMN_WIDTH      10
 #define CMD_COLUMN_MAX        4
@@ -799,6 +806,121 @@ REG_FN(f_setapp)
     return (CMD_FN_RET_OK);
 }
 
+#ifdef USB_ENABLE
+#define USB_TEST_FRAME_SIZE 512
+#define USB_TEST_TIMEOUT_MS 2000
+#define USB_TEST_MAX_SECONDS 30
+#define USB_TEST_MAX_RATE 8192
+
+enum usb_test_kind
+{
+    USB_TEST_START = 1,
+    USB_TEST_DATA,
+    USB_TEST_END,
+};
+
+/* USBTEST sends fixed-size little-endian records through the usual CDC queue. */
+static uint8_t usb_test_frame[USB_TEST_FRAME_SIZE];
+
+static void usb_test_put_u32(unsigned int offset, uint32_t value)
+{
+    for (unsigned int i = 0; i < 4; i++)
+    {
+        usb_test_frame[offset + i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static void usb_test_record(enum usb_test_kind kind, uint32_t value, uint32_t detail, uint32_t busy)
+{
+    usb_test_put_u32(8, kind);
+    usb_test_put_u32(12, value);
+    usb_test_put_u32(16, detail);
+    usb_test_put_u32(20, busy);
+}
+
+static uint32_t usb_test_ticks(void)
+{
+    return (uint32_t)qtime_get_uptime_ticks();
+}
+
+static uint32_t usb_test_ms(uint32_t started)
+{
+    return (usb_test_ticks() - started) * 1000U / configTICK_RATE_HZ;
+}
+
+static bool usb_test_send_control(void)
+{
+    uint32_t started = usb_test_ticks();
+    do
+    {
+        if (usb_test_queue(usb_test_frame, sizeof(usb_test_frame)))
+        {
+            return true;
+        }
+        qtime_msleep_yield(1);
+    } while (usb_test_ms(started) < USB_TEST_TIMEOUT_MS);
+    return false;
+}
+
+REG_FN(f_usb_test)
+{
+    unsigned int seconds, rate, session;
+    char extra;
+    if (sscanf(text, "USBTEST %u %u %u %c", &seconds, &rate, &session, &extra) != 3 ||
+        seconds == 0 || seconds > USB_TEST_MAX_SECONDS || rate > USB_TEST_MAX_RATE ||
+        is_uart_allowed() || UsbGetState() != USB_CONFIGURED)
+    {
+        return CMD_FN_RET_KO;
+    }
+
+    memset(usb_test_frame, 0xA5, sizeof(usb_test_frame));
+    memcpy(usb_test_frame, "UBW1", 4);
+    usb_test_put_u32(4, session);
+    usb_test_record(USB_TEST_START, seconds, rate, 0);
+    if (!usb_test_send_control())
+    {
+        return CMD_FN_RET_KO;
+    }
+
+    uint32_t started = usb_test_ticks();
+    uint32_t count = 0;
+    uint32_t busy = 0;
+    uint32_t elapsed;
+    while ((elapsed = usb_test_ms(started)) < seconds * 1000U)
+    {
+        /* A zero rate fills the queue as fast as it will accept data. */
+        if (rate != 0 && count > elapsed * rate / 1000U)
+        {
+            qtime_msleep_yield(1);
+            continue;
+        }
+        usb_test_record(USB_TEST_DATA, count, 0, 0);
+        if (usb_test_queue(usb_test_frame, sizeof(usb_test_frame)))
+        {
+            count++;
+        }
+        else
+        {
+            busy++;
+            qtime_msleep_yield(1);
+        }
+    }
+
+    uint32_t drain_started = usb_test_ticks();
+    while (!usb_test_tx_idle())
+    {
+        if (usb_test_ms(drain_started) >= USB_TEST_TIMEOUT_MS)
+        {
+            return CMD_FN_RET_KO;
+        }
+        qtime_msleep_yield(1);
+    }
+
+    usb_test_record(USB_TEST_END, count, usb_test_ms(started), busy);
+    return usb_test_send_control() ? CMD_FN_RET_OK : CMD_FN_RET_KO;
+}
+#endif
+
 const char STD_CMD_COMMENT[] = {"This command is described in the documentation"};
 const char COMMENT_STOP[] = {"Stops running any top-level application"};
 const char COMMENT_STAT[] = {"Displays the Status information"};
@@ -833,4 +955,7 @@ const struct command_s known_commands_service_all[] __attribute__((section(".kno
     {"DECAID", mIDLE, f_decaid, COMMENT_DECAID},
     {"SAVE", mIDLE, f_save, COMMENT_SAVE},
     {"SETAPP", mIDLE, f_setapp, COMMENT_SETAPP},
+#ifdef USB_ENABLE
+    {"USBTEST", mIDLE, f_usb_test, "USB CDC bandwidth test: USBTEST <seconds> <blocks/s, 0=max> <session>"},
+#endif
 };

@@ -400,6 +400,46 @@ python3 host/logger.py --mode 2
 python3 -m host.analysis.position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
 ```
 
+### 테스트 메뉴와 J20 대역폭
+
+저장소 루트에서 `python3 tests/run_tests.py`를 실행한다. 번호 하나, 여러 번호 (`1, 2`),
+또는 `all`을 입력한다. 터미널에서 바로 실행하려면 `python3 tests/run_tests.py 1,2`를 사용한다.
+
+| 번호 | 테스트 |
+|---|---|
+| `1` | 호스트 단위 테스트 |
+| `2` | 펌웨어 업데이트 도구 단위 테스트 |
+| `3` | J20 USB 대역폭 실장비 테스트 |
+
+대역폭 테스트는 `USBTEST`가 포함된 펌웨어가 필요하다. J20을 Pi에 연결하고 다른 시리얼
+프로그램을 닫은 뒤 보드 CLI에서 `STOP`으로 대기 상태로 전환한다. J20이 여러 대면 포트를
+고른다. 테스트는 대기 상태에서 512바이트 블록을 생성하며, 종료하면 같은 대기 상태를 유지한다.
+기본 모드와 NVM 설정은 유지된다.
+
+```bash
+python3 tests/run_tests.py 3
+python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --seconds 20
+python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --seconds 20 --rate 100
+```
+
+`--rate`는 초당 블록 수다. 생략하거나 0을 주면 현재 펌웨어의 송신 큐가 받는 속도로 보낸다.
+속도는 512바이트 레코드 기준이며 USB 버스의 이론 속도와 구분한다. 모듈은 송신 큐에 넣은
+블록 수와 큐가 빌 때까지 걸린 시간을 보고한다. Pi는 요청부터 종료 보고까지의 유효 블록 수신
+속도(MB/s, 1 MB = 1,000,000 B), CPU 시간, 누락·손상·중복/역순을 표시한다. 종료 보고가 없으면 측정 미완료로 처리한다.
+이 시험의 범위는 단일 J20 포트의 USB 수신과 블록 검사다.
+
+IMU·CIR·위치 레코드의 크기를 지정하면, 누락 없이 수신한 Pi 속도에서 단독 전송과
+각 종류를 하나씩 같은 포트로 보내는 경우의 예상 개수를 계산한다. 아래 바이트 수는
+예시다. 실제 전송 시에는 헤더와 타임스탬프 등을 포함해 한 건이 차지하는 바이트 수를 넣는다.
+
+```bash
+python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --seconds 20 \
+  --imu-bytes 24 --cir-bytes 2048 --position-bytes 160
+```
+
+현재 시스템은 앵커 수신 보고를 J20으로 받아 Pi에서 위치를 계산한다. 실제 위치 산출률을
+추정하려면 각 포트의 앵커 수신 보고 및 동기 트래픽과 Pi의 좌표 처리 성능도 측정해야 한다.
+
 ### 4. 캘리브레이션
 
 `docs/CALIBRATION.md` 참조. **거리와 방위를 2단계로 분리해야 한다.**
