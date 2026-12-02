@@ -12,6 +12,7 @@ TESTS = {
     "1": ("호스트 단위 테스트", ["-m", "unittest", "discover", "-s", "tests/host"]),
     "2": ("펌웨어 업데이트 도구 단위 테스트", ["-m", "unittest", "discover", "-s", "tests/firmware"]),
     "3": ("J20 USB 대역폭 (실장비)", ["tests/usb_bandwidth.py"]),
+    "4": ("J9 UART 대역폭 (실장비)", ["tests/usb_bandwidth.py", "--transport", "J9"]),
 }
 
 
@@ -40,7 +41,7 @@ def ask_selection():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tests", nargs="*", metavar="번호", help="1 호스트, 2 펌웨어, 3 J20, all 전체")
+    parser.add_argument("tests", nargs="*", metavar="번호", help="1 호스트, 2 펌웨어, 3 J20, 4 J9, all 전체")
     args = parser.parse_args(argv)
     if args.tests:
         try:

@@ -26,8 +26,9 @@ int reset_report_buf(void);
 error_e init_tx_msg(void);
 
 #ifdef USB_ENABLE
-bool usb_test_queue(uint8_t *frame, int size);
-bool usb_test_tx_idle(void);
+bool bandwidth_test_queue(uint8_t *frame, int size, bool uart);
+bool bandwidth_test_tx_idle(bool uart);
+void bandwidth_test_uart_active(bool active);
 #endif
 
 

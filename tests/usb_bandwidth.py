@@ -1,8 +1,10 @@
-"""J20에서 받은 USBTEST 프레임의 속도와 무결성을 측정한다."""
+"""J9 UART 또는 J20 USB CDC에서 받은 테스트 프레임의 속도와 무결성을 측정한다."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
+import csv
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
@@ -16,7 +18,9 @@ from time import monotonic, sleep, thread_time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from host.common.serial import SERIAL_MAP, is_j20, j20_serial_number, load_serial_map, open_serial_port
+from host.common.serial import (
+    SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
+)
 from scan_update_modules import (
     IDLE_APPS, ModeChangeError, SerialReader, apply_mode, format_module_codes, mode_label,
     prompt_choice, query_with_retry, registered_port_codes,
@@ -32,6 +36,14 @@ PAYLOAD = b"\xa5" * (FRAME_SIZE - HEADER.size)
 START, DATA, END = 1, 2, 3
 DEFAULT_SECONDS = 10
 COMMAND_TIMEOUT = 2.0
+COMMANDS = {"J9": "UARTTEST", "J20": "USBTEST"}
+RESULT_DIR = Path(__file__).resolve().parents[1] / "data" / "usb_bandwidth"
+SWEEP_COLUMNS = (
+    "transport", "port", "requested_kb_s", "applied_kb_s", "seconds",
+    "sent_blocks", "received_blocks", "lost_blocks", "lost_bytes", "loss_pct",
+    "corrupt_blocks", "reordered_blocks", "tx_mb_s", "rx_mb_s",
+    "port_status", "trial_status", "error",
+)
 
 
 class Capture:
@@ -93,32 +105,33 @@ class Capture:
                 and self.missing == self.corrupt == self.reordered == 0)
 
 
-def select_ports(ports, devices, *, non_interactive=False):
-    j20 = sorted((port for port in ports if is_j20(port)), key=lambda port: port.device)
-    if not j20:
-        raise ValueError("연결된 J20 CDC 포트가 없습니다.")
+def select_ports(ports, devices, *, transport="J20", non_interactive=False):
+    matches, normalize, index = (is_j9, j9_serial_number, 0) if transport == "J9" else (is_j20, j20_serial_number, 1)
+    available_ports = sorted((port for port in ports if matches(port)), key=lambda port: port.device)
+    if not available_ports:
+        raise ValueError(f"연결된 {transport} 시리얼 포트가 없습니다.")
     if devices:
-        available = {os.path.normcase(os.path.realpath(port.device)): port.device for port in j20}
+        available = {os.path.normcase(os.path.realpath(port.device)): port.device for port in available_ports}
         selected = []
         for device in devices:
             actual = available.get(os.path.normcase(os.path.realpath(device)))
             if actual is None:
-                raise ValueError(f"J20 CDC 포트를 찾을 수 없습니다 ({device}).")
+                raise ValueError(f"{transport} 시리얼 포트를 찾을 수 없습니다 ({device}).")
             selected.append(actual)
         return list(dict.fromkeys(selected))
 
     if non_interactive or not sys.stdin.isatty():
-        if len(j20) == 1:
-            return [j20[0].device]
-        raise ValueError("J20이 여러 대입니다. --port를 반복해 측정할 포트를 지정하세요.")
-    choices = {str(i): port.device for i, port in enumerate(j20, 1)}
+        if len(available_ports) == 1:
+            return [available_ports[0].device]
+        raise ValueError(f"{transport} 포트가 여러 개입니다. --port를 반복해 지정하세요.")
+    choices = {str(i): port.device for i, port in enumerate(available_ports, 1)}
     serial_map, _ = load_serial_map(SERIAL_MAP, [])
-    codes_by_serial = registered_port_codes(serial_map, 1)
-    for number, port in zip(choices, j20):
-        codes = format_module_codes(codes_by_serial.get(j20_serial_number(port.serial_number), ()), False)
+    codes_by_serial = registered_port_codes(serial_map, index)
+    for number, port in zip(choices, available_ports):
+        codes = format_module_codes(codes_by_serial.get(normalize(port.serial_number), ()), False)
         print(f"[{number}] {codes} | {port.device} | S/N {port.serial_number or 'N/A'}")
     choice = prompt_choice(
-        "동시 측정할 번호 (예 1, 3 / all / Enter로 취소) > ", (*choices, "all"), multiple=True,
+        f"{transport} 동시 측정할 번호 (예 1, 3 / all / Enter로 취소) > ", (*choices, "all"), multiple=True,
     )
     if choice == "all":
         return list(choices.values())
@@ -153,7 +166,7 @@ def saved_mode(reader):
 
 @contextmanager
 def finish_without_interrupt():
-    # USBTEST가 끝나고 보드 복원이 끝날 때까지 추가 Ctrl+C를 무시한다.
+    # 시험 송신과 보드 복원이 끝날 때까지 추가 Ctrl+C를 무시한다.
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         yield
@@ -178,18 +191,19 @@ def restore_modes(prepared):
     return failed
 
 
-def measure(connection, seconds, rate):
+def measure(connection, seconds, rate, *, transport="J20"):
     session = secrets.randbits(32)
     capture = Capture(session)
     connection.reset_input_buffer()
-    command = f"USBTEST {seconds} {rate} {session}\r".encode("ascii")
+    name = COMMANDS[transport]
+    command = f"{name} {seconds} {rate} {session}\r".encode("ascii")
     sent_at = monotonic()
     # Wait long enough for the blocking firmware command even if START is lost.
-    deadline = sent_at + seconds + 8
+    deadline = sent_at + seconds + (10 if transport == "J9" else 8)
     cpu_start = thread_time()
     try:
         if connection.write(command) != len(command):
-            raise OSError("USBTEST 명령을 모두 보내지 못했습니다.")
+            raise OSError(f"{name} 명령을 모두 보내지 못했습니다.")
         while monotonic() < deadline:
             capture.feed(connection.read(min(connection.in_waiting or 1, 65536)))
             if capture.result is not None:
@@ -197,12 +211,12 @@ def measure(connection, seconds, rate):
                     raise ValueError("펌웨어가 반환한 측정 설정이 요청과 다릅니다.")
                 return capture, capture.finished - sent_at, thread_time() - cpu_start
     except OSError:
-        # A write or read error can arrive after the device started USBTEST.
+        # A write or read error can arrive after the device started transmitting.
         sleep(max(0, deadline - monotonic()))
         raise
 
     if capture.started is None:
-        raise TimeoutError("USBTEST 시작 응답이 없습니다. 지원 펌웨어와 J20 연결을 확인하세요.")
+        raise TimeoutError(f"{name} 시작 응답이 없습니다. 지원 펌웨어와 {transport} 연결을 확인하세요.")
     raise TimeoutError(f"펌웨어 종료 보고를 받지 못했습니다 (유효 블록 {capture.received:,}개 수신).")
 
 
@@ -212,7 +226,7 @@ def units(size, elapsed):
     return f"{size / elapsed / 1_000_000:.6f} MB/s ({size * 8 / elapsed / 1_000_000:.3f} Mbit/s)"
 
 
-def print_result(capture, host_time, cpu_seconds, record_sizes):
+def print_result(capture, host_time, cpu_seconds, record_sizes, *, transport="J20"):
     sent, elapsed_ms, busy = capture.result
     fw_time = elapsed_ms / 1000
     print(f"모듈   {sent:,}블록 · {sent * FRAME_SIZE:,} B · {fw_time:.3f}초")
@@ -229,7 +243,7 @@ def print_result(capture, host_time, cpu_seconds, record_sizes):
         return
 
     bytes_per_second = capture.received * FRAME_SIZE / host_time
-    print("Pi 수신 속도 기준 예상 수량 (J20 포트 1개)")
+    print(f"Pi 수신 속도 기준 예상 수량 ({transport} 포트 1개)")
     for name, size in record_sizes.items():
         print(f"- {name} {size:,} B/개 · 단독 전송 시 {int(bytes_per_second / size):,}개/s")
     if len(record_sizes) > 1:
@@ -237,7 +251,7 @@ def print_result(capture, host_time, cpu_seconds, record_sizes):
         print(f"- 각 종류 1개씩 같이 전송 · {combined_size:,} B/세트 · {int(bytes_per_second / combined_size):,}세트/s")
 
 
-def measure_together(prepared, seconds, rate):
+def measure_together(prepared, seconds, rate, *, transport="J20"):
     started = Event()
     cancelled = Event()
     results, failures = {}, {}
@@ -245,7 +259,7 @@ def measure_together(prepared, seconds, rate):
     def worker(connection):
         started.wait()
         if not cancelled.is_set():
-            return measure(connection, seconds, rate)
+            return measure(connection, seconds, rate, transport=transport)
 
     with ThreadPoolExecutor(max_workers=len(prepared)) as pool:
         pending = {}
@@ -272,7 +286,48 @@ def measure_together(prepared, seconds, rate):
     return results, failures
 
 
-def benchmark(serial, ports, seconds, rate, record_sizes):
+def report_trial(ports, results, failures, record_sizes, transport, *, successful):
+    for port in ports:
+        if port in results:
+            print(f"\n[{port}]")
+            print_result(*results[port], record_sizes, transport=transport)
+        else:
+            print(f"[{port}] 측정 실패 · {failures[port]}", file=sys.stderr)
+    if len(ports) > 1 and successful:
+        first_request = min(capture.finished - elapsed for capture, elapsed, _ in results.values())
+        last_end = max(capture.finished for capture, _, _ in results.values())
+        total = sum(capture.received * FRAME_SIZE for capture, _, _ in results.values())
+        print(f"\n동시 합산 · {total:,} B · {units(total, last_end - first_request)}")
+
+
+def write_trial(writer, ports, results, failures, transport, seconds, requested, rate, successful):
+    for port in ports:
+        row = {
+            "transport": transport, "port": port, "requested_kb_s": f"{requested:f}",
+            "applied_kb_s": f"{rate * KB_PER_BLOCK:.3f}", "seconds": seconds,
+            "trial_status": "passed" if successful else "failed",
+        }
+        if port in results:
+            capture, host_time, _ = results[port]
+            sent, elapsed_ms, _ = capture.result
+            valid_count = capture.missing >= 0 and capture.next_sequence <= sent
+            row.update(
+                sent_blocks=sent, received_blocks=capture.received,
+                lost_blocks=capture.missing if valid_count else "",
+                lost_bytes=capture.missing * FRAME_SIZE if valid_count else "",
+                loss_pct=f"{capture.missing * 100 / sent:.6f}" if valid_count and sent > 0 else "",
+                corrupt_blocks=capture.corrupt, reordered_blocks=capture.reordered,
+                tx_mb_s=f"{sent * FRAME_SIZE / elapsed_ms / 1000:.6f}" if elapsed_ms > 0 else "",
+                rx_mb_s=f"{capture.received * FRAME_SIZE / host_time / 1_000_000:.6f}" if host_time > 0 else "",
+                port_status="passed" if capture.successful else "failed",
+                error="" if valid_count else "invalid frame counts",
+            )
+        else:
+            row.update(port_status="error", error=failures[port])
+        writer.writerow(row)
+
+
+def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=()):
     with ExitStack() as stack:
         original = {}
         for port in ports:
@@ -283,10 +338,22 @@ def benchmark(serial, ports, seconds, rate, record_sizes):
                 reader = read_status(connection)
                 mode = saved_mode(reader)
             except (OSError, ModeChangeError) as error:
-                raise ModeChangeError(f"[{port}] 원래 모드를 확인할 수 없습니다. {error}") from error
+                hint = " J9 UART 출력이 꺼져 있으면 대기 상태에서 J20으로 UART 1을 실행하세요." if transport == "J9" else ""
+                raise ModeChangeError(f"[{port}] 원래 모드를 확인할 수 없습니다. {error}{hint}") from error
             original[port] = reader, mode
             print(f"[{port}] 원래 모드 · {mode_label(*mode)}", flush=True)
 
+        if sweep:
+            RESULT_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+            path = RESULT_DIR / f"{transport.lower()}_{stamp}.csv"
+            log = stack.enter_context(path.open("x", newline="", encoding="utf-8"))
+            writer = csv.DictWriter(log, fieldnames=SWEEP_COLUMNS)
+            writer.writeheader()
+            log.flush()
+            print(f"CSV 기록 · {path}", flush=True)
+
+        all_trials_ok = True
         prepared = {}
         try:
             for port, (reader, mode) in original.items():
@@ -296,32 +363,36 @@ def benchmark(serial, ports, seconds, rate, record_sizes):
                     apply_mode(reader, ("NONE", None), COMMAND_TIMEOUT)
                 except (OSError, ModeChangeError) as error:
                     raise ModeChangeError(f"[{port}] 테스트 모드 준비 실패. {error}") from error
-            print(f"J20 {len(ports)}대 동시 측정 · {seconds}초 · "
-                  + (f"포트당 {rate * KB_PER_BLOCK:.3f} KB/s 제한" if rate else "최대 속도"), flush=True)
-            results, failures = measure_together(prepared, seconds, rate)
+            trials = sweep or ((None, rate),)
+            for i, (requested, trial_rate) in enumerate(trials, 1):
+                if sweep:
+                    print(f"\n[{i}/{len(trials)}] 요청 {requested:f} KB/s", flush=True)
+                limit = f"포트당 {trial_rate * KB_PER_BLOCK:.3f} KB/s 제한" if trial_rate else "최대 속도"
+                print(f"{transport} {len(ports)}대 동시 측정 · {seconds}초 · {limit}", flush=True)
+                results, failures = measure_together(prepared, seconds, trial_rate, transport=transport)
+                trial_ok = not failures and all(capture.successful for capture, _, _ in results.values())
+                all_trials_ok &= trial_ok
+                if sweep:
+                    write_trial(writer, ports, results, failures, transport, seconds, requested, trial_rate, trial_ok)
+                    log.flush()
+                    report_trial(ports, results, failures, record_sizes, transport, successful=trial_ok)
+                    print("속도별 결과 · " + ("통과" if trial_ok else "실패"))
+                if failures:
+                    if sweep and i < len(trials):
+                        print("포트 응답 실패 · 남은 속도 시험을 중단합니다.", file=sys.stderr)
+                    break
         finally:
             with finish_without_interrupt():
                 restore_failed = restore_modes(prepared)
 
-    for port in ports:
-        if port in results:
-            print(f"\n[{port}]")
-            print_result(*results[port], record_sizes)
-        else:
-            print(f"[{port}] 측정 실패 · {failures[port]}", file=sys.stderr)
-    successful = not restore_failed and not failures and all(
-        capture.successful for capture, _, _ in results.values()
-    )
-    if len(ports) > 1 and successful:
-        first_request = min(capture.finished - elapsed for capture, elapsed, _ in results.values())
-        last_end = max(capture.finished for capture, _, _ in results.values())
-        total = sum(capture.received * FRAME_SIZE for capture, _, _ in results.values())
-        print(f"\n동시 합산 · {total:,} B · {units(total, last_end - first_request)}")
+    successful = all_trials_ok and not restore_failed
+    if not sweep:
+        report_trial(ports, results, failures, record_sizes, transport, successful=successful)
     print("\n전체 결과 · " + ("통과" if successful else "실패"))
     return 0 if successful else 1
 
 
-def blocks_per_second(value):
+def parse_rate(value):
     try:
         rate = Decimal(value)
     except InvalidOperation:
@@ -330,17 +401,35 @@ def blocks_per_second(value):
         raise argparse.ArgumentTypeError("송신 속도는 0~4194.304 KB/s 범위여야 합니다.")
     if 0 < rate < KB_PER_BLOCK:
         raise argparse.ArgumentTypeError("제한 속도는 0.512 KB/s 이상이어야 합니다.")
+    return rate
+
+
+def blocks_per_second(value):
     # 펌웨어 단위인 블록/s로 내림해 요청한 속도를 넘지 않는다.
-    return int(rate // KB_PER_BLOCK)
+    return int(parse_rate(value) // KB_PER_BLOCK)
+
+
+def sweep_rates(start, end, step):
+    if not 0 < start <= end:
+        raise ValueError("속도 범위는 0 < 시작 <= 끝이어야 합니다.")
+    if step < KB_PER_BLOCK:
+        raise ValueError("속도 간격은 0.512 KB/s 이상이어야 합니다.")
+    count = int((end - start) // step) + 1
+    requested = (start + i * step for i in range(count))
+    return tuple((rate, int(rate // KB_PER_BLOCK)) for rate in requested)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="DWM3001CDK J20 USB CDC 대역폭을 측정합니다.")
-    parser.add_argument("--port", action="append", help="J20 시리얼 포트 (여러 대는 --port 반복)")
+    parser = argparse.ArgumentParser(description="DWM3001CDK J9 UART 또는 J20 USB CDC 대역폭을 측정합니다.")
+    parser.add_argument("--transport", choices=tuple(COMMANDS), default="J20", help="측정 경로 (기본 J20)")
+    parser.add_argument("--port", action="append", help="시리얼 포트 (여러 대는 --port 반복)")
     parser.add_argument("--seconds", type=int, default=DEFAULT_SECONDS, metavar="1..30",
                         help=f"송신 시간 (기본 {DEFAULT_SECONDS}초)")
-    parser.add_argument("--rate", type=blocks_per_second, default=0, metavar="KB/s",
-                        help="포트당 송신 속도 제한 (1 KB = 1,000 B, 0은 최대 속도)")
+    rates = parser.add_mutually_exclusive_group()
+    rates.add_argument("--rate", type=blocks_per_second, default=0, metavar="KB/s",
+                       help="포트당 송신 속도 제한 (1 KB = 1,000 B, 0은 최대 속도)")
+    rates.add_argument("--rate-sweep", nargs=3, type=parse_rate, metavar=("시작", "끝", "간격"),
+                       help="포트당 KB/s 범위 자동 측정 및 CSV 저장 (예 10 100 10)")
     parser.add_argument("--non-interactive", action="store_true", help="포트 선택을 묻지 않습니다.")
     parser.add_argument("--imu-bytes", type=int, metavar="B", help="전송 형식 기준 IMU 1개 크기")
     parser.add_argument("--cir-bytes", type=int, metavar="B", help="전송 형식 기준 CIR 1개 크기")
@@ -348,6 +437,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.seconds <= 30:
         parser.error("--seconds는 1~30 범위여야 합니다.")
+    try:
+        sweep = sweep_rates(*args.rate_sweep) if args.rate_sweep else ()
+    except ValueError as error:
+        parser.error(str(error))
     record_sizes = {name: size for name, size in (
         ("IMU", args.imu_bytes), ("CIR", args.cir_bytes), ("위치", args.position_bytes),
     ) if size is not None}
@@ -358,14 +451,16 @@ def main(argv=None):
         import serial
         from serial.tools import list_ports
     except ImportError:
-        print("J20 테스트에는 pyserial이 필요합니다.", file=sys.stderr)
+        print("시리얼 대역폭 테스트에는 pyserial이 필요합니다.", file=sys.stderr)
         return 2
 
     try:
-        ports = select_ports(list_ports.comports(), args.port, non_interactive=args.non_interactive)
+        ports = select_ports(list_ports.comports(), args.port, transport=args.transport,
+                             non_interactive=args.non_interactive)
         if not ports:
             return 2
-        return benchmark(serial, ports, args.seconds, args.rate, record_sizes)
+        return benchmark(serial, ports, args.seconds, args.rate, record_sizes,
+                         transport=args.transport, sweep=sweep)
     except (OSError, ValueError, ModeChangeError) as error:
         print(f"대역폭 시험 실패 · {error}", file=sys.stderr)
         return 1

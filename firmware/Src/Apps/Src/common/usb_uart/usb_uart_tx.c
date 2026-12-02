@@ -40,7 +40,7 @@
 /* The max timeout to output of the whole report buffer on UART speed 115200, ms. */
 #define USB_UART_TX_TIMEOUT_MS      ((USB_REPORT_BUFSIZE * 10) / 115)
 #define CDC_DATA_FS_MAX_PACKET_SIZE 64
-#define USB_TEST_QUEUE_LIMIT       4096
+#define BANDWIDTH_TEST_QUEUE_LIMIT       4096
 
 /* Mutex timeout in ms. */
 #define USB_UART_MUTEX_TIMEMOUT_MS USB_UART_TX_TIMEOUT_MS
@@ -65,6 +65,9 @@ static struct _txHandle
 
 /* Mutex for tx buffer access. */
 static struct qmutex *tx_buffer_mutex = NULL;
+#ifdef USB_ENABLE
+static bool uart_test_active;
+#endif
 
 error_e init_tx_msg(void)
 {
@@ -115,7 +118,7 @@ static error_e enqueue_tx_msg(uint8_t *str, int len, bool benchmark)
     tail = txHandle.Report.tail;
 
     /* Leave room for CLI output if a USB bandwidth test stalls. */
-    if (benchmark && CIRC_CNT(head, tail, size) >= USB_TEST_QUEUE_LIMIT)
+    if (benchmark && CIRC_CNT(head, tail, size) >= BANDWIDTH_TEST_QUEUE_LIMIT)
     {
         ret = _ERR;
     }
@@ -150,9 +153,14 @@ error_e copy_tx_msg(uint8_t *str, int len)
 }
 
 #ifdef USB_ENABLE
-bool usb_test_queue(uint8_t *frame, int size)
+static bool test_output_ready(bool uart)
 {
-    if (is_uart_allowed() || UsbGetState() != USB_CONFIGURED)
+    return uart ? is_uart_allowed() : !is_uart_allowed() && UsbGetState() == USB_CONFIGURED;
+}
+
+bool bandwidth_test_queue(uint8_t *frame, int size, bool uart)
+{
+    if (!test_output_ready(uart))
     {
         return false;
     }
@@ -161,16 +169,25 @@ bool usb_test_queue(uint8_t *frame, int size)
     return result == _NO_ERR;
 }
 
-bool usb_test_tx_idle(void)
+bool bandwidth_test_tx_idle(bool uart)
 {
-    if (is_uart_allowed() || UsbGetState() != USB_CONFIGURED ||
-        qmutex_lock(tx_buffer_mutex, 0) != QERR_SUCCESS)
+    if (!test_output_ready(uart) || qmutex_lock(tx_buffer_mutex, 0) != QERR_SUCCESS)
     {
         return false;
     }
-    bool idle = txHandle.Report.head == txHandle.Report.tail && Usb.isTxBufferEmpty();
+    bool idle = txHandle.Report.head == txHandle.Report.tail &&
+                (uart ? deca_uart_tx_idle() : Usb.isTxBufferEmpty());
     qmutex_unlock(tx_buffer_mutex);
     return idle;
+}
+
+void bandwidth_test_uart_active(bool active)
+{
+    if (qmutex_lock(tx_buffer_mutex, QOSAL_WAIT_FOREVER) == QERR_SUCCESS)
+    {
+        uart_test_active = active;
+        qmutex_unlock(tx_buffer_mutex);
+    }
 }
 #endif
 
@@ -216,7 +233,7 @@ error_e flush_report_buf(void)
     {
 #ifdef USB_ENABLE
         /* Check USB status - ready to TX. */
-        if ((UsbGetState() == USB_CONFIGURED) && !Usb.isTxBufferEmpty())
+        if (!uart_test_active && (UsbGetState() == USB_CONFIGURED) && !Usb.isTxBufferEmpty())
         {
             /* USB did not send the buffer: no connection to the terminal. */
             ret = _ERR;
@@ -239,6 +256,15 @@ error_e flush_report_buf(void)
 
         if (is_uart_allowed())
         {
+#ifdef USB_ENABLE
+            if (uart_test_active)
+            {
+                /* Keep any bytes that did not fit in the UART FIFO. */
+                uint16_t written = deca_uart_enqueue(ubuf, chunk);
+                txHandle.Report.tail = (old_tail + written) & (size - 1);
+                goto exit;
+            }
+#endif
             /* Setup UART DMA transfer. */
             if (deca_uart_transmit(ubuf, chunk))
             {
