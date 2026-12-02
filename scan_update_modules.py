@@ -15,8 +15,9 @@ import sys
 from time import monotonic, sleep
 from unicodedata import category, east_asian_width
 
-from host.uwb_serial import (
-    BAUD, SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
+from host.common.constants import BAUD
+from host.common.uwb_serial import (
+    SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
 
 TAG_MAC = 0x0002

@@ -1,4 +1,4 @@
-"""USB serial discovery and settings for DWM3001CDK host tools."""
+"""DWM3001CDK 일련번호표를 읽고 연결된 USB 시리얼 포트를 찾는다."""
 
 from collections import Counter, defaultdict
 import json
@@ -6,13 +6,13 @@ import os
 from pathlib import Path
 import re
 
+from .constants import BAUD, J9_USB_VID, J20_USB_ID
 
-BAUD = 230400
-J9_USB_VID = 0x1366
-J20_USB_ID = (0x1915, 0x520F)
-PI_GROUPS = {1: "PI5", 2: "PI4"}
-SERIAL_MAP = Path(__file__).resolve().parents[1] / "data" / "id" / "usb_serial_numbers.json"
 
+SERIAL_MAP = Path(__file__).resolve().parents[2] / "data" / "id" / "usb_serial_numbers.json"
+
+
+# USB 식별자와 일련번호를 정규화한다.
 
 def is_j9(port):
     return port.vid == J9_USB_VID
@@ -35,6 +35,7 @@ def j20_serial_number(value):
 
 
 def unique_json_keys(pairs):
+    """같은 JSON 키를 두 번 선언하면 설정을 거부한다."""
     result = {}
     for key, value in pairs:
         if key in result:
@@ -44,6 +45,7 @@ def unique_json_keys(pairs):
 
 
 def load_serial_map(path, warnings):
+    """그룹·역할별 J9/J20 번호와 등록 MODE를 읽는다."""
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
     except FileNotFoundError:
@@ -86,7 +88,7 @@ def load_serial_map(path, warnings):
 
 
 def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=(), serial_map_path=SERIAL_MAP):
-    """Resolve roles in one registry group using the requested USB connector."""
+    """한 그룹에서 일련번호가 유일하게 일치하는 역할별 포트를 반환한다."""
     warnings = []
     serial_map, _ = load_serial_map(serial_map_path, warnings)
     port_index, normalize, is_connector = {
@@ -109,6 +111,7 @@ def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=
     for role in (*roles, *optional_roles):
         number = registered.get(role)
         candidates = devices.get(number, [])
+        # TAG처럼 연결이 선택인 역할은 포트가 없을 때 별도 경고를 내지 않는다.
         if role in optional_roles and not candidates:
             continue
         if not number:
@@ -125,7 +128,7 @@ def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=
 
 
 def open_serial_port(serial, port, *, timeout, baudrate=BAUD, write_timeout=None):
-    """Open the resolved USB serial port with DTR asserted."""
+    """시리얼 포트를 열기 전에 DTR을 설정해 J20 CDC 수신을 준비한다."""
     connection = serial.Serial(
         baudrate=baudrate, timeout=timeout, write_timeout=write_timeout,
         exclusive=True if os.name == "posix" else None,

@@ -27,6 +27,8 @@ __pycache__/
 /firmware/update_firmware.json
 
 !host/*.py
+!host/analysis/*.py
+!host/common/*.py
 
 !tests/run_tests.sh
 !tests/run_tests.bat

@@ -13,26 +13,26 @@ TWR 없이, 거리 차이 3개만으로 (x, y, r1) 세 미지수를 푼다.
 참값을 알고 있으므로 추정이 얼마나 벗어나는지도 같이 본다.
 
 사용법
-    python3 uwb_tdoa_only.py <log> --true-x 1.6 --true-y 0.0
-    (uwb_position.py 가 같은 디렉토리에 있어야 함)
+    python3 -m host.analysis.uwb_tdoa_only <log> --true-x 1.6 --true-y 0.0
 """
 
 import argparse
-import os
 import sys
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-src = open(os.path.join(HERE, 'uwb_position.py'), encoding='utf-8').read()
-exec(src.split("def main()")[0])          # parse, build_models, ANCHORS ...
+from ..common.constants import CNT_M, SEQ_WRAP
+from ..common.positioning import solve_xy, tof_cnt
+from .uwb_position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
-NAMES = ['RX1', 'RX2', 'RX3', 'RX4']
+NAMES = [MASTER, *SLAVES]
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
 
 
+# 태그 패킷별 거리차 추출
+
 def median_tdoa(path):
-    """앵커별 거리 차이 (RX1 기준, m) 중앙값."""
+    """슬레이브별로 마스터 기준 거리차 [m]의 중앙값을 구한다."""
     tx, sync, tags = parse(path)
     models, _ = build_models(tx, sync, 10)
     mac = max(tags, key=lambda m: sum(len(v) for v in tags[m].values()))
@@ -49,9 +49,9 @@ def median_tdoa(path):
             return None
         best = None
         for c in range(-8, 9):
-            hit = sum(1 for g in g0 if g + c * 256 in G[n])
+            hit = sum(1 for g in g0 if g + c * SEQ_WRAP in G[n])
             if best is None or hit > best[1]:
-                best = (c * 256, hit)
+                best = (c * SEQ_WRAP, hit)
         shift[n] = best[0]
 
     out = {}
@@ -71,6 +71,8 @@ def median_tdoa(path):
     return out
 
 
+# 기준거리를 바꿔가며 좌표와 잔차를 비교한다.
+
 def resid(p, d):
     """세 쌍곡선 식의 RMS 잔차 (m)."""
     dd = np.linalg.norm(p - A, axis=1)
@@ -80,9 +82,7 @@ def resid(p, d):
 def solve_fixed_r1(d, r1):
     """r1 을 주면 선형 닫힌 해로 (x, y)."""
     r = np.concatenate([[r1], r1 + d])
-    M = 2.0 * (A[1:] - A[0])
-    b = (A[1:] ** 2).sum(1) - (A[0] ** 2).sum() - r[1:] ** 2 + r[0] ** 2
-    return np.linalg.lstsq(M, b, rcond=None)[0]
+    return solve_xy(A, r)
 
 
 def main():
@@ -102,7 +102,7 @@ def main():
     d = np.array([d0[n] for n in NAMES[1:]]) + args.delta
 
     print('\n' + '=' * 72)
-    print('  실측 거리 차이 (RX1 기준)')
+    print(f'  실측 거리 차이 ({MASTER} 기준)')
     print('=' * 72)
     B = [float(np.hypot(*(np.array(ANCHORS[n]) - ANCHORS[MASTER])))
          for n in NAMES[1:]]
@@ -112,7 +112,7 @@ def main():
               f'{"  OK" if abs(v) <= b else "  위반":>12}')
 
     print(f'\n참값 태그 위치 ({truth[0]:+.3f}, {truth[1]:+.3f}) m   '
-          f'RX1 로부터 {np.linalg.norm(truth):.3f} m')
+          f'{MASTER} 로부터 {np.linalg.norm(truth - A[0]):.3f} m')
 
     print('\n' + '=' * 72)
     print('  r1 을 바꿔가며 — TDoA 에 거리 정보가 있는가')
@@ -124,7 +124,7 @@ def main():
         p = solve_fixed_r1(d, r1)
         rows.append((r1, p, resid(p, d), float(np.linalg.norm(p - truth))))
         print(f'{r1:>8.1f}m ({p[0]:>+7.3f},{p[1]:>+7.3f})'
-              f'{np.linalg.norm(p):>11.3f}m{rows[-1][2] * 100:>9.2f}cm'
+              f'{np.linalg.norm(p - A[0]):>11.3f}m{rows[-1][2] * 100:>9.2f}cm'
               f'{rows[-1][3] * 100:>11.1f}cm')
 
     rs = np.array([r[2] for r in rows])
@@ -145,12 +145,12 @@ def main():
     best = None
     for r1 in np.arange(0.2, 20.0, 0.01):
         p = solve_fixed_r1(d, r1)
-        gap = abs(np.linalg.norm(p - A[0]) - r1)      # |p−RX1| 이 r1 과 같아야
+        gap = abs(np.linalg.norm(p - A[0]) - r1)
         if best is None or gap < best[0]:
             best = (gap, r1, p)
     gap, r1, p = best
-    print(f'\n|p − RX1| = r1 을 만족하는 r1 = {r1:.2f} m')
-    print(f'  해 ({p[0]:+.3f}, {p[1]:+.3f})   RX1 로부터 {np.linalg.norm(p):.3f} m')
+    print(f'\n|p − {MASTER}| = r1 을 만족하는 r1 = {r1:.2f} m')
+    print(f'  해 ({p[0]:+.3f}, {p[1]:+.3f})   {MASTER} 로부터 {np.linalg.norm(p - A[0]):.3f} m')
     print(f'  참값과 차이 {np.linalg.norm(p - truth) * 100:.1f} cm')
     if r1 > 15:
         print('  ⚠️ 탐색 상한까지 발산 — 해가 정해지지 않습니다.')

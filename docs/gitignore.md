@@ -31,6 +31,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
+| `!host/analysis/*.py`, `!host/common/*.py` | 분석 도구와 공용 모듈 디렉토리 바로 아래의 Python 파일 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |
 | `!tests/host/.gitkeep`, `!tests/host/*.py` | `tests/host` 바로 아래의 `.gitkeep`와 Python 파일 |

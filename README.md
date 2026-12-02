@@ -104,7 +104,7 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 
 ```
 scan_update_modules.py  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
-run.config              실시간 측위에 사용할 포트 종류와 일련번호 그룹
+run.config              실시간 측위 포트와 그룹, 앵커 배치·역할, 보정값
 host/                   호스트 스크립트 (Raspberry Pi)
 firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
 scripts/                빌드·플래시 셸 스크립트
@@ -119,12 +119,14 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 |---|---|
 | `uwb_realtime.py` | **실시간 측위** |
 | `uwb_web.py` | 웹 뷰어 (브라우저로 실시간 확인) |
-| `uwb_xy.py` | 캘리브레이션 |
-| `uwb_logger.py` | RX1·RX2의 J20 로그 수집 |
-| `uwb_position.py` | 배치 분석. **앵커 좌표 정의** — 다른 스크립트가 참조 |
-| `uwb_range.py` | TWR 거리 검증 |
-| `uwb_twr_test.py` | TWR 다지점 검증 + 그래프 |
-| `uwb_tdoa_only.py` | TDoA 단독 한계 실증 |
+| `uwb_logger.py` | RX1~RX4의 J20 원시 로그 수집 |
+| `analysis/uwb_xy.py` | 저장 로그로 좌표 계산 및 캘리브레이션 |
+| `analysis/uwb_position.py` | 저장 로그의 동기 품질과 좌표 분석 |
+| `analysis/uwb_range.py` | TWR 거리 검증 |
+| `analysis/uwb_twr_test.py` | TWR 다지점 검증과 그래프 |
+| `analysis/uwb_tdoa_only.py` | TDoA 단독 한계 실증 |
+| `common/uwb_config.py`, `common/uwb_serial.py` | 실행 설정, USB 시리얼 탐색 및 연결 |
+| `common/constants.py`, `common/positioning.py` | 공용 상수, 시각 보정 및 좌표 계산 |
 
 ### firmware/ — SDK와 같은 상대경로
 
@@ -252,7 +254,8 @@ SAVE
 ### 2. 동기 마스터 켜기
 
 `SYNCM` 은 NVM 에 저장되지 않으므로 **전원 재인가마다 필요**하다.
-아래 스캐너의 모드 변경 메뉴에서 RX1의 J20 번호를 골라 동기 마스터 앵커로 설정한다.
+아래 스캐너의 모드 변경 메뉴에서 `run.config`의 `master`에 해당하는 J20 번호를 골라
+동기 마스터 앵커로 설정한다. 기본 설정의 마스터는 RX1이다.
 
 J20의 수동 CLI에서는 `STAT`으로 `LISTENER`를 확인한 뒤 `SYNCM 1`을 입력한다.
 동기 송신이 시작되면 `TXTS: xx 0x...` 보고가 출력된다.
@@ -324,7 +327,7 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 모드와 UWB 활동만 다시 확인하고, 전환에 실패하면 갱신된 목록 아래에 이유를 표시한다.
 새로 연결된 J20과 등록 일치를 확인하려면 메뉴 `2. 다시 스캔`을 사용한다.
 재부팅하면 보드에 저장된 기본 모드로 돌아간다.
-지게차 운용 시 동기 마스터는 RX1 한 대에 설정한다.
+지게차 운용 시 동기 마스터는 `run.config`에 지정한 한 대에 설정한다.
 진단만 하려면 `python3 scan_update_modules.py --scan-only`를 실행한다.
 `--port`를 지정하면 해당 포트 중 감지된 J9와 J20만 표시한다. Windows의 포트 이름은
 `COM3`과 같은 형식이다. `--seconds`는 UWB 관측 시간을 조절한다.
@@ -340,7 +343,17 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 ```json
 {
     "com_port": "J20",
-    "device_group": "PI4"
+    "device_group": "PI4",
+    "anchor_positions_m": {
+        "RX1": [0.00, 0.00],
+        "RX2": [0.00, -0.45],
+        "RX3": [-0.50, -0.45],
+        "RX4": [-0.50, 0.00]
+    },
+    "master": "RX1",
+    "slaves": ["RX2", "RX3", "RX4"],
+    "ant_delay_m": -0.296,
+    "tag_k_m": -0.643
 }
 ```
 
@@ -350,10 +363,20 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 J9으로 수신하려면 보드 펌웨어에서 J-Link를 통한 UART 데이터 통신이 동작해야 한다.
 PI5의 J20을 사용하려면 해당 그룹의 J20 일련번호를 먼저 등록한다.
 
+`anchor_positions_m`은 RX1~RX4의 미터 단위 `[x, y]` 좌표다. `master`를 뺀 세 앵커를
+`slaves`에 순서대로 지정한다. 실시간 측위와 CSV 재생은 같은 좌표와 역할을 사용하고,
+배치 분석과 웹 뷰어도 이 배치를 읽는다. 마스터를 바꾸면 실제 모듈의 동기 마스터 모드와
+번호표의 `MODE`도 그에 맞춰야 한다. CSV 재생에는 기록할 때와 같은 마스터를 지정한다.
+
+`ant_delay_m`과 `tag_k_m`은 미검증 기본 보정값이다. `--delta`와 `--k`를 지정하면
+해당 실행에서 각각 우선 사용한다.
+
 `--mode 1`과 `--mode 2`는 실행할 때만 `device_group`을 각각 `PI5`, `PI4`로 바꾼다. `com_port`는
 `run.config`에서 읽는다. 등록되지 않았거나 감지되지 않은 포트는 앵커 이름과 함께 표시된다.
 실행 전에 스캐너나 `screen`에서 열어 둔 포트를 닫는다.
 `host/uwb_logger.py`는 J20을 사용하고, `--mode`로 PI4 또는 PI5를 선택한다.
+등록된 RX1~RX4 보고를 `~/uwb_logs/uwb_*.txt` 한 파일에 모아 저장한다.
+각 줄에 앵커 이름이 붙으므로 저장 경로를 분석 도구에 그대로 전달할 수 있다.
 
 ```bash
 python3 host/uwb_realtime.py --k -0.5885 --delta -0.268
@@ -367,12 +390,21 @@ python3 host/uwb_web.py --span 4 --true 1.2,0
 
 브라우저에서 `http://<라즈베리파이>:8000`
 
+### 원시 로그 수집과 분석
+
+저장소 루트에서 로거를 실행하고, 종료 후 화면에 나온 로그 경로를 분석 명령에 넣는다.
+
+```bash
+python3 host/uwb_logger.py --mode 2
+python3 -m host.analysis.uwb_position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
+```
+
 ### 4. 캘리브레이션
 
 `docs/CALIBRATION.md` 참조. **거리와 방위를 2단계로 분리해야 한다.**
 
 ```bash
-python3 host/uwb_xy.py --calib \
+python3 -m host.analysis.uwb_xy --calib \
   data/calib/D1.txt:0.5,0 data/calib/D2.txt:1.0,0 data/calib/D3.txt:1.6,0 \
   data/calib/A1.txt:1.0,0.6
 ```
