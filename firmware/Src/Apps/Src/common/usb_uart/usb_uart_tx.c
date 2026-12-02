@@ -39,14 +39,18 @@
 #endif
 /* The max timeout to output of the whole report buffer on UART speed 115200, ms. */
 #define USB_UART_TX_TIMEOUT_MS      ((USB_REPORT_BUFSIZE * 10) / 115)
-#define CDC_DATA_FS_MAX_PACKET_SIZE 64
+#define UART_TX_CHUNK_SIZE           64
 #define BANDWIDTH_TEST_QUEUE_LIMIT       4096
 
 /* Mutex timeout in ms. */
 #define USB_UART_MUTEX_TIMEMOUT_MS USB_UART_TX_TIMEOUT_MS
 
-/* Linear buffer, to transmit next chunk of data. */
-static uint8_t ubuf[CDC_DATA_FS_MAX_PACKET_SIZE];
+static uint8_t uart_tx_buffer[UART_TX_CHUNK_SIZE];
+#ifdef USB_ENABLE
+#define USB_TX_TRANSFER_SIZE 512
+/* The USB driver retains the buffer until the transfer completes. */
+static uint8_t usb_tx_buffer[USB_TX_TRANSFER_SIZE] __attribute__((aligned(4)));
+#endif
 
 static struct _txHandle
 {
@@ -214,88 +218,68 @@ error_e port_tx_msg(uint8_t *str, int len)
 error_e flush_report_buf(void)
 {
     int size = sizeof(txHandle.Report.buf) / sizeof(txHandle.Report.buf[0]);
-    int chunk;
     error_e ret = _NO_ERR;
 
-    /* Check if buffer available. */
     if (qmutex_lock(tx_buffer_mutex, QOSAL_WAIT_FOREVER) != QERR_SUCCESS)
     {
         return _ERR;
     }
 
-    int head = txHandle.Report.head;
     int tail = txHandle.Report.tail;
-
-    int len = CIRC_CNT(head, tail, size);
-
-#ifdef USB_ENABLE
-    int old_tail = txHandle.Report.tail;
-#endif
-
-    if (len > 0)
+    int len = CIRC_CNT(txHandle.Report.head, tail, size);
+    if (len == 0)
     {
+        goto exit;
+    }
+
+    bool uart = is_uart_allowed();
+    uint8_t *buffer = uart_tx_buffer;
+    int capacity = sizeof(uart_tx_buffer);
 #ifdef USB_ENABLE
-        /* Check USB status - ready to TX. */
-        if (!uart_test_active && (UsbGetState() == USB_CONFIGURED) && !Usb.isTxBufferEmpty())
+    if (!uart)
+    {
+        if (!Usb.isTxBufferEmpty())
         {
-            /* USB did not send the buffer: no connection to the terminal. */
             ret = _ERR;
             goto exit;
         }
+
+        buffer = usb_tx_buffer;
+        capacity = sizeof(usb_tx_buffer);
+    }
 #endif
 
-        /* Copy MAX allowed length from circular buffer to linear buffer. */
-        chunk = MIN(sizeof(ubuf), len);
+    int chunk = MIN(capacity, len);
+    int contiguous = MIN(chunk, size - tail);
+    memcpy(buffer, &txHandle.Report.buf[tail], contiguous);
+    memcpy(buffer + contiguous, txHandle.Report.buf, chunk - contiguous);
+    txHandle.Report.tail = (tail + chunk) & (size - 1);
 
-        for (int i = 0; i < chunk; i++)
-        {
-            ubuf[i] = txHandle.Report.buf[tail];
-            tail = (tail + 1) & (size - 1);
-        }
-
-        len -= chunk;
-
-        txHandle.Report.tail = tail;
-
-        if (is_uart_allowed())
-        {
+    if (uart)
+    {
 #ifdef USB_ENABLE
-            if (uart_test_active)
-            {
-                /* Keep any bytes that did not fit in the UART FIFO. */
-                uint16_t written = deca_uart_enqueue(ubuf, chunk);
-                txHandle.Report.tail = (old_tail + written) & (size - 1);
-                goto exit;
-            }
-#endif
-            /* Setup UART DMA transfer. */
-            if (deca_uart_transmit(ubuf, chunk))
-            {
-                /* Indicate UART transmit error. */
-                error_handler(0, _ERR_UART_TX);
-                ret = _ERR_UART_TX;
-                goto exit;
-            }
-        }
-        else
+        if (uart_test_active)
         {
-#ifdef USB_ENABLE
-            /* Setup USB IT transfer. */
-            if (!Usb.transmit(ubuf, chunk))
-            {
-                /* Indicate USB transmit error. */
-                error_handler(0, _ERR_Usb_Tx);
-                txHandle.Report.tail = old_tail;
-                ret = _ERR_Usb_Tx;
-                goto exit;
-            }
-            else
-            {
-                old_tail = tail;
-            }
+            /* Keep any bytes that did not fit in the UART FIFO. */
+            uint16_t written = deca_uart_enqueue(buffer, chunk);
+            txHandle.Report.tail = (tail + written) & (size - 1);
+            goto exit;
+        }
 #endif
+        if (deca_uart_transmit(buffer, chunk))
+        {
+            error_handler(0, _ERR_UART_TX);
+            ret = _ERR_UART_TX;
         }
     }
+#ifdef USB_ENABLE
+    else if (!Usb.transmit(buffer, chunk))
+    {
+        txHandle.Report.tail = tail;
+        error_handler(0, _ERR_Usb_Tx);
+        ret = _ERR_Usb_Tx;
+    }
+#endif
 
 exit:
     qmutex_unlock(tx_buffer_mutex);

@@ -182,18 +182,13 @@ static void usbd_user_ev_handler(app_usbd_event_type_t event)
 
 static bool deca_usb_transmit(unsigned char *tx_buffer, int size)
 {
-    ret_code_t ret;
-
-    for (int i = 0; i < 1; i++)
+    tx_pending = true;
+    if (app_usbd_cdc_acm_write(&m_app_cdc_acm, tx_buffer, size) != NRF_SUCCESS)
     {
-        tx_pending = true;
-        ret = app_usbd_cdc_acm_write(&m_app_cdc_acm, tx_buffer, size);
-        if (ret != NRF_SUCCESS)
-        {
-            break;
-        }
+        tx_pending = false;
+        return false;
     }
-    return ret == NRF_SUCCESS;
+    return true;
 }
 
 static void deca_usb_init(CommRxCallback callback)
