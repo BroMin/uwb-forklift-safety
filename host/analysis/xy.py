@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-uwb_xy.py — 좌표 산출 (방식 B 최종)
+xy.py — 저장 로그의 좌표 산출과 K·DELTA 보정
 
     거리   TWR   d1 = (ToF1 - K) / 2
     방위   TDoA  r_i = d1 + tdoa_i + DELTA
@@ -15,11 +15,11 @@ uwb_xy.py — 좌표 산출 (방식 B 최종)
 
 사용법
     # 캘리브레이션 (참값 x,y 를 아는 지점 2개 이상)
-    python3 uwb_xy.py --calib A2.txt:0.5,0 B2.txt:1.0,0 C2.txt:1.6,0
+    python3 -m host.analysis.xy --calib A2.txt:0.5,0 B2.txt:1.0,0 C2.txt:1.6,0
 
     # 좌표 산출
-    python3 uwb_xy.py C2.txt --k -0.84 --delta -0.30
-    python3 uwb_xy.py C2.txt --k -0.84 --delta -0.30 --true 1.6,0
+    python3 -m host.analysis.xy C2.txt --k -0.84 --delta -0.30
+    python3 -m host.analysis.xy C2.txt --k -0.84 --delta -0.30 --true 1.6,0
 """
 
 import argparse
@@ -28,59 +28,20 @@ import sys
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-exec(open(os.path.join(HERE, 'uwb_position.py'), encoding='utf-8')
-     .read().split("def main()")[0])
+from ..common.constants import (
+    CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC,
+)
+from ..common.positioning import fit_predict, make_xy_solver, tof_cnt
+from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
+from .position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
-NAMES = ['RX1', 'RX2', 'RX3', 'RX4']
+NAMES = (MASTER, *SLAVES)
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
-A2 = (A ** 2).sum(1)
-M = 2.0 * (A[1:] - A[0])
-MP = np.linalg.inv(M.T @ M) @ M.T
-
-I_PSEQ_, I_T1_, I_SSEQ_, I_T4_ = 9, 10, 15, 16
-WIN = 10
+# 이 분석 도구는 역행렬을 계산할 때 앵커 배치를 검증한다.
+estimate_xy = make_xy_solver(A, check_rank=False)
 
 
-def useq(seqs):
-    """8비트 seq 리스트 → 단조 인덱스 리스트.
-
-    uwb_position.unwrap_seq 는 [(값, seq)] 를 받아 dict 를 돌려주므로
-    인터페이스가 다르다. 혼동을 피하려 별도 이름으로 둔다.
-    """
-    out, w, prev = [], 0, None
-    for x in seqs:
-        if prev is not None:
-            if x < prev - 128:
-                w += 256
-            elif x > prev + 128:
-                w -= 256
-        prev = x
-        out.append(w + x)
-    return out
-
-
-def be5(a):
-    v = 0
-    for b in a:
-        v = (v << 8) | b
-    return v
-
-
-def fitp(xs, ys, x):
-    n = len(xs)
-    if n < 3:
-        return np.nan
-    x0, y0 = xs[0], ys[0]
-    a = np.fromiter((v - x0 for v in xs), float, n)
-    b = np.fromiter((v - y0 for v in ys), float, n)
-    sa = a.sum()
-    d = n * (a @ a) - sa * sa
-    if d == 0:
-        return np.nan
-    k = (n * (a @ b) - sa * b.sum()) / d
-    return y0 + k * (x - x0) + (b.sum() - k * sa) / n
-
+# 원시 보고에서 왕복 측정량과 거리차를 얻는다.
 
 def extract(path):
     """로그에서 ToF1 중앙값과 TDoA 중앙값을 뽑는다."""
@@ -114,36 +75,36 @@ def extract(path):
             except ValueError:
                 continue
             ts = uw[name](int(m.group(3), 16))
-            if (a[7] | (a[8] << 8)) == SYNC_MAC:
+            if (a[I_MAC] | (a[I_MAC + 1] << 8)) == SYNC_MAC:
                 if name != MASTER:
-                    syn[name].append((ts, a[2]))
+                    syn[name].append((ts, a[I_SEQ]))
                 continue
             if len(a) < 21:
                 continue
             if name != MASTER:
-                syn.setdefault('_tag_' + name, []).append((ts, a[2]))
+                syn.setdefault('_tag_' + name, []).append((ts, a[I_SEQ]))
                 continue
-            blr.append((ts, a[2]))
-            t1 = be5(a[I_T1_:I_T1_ + 5])
-            t4 = be5(a[I_T4_:I_T4_ + 5])
-            if t1 == 0 or t4 == 0 or (a[I_PSEQ_], t1) in seen:
+            blr.append((ts, a[I_SEQ]))
+            t1 = read_timestamp(a[I_T1:I_T1 + 5])
+            t4 = read_timestamp(a[I_T4:I_T4 + 5])
+            if t1 == 0 or t4 == 0 or (a[I_PSEQ], t1) in seen:
                 rpr.append(None)
                 continue
-            seen.add((a[I_PSEQ_], t1))
-            rpr.append((uw_tag(t1), a[I_SSEQ_], uw_tag(t4), a[I_PSEQ_]))
+            seen.add((a[I_PSEQ], t1))
+            rpr.append((uw_tag(t1), a[I_SSEQ], uw_tag(t4), a[I_PSEQ]))
 
     if not txr or not blr:
         return None
 
-    g_tx = useq([s for _, s in txr])
+    g_tx = unwrap_packet_sequence(s for _, s in txr)
     tx = {g: t for g, (t, _) in zip(g_tx, txr)}
-    g_bl = useq([s for _, s in blr])
+    g_bl = unwrap_packet_sequence(s for _, s in blr)
     blink = {g: t for g, (t, _) in zip(g_bl, blr)}
 
     ss = [r[1] for r in rpr if r]
     if not ss:
         return None
-    g_ss = useq(ss)
+    g_ss = unwrap_packet_sequence(ss)
     rep, k = [], 0
     for g, r in zip(g_bl, rpr):
         if r is None:
@@ -154,8 +115,8 @@ def extract(path):
     # --- 태그 시계 모델 (256 배수 정렬 + 불연속 최장구간)
     best = None
     span = max(1, len(tx))
-    for c in range(-(span // 256 + 4), span // 256 + 5):
-        sh = c * 256
+    for c in range(-(span // SEQ_WRAP + 4), span // SEQ_WRAP + 5):
+        sh = c * SEQ_WRAP
         pts = [(t4, t4 - tx[gs + sh]) for _, _, gs, t4, _ in rep if gs + sh in tx]
         if len(pts) < 30:
             continue
@@ -186,15 +147,15 @@ def extract(path):
     # --- ToF1
     tofs = []
     for gb, t1, _, t4, pseq in rep:
-        gp = gb - ((gb - pseq) % 256)
+        gp = gb - ((gb - pseq) % SEQ_WRAP)
         S1 = blink.get(gp)
         if S1 is None or not (mt[0] <= t1 <= mt[-1]):
             continue
         kk = np.searchsorted(mt, t1)
-        a0 = max(0, kk - WIN)
+        a0 = max(0, kk - CLOCK_WINDOW)
         if kk - a0 < 3:
             continue
-        off = fitp(mt[a0:kk], mo[a0:kk], t1)
+        off = fit_predict(mt[a0:kk], mo[a0:kk], t1, min_samples=3)
         if np.isfinite(off):
             tofs.append(S1 - (t1 - off))
     if len(tofs) < 20:
@@ -205,9 +166,9 @@ def extract(path):
     t = t[np.abs(t - med) < 3 * mad]
     tof1 = float(np.median(t)) * CNT_M
 
-    # --- TDoA (uwb_position 재사용)
+    # --- TDoA (position 재사용)
     tx2, sync2, tags2 = parse(path)
-    models, _ = build_models(tx2, sync2, WIN)
+    models, _ = build_models(tx2, sync2, CLOCK_WINDOW)
     # 비트 오류로 MAC 이 깨진 프레임이 섞일 수 있다.
     # 가장 많이 잡힌 태그를 고른다.
     mac = max(tags2, key=lambda m: sum(len(v) for v in tags2[m].values()))
@@ -217,7 +178,7 @@ def extract(path):
     tdoa = []
     for n in NAMES[1:]:
         sh = max(range(-8, 9),
-                 key=lambda c: sum(1 for g in g0 if g + c * 256 in G[n])) * 256
+                 key=lambda c: sum(1 for g in g0 if g + c * SEQ_WRAP in G[n])) * SEQ_WRAP
         v = []
         for g, r1 in g0.items():
             ri = G[n].get(g + sh)
@@ -234,20 +195,13 @@ def extract(path):
     return {'tof1': tof1, 'tdoa': np.array(tdoa), 'n': len(t)}
 
 
+# 좌표 계산과 실측점 보정
+
 def solve(tof1, tdoa, K, DELTA, gn=8):
+    """보정값을 적용해 마스터까지의 거리와 태그 좌표를 계산한다."""
     d1 = (tof1 - K) / 2.0
     r = np.concatenate([[d1], d1 + tdoa + DELTA])
-    b = A2[1:] - A2[0] - r[1:] ** 2 + r[0] ** 2
-    p = MP @ b
-    for _ in range(gn):                       # Gauss-Newton 다듬기
-        v = p - A
-        dd = np.linalg.norm(v, axis=1)
-        J = v / dd[:, None]
-        try:
-            p = p - np.linalg.lstsq(J, dd - r, rcond=None)[0]
-        except np.linalg.LinAlgError:
-            break
-    return p, d1
+    return estimate_xy(r, iterations=gn), d1
 
 
 def main():
@@ -325,8 +279,9 @@ def main():
     print('TDoA ' + '  '.join(f'{n} {v:+.4f}'
                               for n, v in zip(NAMES[1:], e['tdoa'])))
     print(f'\n좌표  ({p[0]:+.4f}, {p[1]:+.4f}) m')
-    print(f'      RX1 로부터 {np.linalg.norm(p):.3f} m, '
-          f'방위 {np.degrees(np.arctan2(p[1], p[0])):+.1f}°')
+    offset = p - A[0]
+    print(f'      {MASTER} 로부터 {np.linalg.norm(offset):.3f} m, '
+          f'방위 {np.degrees(np.arctan2(offset[1], offset[0])):+.1f}°')
     if args.true:
         t = np.array([float(v) for v in args.true.split(',')])
         print(f'참값  ({t[0]:+.4f}, {t[1]:+.4f}) m   '

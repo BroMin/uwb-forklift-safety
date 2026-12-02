@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-uwb_web.py — 실시간 좌표 웹 뷰어
+web.py — 실시간 좌표 웹 뷰어
 
-uwb_realtime.py 가 쓰는 CSV 를 뒤에서 따라 읽어 브라우저에 그린다.
-실시간 스크립트를 건드리지 않으므로 검증된 버전을 그대로 쓸 수 있다.
+realtime.py가 추가하는 CSV 행을 읽어 브라우저에서 궤적과 통계를 표시한다.
+앵커 배치와 기준 앵커는 run.config에서 읽는다.
 
 사용법
-    터미널 1:  python3 ~/uwb_realtime.py --k -0.784 --delta -0.304
-    터미널 2:  python3 ~/uwb_web.py
+    터미널 1:  python3 host/realtime.py --k -0.784 --delta -0.304
+    터미널 2:  python3 host/web.py
     브라우저:  http://<라즈베리파이>:8000
 
-    python3 ~/uwb_web.py --csv ~/uwb_logs/fix_xxx.csv    # 특정 파일
-    python3 ~/uwb_web.py --port 9000 --true 1.0,0        # 참값 표시
+    python3 host/web.py --csv ~/uwb_logs/fix_xxx.csv
+    python3 host/web.py --port 9000 --true 1.0,0
 """
 
 import argparse
@@ -23,14 +23,14 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ANCHORS = {
-    'RX1': (0.00, 0.00),
-    'RX2': (0.00, -0.45),
-    'RX3': (-0.50, -0.45),
-    'RX4': (-0.50, 0.00),
-}
-MASTER = 'RX1'
-LIMIT_M = 30.0                  # 이보다 먼 좌표는 표시하지 않음
+if __package__:
+    from .common.config import load_run_config
+else:
+    from common.config import load_run_config
+
+# CSV 추적과 표시 상태
+
+LIMIT_M = 30.0                  # 화면에 사용할 좌표의 축별 한계 [m]
 
 STATE = {
     'pts': deque(maxlen=1200),      # (t, x, y, d1, rsl)
@@ -45,13 +45,14 @@ STATE = {
 
 
 def newest_csv():
+    """수정 시각이 가장 최근인 측위 CSV를 찾는다."""
     g = sorted(glob.glob(os.path.expanduser('~/uwb_logs/fix_*.csv')),
                key=os.path.getmtime)
     return g[-1] if g else None
 
 
 def tail(path):
-    """CSV 를 뒤에서 따라 읽는다. 파일이 새로 생기면 그쪽으로 옮겨간다."""
+    """좌표 행을 이어서 읽고 파일 끝에 도달하면 새 로그를 확인한다."""
     cur = path
     f = None
     hdr = None
@@ -102,6 +103,8 @@ def tail(path):
             STATE['rows'] += 1
 
 
+# 브라우저 표시
+
 PAGE = """<!doctype html><meta charset=utf-8>
 <title>UWB live</title>
 <style>
@@ -121,7 +124,8 @@ b{font-weight:500;color:#fff}
   </div>
 </div>
 <script>
-const A=ANCHORS_JSON, TRUE=TRUE_JSON;
+const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
+const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');
 const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const info=document.getElementById('info');
@@ -194,16 +198,15 @@ function drawTs(){
   if(rec.length<2)return;
   const so=rec.map(p=>p[3]).sort((a,b)=>a-b);
   let lo=so[Math.floor(so.length*0.02)],hi=so[Math.floor(so.length*0.98)];
-  if(TRUE){const r=Math.hypot(TRUE[0],TRUE[1]);lo=Math.min(lo,r);hi=Math.max(hi,r);}
+  if(trueRange!==null){lo=Math.min(lo,trueRange);hi=Math.max(hi,trueRange);}
   const m=Math.max(0.05,(hi-lo)*0.15);lo-=m;hi+=m;
   const X=i=>20+i/(rec.length-1)*(ts.width-30);
   const Y=v=>ts.height-18-(v-lo)/(hi-lo)*(ts.height-32);
   tc.strokeStyle='#2e2e26';tc.lineWidth=1;
   tc.beginPath();tc.moveTo(20,Y(lo));tc.lineTo(ts.width-10,Y(lo));tc.stroke();
-  if(TRUE){
-    const r=Math.hypot(TRUE[0],TRUE[1]);
+  if(trueRange!==null){
     tc.strokeStyle='#E24B4A';tc.setLineDash([4,4]);
-    tc.beginPath();tc.moveTo(20,Y(r));tc.lineTo(ts.width-10,Y(r));tc.stroke();
+    tc.beginPath();tc.moveTo(20,Y(trueRange));tc.lineTo(ts.width-10,Y(trueRange));tc.stroke();
     tc.setLineDash([]);
   }
   tc.strokeStyle='#85B7EB';tc.lineWidth=1.5;tc.beginPath();
@@ -255,6 +258,8 @@ tick();
 </script>"""
 
 
+# HTTP 응답과 실행
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -277,7 +282,8 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         page = (PAGE
-                .replace('ANCHORS_JSON', json.dumps(ANCHORS))
+                .replace('ANCHORS_JSON', json.dumps(self.server.uwb_config.anchor_positions_m))
+                .replace('MASTER_JSON', json.dumps(self.server.uwb_config.master))
                 .replace('TRUE_JSON', json.dumps(STATE['true']))
                 .replace('SPAN_JSON', json.dumps(STATE['span']))
                 .replace('TRAIL_JSON', json.dumps(STATE['trail'])))
@@ -300,13 +306,18 @@ def main():
                     help='화면에 남길 최근 좌표 개수 (기본 400). 시연은 10~20')
     args = ap.parse_args()
 
+    try:
+        config = load_run_config()
+    except (OSError, ValueError) as error:
+        ap.exit(1, f'run.config 읽기 실패 ({error})\n')
+
     STATE['span'] = args.span
     STATE['trail'] = max(1, args.trail)
     if args.true:
         STATE['true'] = [float(v) for v in args.true.split(',')]
 
     path = os.path.expanduser(args.csv) if args.csv else newest_csv()
-    print(f'CSV  {path or "(대기 — uwb_realtime.py 를 먼저 실행하세요)"}')
+    print(f'CSV  {path or "(대기 — realtime.py 를 먼저 실행하세요)"}')
     threading.Thread(target=tail, args=(path,), daemon=True).start()
 
     print(f'브라우저에서 열기')
@@ -314,7 +325,9 @@ def main():
     print(f'  예) http://192.168.50.43:{args.port}')
     print('Ctrl+C 로 종료')
     try:
-        ThreadingHTTPServer(('0.0.0.0', args.port), H).serve_forever()
+        with ThreadingHTTPServer(('0.0.0.0', args.port), H) as server:
+            server.uwb_config = config
+            server.serve_forever()
     except KeyboardInterrupt:
         print('\n종료')
 

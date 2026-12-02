@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-uwb_range.py — 방식 B 거리 측정 (B2/B3 검증용)
+range.py — 방식 B 거리 측정 (B2/B3 검증용)
 
 태그가 보고한 t1(자기 송신 시각), t4(동기 수신 시각)로 태그 시계를
-마스터(RX1) 시계에 묶어 절대 거리를 낸다. 앵커 좌표가 필요 없다.
+설정된 마스터 시계에 맞춰 거리를 계산한다. 앵커 좌표는 사용하지 않는다.
 
     offset_tag = t4 − T                     T = TXTS (마스터 송신 시각)
     t1'        = t1 − offset_tag(t1)        태그 송신 시각을 마스터 시계로
@@ -19,9 +19,9 @@ k(태그 송수신 안테나 지연 차)는 미지수다. 한 지점에서 역�
     ToF_1(B) = 2·d_B + k     →  빼면 k 소거, 기울기가 2 면 원리 확인
 
 사용법
-    python3 uwb_range.py <log>                    # ToF 만 출력 (k 미지)
-    python3 uwb_range.py <log> --true 1.32        # 참값 주면 k 역산
-    python3 uwb_range.py <logA> --true 1.0 \
+    python3 -m host.analysis.range <log>                    # ToF 만 출력 (k 미지)
+    python3 -m host.analysis.range <log> --true 1.32        # 참값 주면 k 역산
+    python3 -m host.analysis.range <logA> --true 1.0 \
             --pair <logB> --true2 2.0             # 두 지점 → k 와 기울기 검증
 """
 
@@ -32,20 +32,17 @@ from collections import defaultdict, deque
 
 import numpy as np
 
-C = 299_792_458.0
-U = 15.65e-12
-WRAP = 2 ** 40
-CNT_M = U * C
+from ..common.constants import (
+    C, CLOCK_WINDOW, CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
+)
+from ..common.positioning import fit_predict
+from ..common.config import load_run_config
+from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 
 DEBUG = False
-MASTER = 'RX1'
-SYNC_MAC = 0x0001
+MASTER = load_run_config().master
 
-# 태그 프레임 인덱스
-I_SEQ, I_MAC, I_PSEQ = 2, 7, 9
-I_T1, I_SSEQ, I_T4 = 10, 15, 16
-
-WIN = 10                       # 시계 모델 창
+# 앵커 이름이 붙은 보고 형식
 
 LINE_RE = re.compile(
     r'\[(?P<rx>RX\d)\]\s+JS[0-9A-Fa-f]{4}'
@@ -57,74 +54,12 @@ TXTS_RE = re.compile(
 )
 
 
-def unwrapper():
-    """40비트 unwrap. 부호 있는 차분이라 순서가 뒤바뀌어도 안전."""
-    st = {'prev': None, 'acc': 0}
-
-    def f(v):
-        if st['prev'] is None:
-            st['acc'] = v
-        else:
-            d = (v - st['prev']) % WRAP
-            if d > WRAP // 2:
-                d -= WRAP
-            st['acc'] += d
-        st['prev'] = v
-        return st['acc']
-
-    return f
-
-
-def unwrap_seq(seqs):
-    """8비트 SeqNum 열을 단조 인덱스로 편다.
-
-    seq 는 256 마다 순환하므로 그대로 짝을 맞추면 다른 바퀴에 물린다.
-    앵커 짝맞춤에서 이미 겪은 함정이므로 태그 쪽도 동일하게 처리한다.
-    """
-    out = []
-    w = 0
-    prev = None
-    for x in seqs:
-        if prev is not None:
-            if x < prev - 128:
-                w += 256
-            elif x > prev + 128:
-                w -= 256
-        prev = x
-        out.append(w + x)
-    return out
-
-
-def be5(a):
-    """5바이트 MSB first → 정수."""
-    v = 0
-    for b in a:
-        v = (v << 8) | b
-    return v
-
-
-def fit_predict(xs, ys, x):
-    """직전 WIN개로 1차 회귀 후 x 에서 예측. 중심화로 소거오차 방지."""
-    n = len(xs)
-    if n < 3:
-        return np.nan
-    x0, y0 = xs[0], ys[0]
-    a = np.fromiter((v - x0 for v in xs), float, n)
-    b = np.fromiter((v - y0 for v in ys), float, n)
-    sa = a.sum()
-    d = n * (a @ a) - sa * sa
-    if d == 0:
-        return np.nan
-    k = (n * (a @ b) - sa * b.sum()) / d
-    return y0 + k * (x - x0) + (b.sum() - k * sa) / n
-
-
 def parse(path):
-    """로그에서 필요한 것을 모두 뽑는다. seq 는 전부 단조 인덱스로 편다.
+    """송수신 시각과 태그 보고를 읽고 8비트 시퀀스의 순환을 푼다.
 
     반환
       tx    : {g_tx: T}                        마스터 송신 시각
-      blink : {g_blink: S1}                    RX1 의 태그 blink 수신 시각
+      blink : {g_blink: S1}                    마스터의 태그 Blink 수신 시각
       rep   : [(g_blink, t1, g_sync, t4)]      태그 보고 (도착 순)
     """
     tx_raw, rep_raw, bl_raw = [], [], []
@@ -168,8 +103,8 @@ def parse(path):
                 continue                       # 거리 계산엔 마스터만 필요
 
             bl_raw.append((ts, a[I_SEQ]))
-            t1 = be5(a[I_T1:I_T1 + 5])
-            t4 = be5(a[I_T4:I_T4 + 5])
+            t1 = read_timestamp(a[I_T1:I_T1 + 5])
+            t4 = read_timestamp(a[I_T4:I_T4 + 5])
             if t1 == 0 or t4 == 0:
                 rep_raw.append(None)
                 continue
@@ -184,14 +119,14 @@ def parse(path):
             rep_raw.append((v1, a[I_SSEQ], v4, a[I_PSEQ]))
 
     # seq → 단조 인덱스
-    g_tx = unwrap_seq([s for _, s in tx_raw])
+    g_tx = unwrap_packet_sequence(s for _, s in tx_raw)
     tx = {g: t for g, (t, _) in zip(g_tx, tx_raw)}
 
-    g_bl = unwrap_seq([s for _, s in bl_raw])
+    g_bl = unwrap_packet_sequence(s for _, s in bl_raw)
     blink = {g: t for g, (t, _) in zip(g_bl, bl_raw)}
 
     ss = [r[1] for r in rep_raw if r is not None]
-    g_ss = unwrap_seq(ss)
+    g_ss = unwrap_packet_sequence(ss)
     rep = []
     k = 0
     for g, r in zip(g_bl, rep_raw):
@@ -207,6 +142,8 @@ def parse(path):
     return tx, blink, rep
 
 
+# 태그 시계 보정과 거리 산출
+
 def build_tag_model(tx, rep):
     """태그 sync 인덱스와 마스터 TXTS 인덱스의 바퀴 차이를 맞춘다.
 
@@ -221,8 +158,8 @@ def build_tag_model(tx, rep):
     """
     cands = []
     span = max(1, len(tx))
-    for c in range(-(span // 256 + 4), span // 256 + 5):
-        sh = c * 256
+    for c in range(-(span // SEQ_WRAP + 4), span // SEQ_WRAP + 5):
+        sh = c * SEQ_WRAP
         pts = [(t4, t4 - tx[gs + sh]) for _, _, gs, t4, _ in rep if gs + sh in tx]
         if len(pts) < 30:
             continue
@@ -285,9 +222,9 @@ def analyze(path, true_d=None, label=''):
     # 전체 회귀는 로그 중간의 불연속 하나에 망가진다.
     # 실제 계산과 같은 국소 창의 기울기 중앙값을 쓴다.
     sl = []
-    for a in range(0, len(mt) - WIN, max(1, len(mt) // 200)):
-        x = np.array(mt[a:a + WIN], float)
-        y = np.array(mo[a:a + WIN], float)
+    for a in range(0, len(mt) - CLOCK_WINDOW, max(1, len(mt) // 200)):
+        x = np.array(mt[a:a + CLOCK_WINDOW], float)
+        y = np.array(mo[a:a + CLOCK_WINDOW], float)
         if x[-1] - x[0] > 0:
             sl.append(np.polyfit(x, y, 1)[0])
     ppm = float(np.median(sl)) * 1e6 if sl else float('nan')
@@ -306,9 +243,9 @@ def analyze(path, true_d=None, label=''):
     dbg = []
     for gb, t1, gs_, t4, pseq in rep:
         # 태그가 보고한 pseq 로 어느 blink 인지 특정한다.
-        # g % 256 == seq 이므로 gb 이하에서 pseq 와 맞는 g 를 찾는다.
+        # g % SEQ_WRAP == seq 이므로 gb 이하에서 pseq 와 맞는 g 를 찾는다.
         # "무조건 gb−1" 로 가정하면 태그가 송신을 건너뛴 회차에서 어긋난다.
-        gp = gb - ((gb - pseq) % 256)
+        gp = gb - ((gb - pseq) % SEQ_WRAP)
         if gp != gb - 1:
             n_off += 1
         S1 = blink.get(gp)
@@ -318,10 +255,10 @@ def analyze(path, true_d=None, label=''):
         if not (mt[0] <= t1 <= mt[-1]):
             continue                       # 모델 유효 구간 밖
         k = np.searchsorted(mt, t1)
-        a = max(0, k - WIN)
+        a = max(0, k - CLOCK_WINDOW)
         if k - a < 3:
             continue
-        off = fit_predict(mt[a:k], mo[a:k], t1)
+        off = fit_predict(mt[a:k], mo[a:k], t1, min_samples=3)
         if not np.isfinite(off):
             continue
         v = S1 - (t1 - off)
@@ -369,6 +306,8 @@ def analyze(path, true_d=None, label=''):
 
     return {'tof': med, 'std': t.std(), 'n': len(t), 'true': true_d}
 
+
+# 참값 거리와 비교
 
 def multi(specs):
     """여러 지점을 회귀로 처리한다. 두 점보다 자 측정 오차에 강하다."""
@@ -419,7 +358,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('log', nargs='?')
     ap.add_argument('--true', type=float, default=None,
-                    help='RX1↔태그 실측 거리 (m)')
+                    help=f'{MASTER}↔태그 실측 거리 (m)')
     ap.add_argument('--pair', help='두 번째 지점 로그')
     ap.add_argument('--true2', type=float, default=None)
     ap.add_argument('--debug', action='store_true')

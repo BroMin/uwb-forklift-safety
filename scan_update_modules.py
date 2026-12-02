@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
 import re
 import sys
 from time import monotonic, sleep
+from unicodedata import category, east_asian_width
 
+from host.common.constants import BAUD
+from host.common.serial import (
+    SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
+)
 
-BAUD = 230400
 TAG_MAC = 0x0002
 IDLE_APPS = ("NONE", "IDLE")
 MODE_CHOICES = {
@@ -23,6 +27,12 @@ MODE_CHOICES = {
     "2": ("LISTENER", True),
     "3": ("SIMPLETX", None),
     "4": ("NONE", None),
+}
+REGISTERED_MODES = {
+    "LISTENER": MODE_CHOICES["1"],
+    "SYNC_MASTER": MODE_CHOICES["2"],
+    "SIMPLETX": MODE_CHOICES["3"],
+    "NONE": MODE_CHOICES["4"],
 }
 STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"Info":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
@@ -69,6 +79,12 @@ class SerialReader:
             self.traffic.malformed += 1
 
     def process_line(self, line):
+        if match := STATUS.search(line):
+            # After reopening CDC, a partial report can precede the next STAT header.
+            self.status_length = int(match[1], 16)
+            self.status_payload = b""
+            self.process_status_payload(line[match.end():])
+            return
         if match := LSTN.search(line):
             # The listener includes the final CRLF in its advertised length.
             payload_length = len(line) - match.start("payload") + 1
@@ -97,10 +113,9 @@ class SerialReader:
             self.traffic.malformed += 1
             return
 
-        if match := STATUS.search(line):
-            self.status_length = int(match[1], 16)
-            self.status_payload = b""
-            line = line[match.end():]
+        self.process_status_payload(line)
+
+    def process_status_payload(self, line):
         if not self.status_length:
             return
 
@@ -133,14 +148,7 @@ class SerialReader:
 
 @contextmanager
 def open_reader(serial, port, args):
-    with closing(serial.Serial(
-        baudrate=args.baud, timeout=0.05, write_timeout=args.timeout,
-        exclusive=True if os.name == "posix" else None,
-    )) as connection:
-        connection.dtr = False
-        connection.rts = False
-        connection.port = port
-        connection.open()
+    with closing(open_serial_port(serial, port, baudrate=args.baud, timeout=0.05, write_timeout=args.timeout)) as connection:
         yield SerialReader(connection)
 
 
@@ -155,11 +163,27 @@ class Result:
     problem: str = ""
 
 
-def probe(serial, port, serial_number, args):
-    result = Result(port, serial_number)
+def query_with_retry(reader, command, response, timeout):
+    deadline = monotonic() + timeout
+    if reader.query(command, response, timeout / 2):
+        return True
+    remaining = deadline - monotonic()
+    return remaining > 0 and reader.query(command, response, remaining)
+
+
+def probe(serial, result, args):
     try:
-        with open_reader(serial, port, args) as reader:
-            if not reader.query(b"STAT", "info", args.timeout):
+        with open_reader(serial, result.port, args) as reader:
+            received = query_with_retry(reader, b"STAT", "info", args.timeout)
+            reader.traffic = result.traffic
+            observation_end = monotonic() + args.seconds
+            if not received and args.seconds > 0:
+                # Continue accepting STAT while the device drains its UWB output.
+                reader.send(b"STAT")
+                while reader.info is None and monotonic() < observation_end:
+                    reader.read()
+
+            if reader.info is None:
                 result.problem = "유효한 STAT 응답 없음"
             else:
                 result.device = reader.info["Device"]
@@ -168,22 +192,20 @@ def probe(serial, port, serial_number, args):
                     return result
                 result.app = reader.app
                 if result.app == "LISTENER":
-                    reader.query(b"SYNCM", "sync_master", args.timeout)
-                    result.sync_master = reader.sync_master
+                    state = reader.info.get("Sync Master")
+                    if isinstance(state, bool):
+                        result.sync_master = state
+                    elif not query_with_retry(reader, b"SYNCM", "sync_master", args.timeout):
+                        if monotonic() < observation_end:
+                            reader.send(b"SYNCM")
 
-            reader.traffic = result.traffic
-            started = monotonic()
-            while monotonic() - started < args.seconds:
+            while monotonic() < observation_end:
                 reader.read()
+            if result.app == "LISTENER" and result.sync_master is None:
+                result.sync_master = reader.sync_master
     except (serial.SerialException, OSError) as error:
         result.problem = f"시리얼 연결/입출력 오류 ({error})"
     return result
-
-
-def is_candidate(port):
-    description = f"{port.manufacturer} {port.product} {port.description}".lower()
-    # SEGGER J-Link VCOM and clearly named DWM3001 serial interfaces.
-    return port.vid == 0x1366 or any(name in description for name in ("j-link", "dwm3001"))
 
 
 def mode_label(app, sync_master=None):
@@ -208,15 +230,37 @@ def is_operating(result, tag_observed):
     return result.app == "SIMPLETX" and tag_observed
 
 
-def print_result(index, result, tag_observed):
-    serial_number = f" (USB S/N {result.serial_number})" if result.serial_number else ""
+def result_fields(index, result, tag_observed, use_color, *, codes=()):
     mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
-    operating = is_operating(result, tag_observed)
-    status = "정상 작동 중" if operating else "작동 미확인"
-    if sys.stdout.isatty():
-        color = 32 if operating else 31
-        status = f"\x1b[{color}m{status}\x1b[0m"
-    print(f"[{index}] {result.port}{serial_number} | {mode} | {status}")
+    if not result.app or result.problem:
+        status, color = "통신 미확인", 31
+    elif result.app in IDLE_APPS:
+        status, color = "통신 정상", 32
+    elif is_operating(result, tag_observed):
+        status, color = "정상 작동 중", 32
+    else:
+        status, color = "통신 정상 · UWB 미확인", 33
+    status = color_text(status, color, use_color)
+    number = j20_serial_number(result.serial_number) or result.serial_number or "N/A"
+    fields = [f"[{index}]:", format_module_codes(codes, use_color),
+              f"S/N: {number}", result.port or "N/A", mode, status]
+    if not result.port and result.problem:
+        fields.append(result.problem)
+    return fields
+
+
+def format_module_codes(codes, use_color):
+    return ", ".join(f"{color_text(group, 94, use_color)}-{role}" for group, role in codes) or "N/A"
+
+
+def color_text(value, color, enabled):
+    return f"\x1b[{color}m{value}\x1b[0m" if enabled else value
+
+
+def terminal_width(value):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", value)
+    return sum(2 if east_asian_width(char) in ("F", "W") else 1
+               for char in plain if category(char) not in ("Mn", "Me", "Cf"))
 
 
 class ModeChangeError(Exception):
@@ -276,7 +320,7 @@ def set_mode(serial, module, mode, args):
                     raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
 
 
-def prompt_choice(prompt, choices, *, invalid_message="목록에 있는 번호를 입력하세요."):
+def prompt_choice(prompt, choices, *, multiple=False, invalid_message="목록에 있는 번호를 입력하세요."):
     while True:
         try:
             answer = input(prompt).strip().lower()
@@ -287,16 +331,20 @@ def prompt_choice(prompt, choices, *, invalid_message="목록에 있는 번호�
             return ""
         if answer in choices:
             return answer
+        if multiple:
+            numbers = dict.fromkeys(value.strip() for value in answer.split(","))
+            if all(number.isdecimal() and number in choices for number in numbers):
+                return ",".join(numbers)
         print(invalid_message)
 
 
 def observe_tag_blinks(serial, list_ports, results, args, target_port):
-    current_serials = {port.device: port.serial_number for port in list_ports.comports()}
+    current_serials = {port.device: port.serial_number or "" for port in list_ports.comports() if is_j20(port)}
     observed = False
     for anchor in results:
         if anchor.port == target_port or anchor.app != "LISTENER" or anchor.problem:
             continue
-        if anchor.serial_number and current_serials.get(anchor.port) != anchor.serial_number:
+        if current_serials.get(anchor.port) != anchor.serial_number:
             continue
         try:
             with open_reader(serial, anchor.port, args) as reader:
@@ -312,66 +360,104 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
     return None, observed
 
 
-def configure_modules(serial, list_ports, results, args, *, redraw=None):
+def configure_modules(serial, list_ports, results, args, *, registered_modes=None, redraw=None, report=print):
     modules = {str(i): result for i, result in enumerate(results, 1)}
     if not modules:
-        print("선택할 모듈이 없습니다.")
+        report("<J20> 목록에 선택할 포트가 없습니다.")
         return 1
-    target = prompt_choice("\n장치 번호 또는 all (응답 장치 전체, Enter로 돌아가기) > ", [*modules, "all"])
+    target = prompt_choice(
+        "\n<J20> 목록 번호 또는 all (예시 1, 2, 3 / Enter로 돌아가기) > ",
+        [*modules, "all"], multiple=True,
+        invalid_message="<J20> 목록 번호를 쉼표로 구분해 입력하거나 all을 입력하세요.",
+    )
     if not target:
         return None
+    failed = False
     if target == "all":
         selected = [(index, result) for index, result in modules.items() if result.app and not result.problem]
         if not selected:
-            print("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
+            report("all로 전환할 응답 장치가 없습니다. 개별 번호를 선택하면 응답을 다시 확인합니다.")
             return 1
     else:
-        selected = [(target, modules[target])]
+        selected = []
+        for index in target.split(","):
+            module = modules[index]
+            if module.port:
+                selected.append((index, module))
+            else:
+                report(f"[{index}] 제어할 시리얼 포트가 없습니다.")
+                failed = True
+        if not selected:
+            return 1
 
     if redraw is not None:
         redraw()
-        selection = "응답 장치 전체" if target == "all" else f"[{target}] {modules[target].port}"
+        selection = "응답 장치 전체" if target == "all" else ", ".join(
+            f"[{index}] {module.port}" for index, module in selected
+        )
         print(f"\n전환 대상 {selection}")
     for index, mode in MODE_CHOICES.items():
         print(f"  {index}. {mode_label(*mode)}")
-    choice = prompt_choice("모드 번호 [1~4] (Enter로 돌아가기) > ", MODE_CHOICES)
+    print("  5. 일련번호표에 등록된 모드 적용")
+    choice = prompt_choice("모드 번호 [1~5] (Enter로 돌아가기) > ", (*MODE_CHOICES, "5"))
     if not choice:
         return None
 
-    mode = MODE_CHOICES[choice]
+    use_registered = choice == "5"
+    if use_registered:
+        modes = registered_modes or {}
+        plans = []
+        for index, module in selected:
+            mode = modes.get(j20_serial_number(module.serial_number))
+            if mode is None:
+                report(f"[{index}] {module.port} | 적용 가능한 등록 MODE 없음")
+            else:
+                plans.append((index, module, mode))
+        if not plans:
+            return 1
+        progress = "일련번호표에 등록된 모드 적용 중..."
+    else:
+        mode = MODE_CHOICES[choice]
+        plans = [(index, module, mode) for index, module in selected]
+        progress = f"{mode_label(*mode)}로 변경 중..."
+
     if redraw is not None:
         redraw()
-        print(f"\n{mode_label(*mode)}로 변경 중...", flush=True)
+        print(f"\n{progress}", flush=True)
     # The RF address is shared by all project tags. Only use new Blink reports as
     # a fallback after starting one board when the initial scan saw no other tag.
-    can_check_blinks = len(selected) == 1 and not any(
+    can_check_blinks = len(plans) == 1 and not any(
         result.app == "SIMPLETX" or result.traffic.rx[TAG_MAC] for result in results
     )
-    failed = False
-    for index, module in selected:
+    for index, module, mode in plans:
         label = f"[{index}] {module.port}"
         try:
-            if module.serial_number and not any(
-                port.device == module.port and port.serial_number == module.serial_number
-                for port in list_ports.comports()
+            current_ports = [port for port in list_ports.comports() if is_j20(port)]
+            if not any(
+                port.device == module.port and (port.serial_number or "") == module.serial_number
+                for port in current_ports
             ):
-                raise ModeChangeError("USB 일련번호가 변경됐거나 장치가 분리됐습니다.")
+                raise ModeChangeError("J20 포트나 USB 일련번호가 변경됐습니다. 다시 스캔하세요.")
+            if use_registered:
+                number = j20_serial_number(module.serial_number)
+                if sum(j20_serial_number(port.serial_number) == number for port in current_ports) != 1:
+                    raise ModeChangeError("같은 J20 일련번호의 포트가 여러 개 감지됐습니다.")
             set_mode(serial, module, mode, args)
         except SimpleTxStatusTimeout as error:
             if can_check_blinks:
                 anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
                 if anchor:
-                    print(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · UART STAT 미확인")
+                    report(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · STAT 미확인")
                     continue
                 rf_status = "앵커에서 새 태그 Blink 2건 미확인" if observed else "관측 가능한 앵커 포트 없음"
-            elif len(selected) != 1:
+            elif len(plans) != 1:
                 rf_status = "여러 모듈 전환으로 태그 송신원 구분 불가"
             else:
                 rf_status = "초기 스캔에 태그 신호 또는 SIMPLETX 장치가 있어 송신원 구분 불가"
-            print(f"{label} | 전환 실패: {error} · {rf_status}")
+            report(f"{label} | 전환 실패: {error} · {rf_status}")
             failed = True
         except (ModeChangeError, serial.SerialException, OSError) as error:
-            print(f"{label} | 전환 실패: {error}")
+            report(f"{label} | 전환 실패: {error}")
             failed = True
     return int(failed)
 
@@ -383,32 +469,204 @@ def positive_seconds(value):
     return seconds
 
 
-def scan_modules(serial, list_ports, args):
+@dataclass
+class Scan:
+    results: list[Result] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    j9_ports: dict[str, str] = field(default_factory=dict)
+    confirmed: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
+    serial_map: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    registered_modes: dict[str, tuple[str, bool | None]] = field(default_factory=dict)
+
+
+def registered_port_codes(serial_map, port_index):
+    matches = defaultdict(lambda: defaultdict(list))
+    for (group, role), numbers in serial_map.items():
+        if number := numbers[port_index]:
+            matches[number][group].append(role)
+    return {number: [(group, roles[0] if len(roles) == 1 else "N/A") for group, roles in groups.items()]
+            for number, groups in matches.items()}
+
+
+def resolve_registered_modes(serial_map, mode_values, warnings):
+    groups_by_number = defaultdict(list)
+    modes_by_number = defaultdict(set)
+    invalid_numbers = set()
+    for (group, role), (_, number) in serial_map.items():
+        if not number:
+            continue
+        groups_by_number[number].append(group)
+        if (group, role) not in mode_values:
+            continue
+        value = mode_values[group, role]
+        name = value.strip().upper() if isinstance(value, str) else ""
+        if name in REGISTERED_MODES:
+            modes_by_number[number].add(name)
+        else:
+            warnings.append(f"{group}-{role}의 MODE 값이 잘못됐습니다 ({value!r}).")
+            invalid_numbers.add(number)
+
+    resolved = {}
+    for number, names in modes_by_number.items():
+        if len(names) > 1:
+            warnings.append(f"J20 {number}에 서로 다른 MODE가 등록됐습니다 ({', '.join(sorted(names))}).")
+            continue
+        groups = groups_by_number[number]
+        if number not in invalid_numbers and len(groups) == len(set(groups)):
+            resolved[number] = REGISTERED_MODES[next(iter(names))]
+    return resolved
+
+
+def unique_connected_serials(port_serials, normalize, label, warnings):
+    ports_by_number = defaultdict(list)
+    for port, serial in port_serials.items():
+        if number := normalize(serial):
+            ports_by_number[number].append(port)
+
+    unique = {}
+    for number, ports in ports_by_number.items():
+        if len(ports) == 1:
+            unique[number] = port_serials[ports[0]]
+        else:
+            warnings.append(f"{label} {number}가 여러 포트에서 감지됐습니다 ({', '.join(ports)}).")
+    return unique
+
+
+def confirmed_modules(serial_map, j9_ports, j20_ports, warnings):
+    connected_j9 = unique_connected_serials(j9_ports, j9_serial_number, "J9", warnings)
+    connected_j20 = unique_connected_serials(j20_ports, j20_serial_number, "J20", warnings)
+    j9_counts = Counter((group, j9) for (group, _), (j9, _) in serial_map.items() if j9)
+    j20_counts = Counter((group, j20) for (group, _), (_, j20) in serial_map.items() if j20)
+    pairs = defaultdict(list)
+    for (group, role), (j9, j20) in serial_map.items():
+        if (j9 in connected_j9 and j20 in connected_j20
+                and j9_counts[group, j9] == 1 and j20_counts[group, j20] == 1):
+            pairs[connected_j9[j9], j20].append((group, role))
+
+    # Identical pairs can have aliases across groups. A port cannot identify two different modules.
+    paired_j9s = Counter(j9 for j9, _ in pairs)
+    paired_j20s = Counter(j20 for _, j20 in pairs)
+    return {(j9, j20): codes for (j9, j20), codes in pairs.items()
+            if paired_j9s[j9] == 1 and paired_j20s[j20] == 1}
+
+
+def probe_rows(serial, rows, args):
+    connected_count = sum(bool(row.port) for row in rows)
+    if not connected_count:
+        return rows
+
+    def inspect(row):
+        return probe(serial, row, args) if row.port else row
+
+    with ThreadPoolExecutor(max_workers=connected_count) as executor:
+        return list(executor.map(inspect, rows))
+
+
+def scan_ports(serial, j9_ports, rows, args):
+    warnings = []
+    serial_map, mode_values = load_serial_map(SERIAL_MAP, warnings)
+    j20_ports = {row.port: row.serial_number for row in rows if row.port}
+    matches = confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
+    registered_modes = resolve_registered_modes(serial_map, mode_values, warnings)
+    return Scan(results=probe_rows(serial, rows, args), warnings=warnings, j9_ports=j9_ports,
+                confirmed=matches, serial_map=serial_map, registered_modes=registered_modes)
+
+
+def detect_ports(list_ports, selected=None):
     available = {port.device: port for port in sorted(list_ports.comports())}
-    ports = list(dict.fromkeys(args.port)) if args.port else [name for name, port in available.items() if is_candidate(port)]
-    if not ports:
-        return []
+    ports = (available[name] for name in dict.fromkeys(selected) if name in available) if selected else available.values()
+    j9_ports = {}
+    j20_ports = {}
+    for port in ports:
+        if is_j20(port):
+            j20_ports[port.device] = port.serial_number or ""
+        elif is_j9(port):
+            j9_ports[port.device] = port.serial_number or ""
+    return j9_ports, j20_ports
 
-    with ThreadPoolExecutor(max_workers=len(ports)) as executor:
-        jobs = [
-            executor.submit(probe, serial, port, getattr(available.get(port), "serial_number", None), args)
-            for port in ports
-        ]
-        return [job.result() for job in jobs]
+
+def scan_modules(serial, list_ports, args):
+    j9_ports, j20_ports = detect_ports(list_ports, args.port)
+    rows = [Result(port, serial_number) for port, serial_number in j20_ports.items()]
+    return scan_ports(serial, j9_ports, rows, args)
 
 
-def print_scan(results, baud):
-    if not results:
-        print("DWM3001CDK 후보 포트가 없습니다. 다른 USB-UART 어댑터는 --port로 지정하세요.")
+def refresh_serial_status(serial, list_ports, scan, args):
+    j9_ports, j20_ports = detect_ports(list_ports)
+    if args.port:
+        j9_ports = {port: j9_ports[port] for port in args.port if port in j9_ports}
+
+    j20_by_serial = defaultdict(list)
+    for port, number in j20_ports.items():
+        if number:
+            j20_by_serial[number].append(port)
+
+    rows = []
+    for previous in scan.results:
+        row = replace(previous, app="", device="", sync_master=None, traffic=Traffic(), problem="")
+        if row.serial_number:
+            candidates = j20_by_serial[row.serial_number]
+        else:
+            candidates = [row.port] if j20_ports.get(row.port) == "" else []
+        if len(candidates) == 1:
+            row.port = candidates[0]
+        else:
+            row.port = ""
+            row.problem = "이전 J20 포트를 확인하지 못함 · 다시 스캔 필요"
+        rows.append(row)
+
+    port_counts = Counter(row.port for row in rows if row.port)
+    for row in rows:
+        if port_counts[row.port] > 1:
+            row.port = ""
+            row.problem = "J20 포트가 여러 행과 일치함 · 다시 스캔 필요"
+    return scan_ports(serial, j9_ports, rows, args)
+
+
+def print_rows(rows):
+    if not rows:
+        print("없음")
         return
+    widths = [max(map(terminal_width, column)) for column in zip(*rows)]
+    for row in rows:
+        aligned = [value + " " * (width - terminal_width(value)) for value, width in zip(row[:-1], widths)]
+        aligned.extend(row[len(aligned):])
+        print(f"{aligned[0]} {' | '.join(aligned[1:])}")
 
-    print(f"{baud} baud | 검사 포트 {', '.join(result.port for result in results)}")
+
+def print_scan(scan):
+    use_color = sys.stdout.isatty()
+    j9_codes = registered_port_codes(scan.serial_map, 0)
+    j20_codes = registered_port_codes(scan.serial_map, 1)
+
+    print("<J9>")
+    print_rows([[f"[{index}]:", format_module_codes(j9_codes.get(j9_serial_number(serial), ()), use_color),
+                 f"S/N: {serial or 'N/A'}", port]
+                for index, (port, serial) in enumerate(scan.j9_ports.items(), 1)])
+
+    results = scan.results
     # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
     tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
         result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
     )
-    for index, result in enumerate(results, 1):
-        print_result(index, result, tag_observed)
+    print("\n<J20>")
+    print_rows([result_fields(index, result, tag_observed, use_color,
+                              codes=j20_codes.get(j20_serial_number(result.serial_number), ()))
+                for index, result in enumerate(results, 1)])
+
+    print("\n<확인된 모듈>")
+    rows = []
+    for index, ((j9, j20), codes) in enumerate(scan.confirmed.items(), 1):
+        names = format_module_codes(codes, use_color)
+        rows.append([f"[{index}]:", names, f"J9-S/N: {j9}", f"J20-S/N: {j20}"])
+    print_rows(rows)
+    print("\n이 목록은 data/id/usb_serial_numbers.json의 등록 정보를 기준으로 표시하며, 실제 보드의 J9·J20 조합과 다를 수 있습니다.")
+
+    if scan.warnings:
+        print()
+        print(color_text("<S/N 충돌 경고>", 31, use_color))
+        for warning in dict.fromkeys(scan.warnings):
+            print(f"  - {warning}")
 
 
 def scan_failed(results):
@@ -435,40 +693,51 @@ def interactive_menu(serial, list_ports, args):
             if can_redraw:
                 print("\x1b[2J\x1b[H", end="")
             print("장치 목록")
-            print_scan(results, args.baud)
+            print_scan(scan)
 
         def rescan():
             print("\n모듈 스캔 중...", flush=True)
             return scan_modules(serial, list_ports, args)
 
-        results = rescan()
+        scan = rescan()
         change_failed = 0
+        change_messages = []
         while True:
             show_results()
+            if change_messages:
+                print("\n" + "\n".join(change_messages))
             print("\n작업 메뉴 · 무엇을 하시겠어요?")
-            print("  1. 모드 변경 (다음 화면에서 장치 번호 선택)")
+            print("  1. 모드 변경 (J20 목록에서 선택)")
             print("  2. 다시 스캔")
             action = prompt_choice(
                 "작업 번호 [1/2] (Enter 또는 q로 종료) > ", ("1", "2"),
-                invalid_message="작업 번호 1 또는 2를 입력하세요. 장치 번호는 모드 변경에서 선택합니다.",
+                invalid_message="작업 번호 1 또는 2를 입력하세요. J20 목록 번호는 모드 변경에서 선택합니다.",
             )
             if not action:
-                return int(change_failed or scan_failed(results))
+                return int(change_failed or scan_failed(scan.results) or bool(scan.warnings))
 
             if action == "1":
-                change_failed = configure_modules(
-                    serial, list_ports, results, args, redraw=show_results if can_redraw else None,
+                messages = []
+                outcome = configure_modules(
+                    serial, list_ports, scan.results, args, registered_modes=scan.registered_modes,
+                    redraw=show_results if can_redraw else None,
+                    report=messages.append,
                 )
-                if change_failed is None:
+                if outcome is None:
                     continue
+                change_failed = outcome
+                change_messages = messages
+                print("\n시리얼 상태 확인 중...", flush=True)
+                scan = refresh_serial_status(serial, list_ports, scan, args)
             else:
                 change_failed = 0
-            results = rescan()
+                change_messages = []
+                scan = rescan()
 
 
 def main():
     parser = argparse.ArgumentParser(description="연결된 DWM3001CDK를 진단하고 실행 모드를 전환합니다.")
-    parser.add_argument("--port", action="append", help="자동 검색 대신 검사할 포트. 여러 번 지정 가능")
+    parser.add_argument("--port", action="append", help="표시할 J9/J20 포트만 지정. 여러 번 지정 가능")
     parser.add_argument("--baud", type=int, default=BAUD, help=f"UART 속도 (기본 {BAUD})")
     parser.add_argument("--seconds", type=positive_seconds, default=3.0, help="UWB 관측 시간 (기본 3초)")
     parser.add_argument("--timeout", type=positive_seconds, default=1.0, help="명령당 응답 대기 시간 (기본 1초)")
@@ -484,9 +753,9 @@ def main():
         parser.exit(2, "pyserial이 필요합니다. python -m pip install pyserial\n")
 
     if args.scan_only:
-        results = scan_modules(serial, list_ports, args)
-        print_scan(results, args.baud)
-        return int(scan_failed(results))
+        scan = scan_modules(serial, list_ports, args)
+        print_scan(scan)
+        return int(scan_failed(scan.results) or bool(scan.warnings))
     try:
         return interactive_menu(serial, list_ports, args)
     except KeyboardInterrupt:

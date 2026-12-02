@@ -340,9 +340,9 @@ if (g_sync_master) {
 
 | 파일 | 용도 |
 |---|---|
-| `uwb_logger.py` | UART 4채널 로그 수집 |
-| `uwb_position.py` | 배치 분석 — 로그 파일 → 좌표 |
-| `uwb_realtime.py` | **실시간 측위** — UART 직결, CSV 저장, 그래프 |
+| `logger.py` | RX1~RX4의 J20 보고를 앵커 이름과 함께 한 파일에 기록 |
+| `analysis/position.py` | 배치 분석 — 로그 파일 → 동기 품질과 좌표 |
+| `realtime.py` | **실시간 측위** — `run.config`에서 선택한 시리얼 포트 수신, CSV 저장, 그래프 |
 | `uwb_sync_analysis.py` | 동기 품질 분석 (외부 비콘 방식용, 참고) |
 | `uwb_benchmark.py` | 연산 부하 측정 |
 | `tsync_offset.py` / `tsync_analysis.py` | CLI TSYNC 검증 (기각된 방식, 근거 보존) |
@@ -418,7 +418,7 @@ if (g_sync_master) {
 | 이상치 (P95 71.6cm) | 원인 미규명 | `rsl` 필터로 개선되는지 확인 |
 | 태그 참값 | "대략 (−1.3, −0.2)" | cm 단위 실측 |
 
-`uwb_realtime.py` 는 **보정 전 원시 dt 를 CSV 에 저장**하므로, δ 가 확정되면
+`realtime.py` 는 **보정 전 원시 dt 를 CSV 에 저장**하므로, δ 가 확정되면
 `--replay` 로 기존 데이터를 전부 재계산할 수 있다.
 
 ### 9-2. 구조적 한계

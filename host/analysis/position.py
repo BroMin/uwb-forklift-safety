@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-uwb_position.py — RX1 마스터 구조에서 태그 (x, y) 추정
+position.py — 저장 로그의 동기 품질과 태그 좌표 분석
 
 구조
-    RX1 (마스터) : 앵커 + 시각 기준. 주기적으로 동기 프레임 송신,
+    RX1 (기본 마스터) : 앵커 + 시각 기준. 주기적으로 동기 프레임 송신,
                    자신의 송신 시각을 UART 로 'TXTS: seq 0x...' 보고
     RX2~4        : 동기 프레임을 받아 자기 시계를 RX1 에 맞춤
     태그         : MAC 0x0002~. 앵커 4대가 수신 → TDoA
@@ -23,9 +23,9 @@ uwb_position.py — RX1 마스터 구조에서 태그 (x, y) 추정
     --range 로 주입한다. TWR 이 붙으면 이 값만 실측으로 바꾸면 된다.
 
 사용법
-    python3 uwb_position.py <log> --range 2.0
-    python3 uwb_position.py <log> --range 2.0 --plot
-    python3 uwb_position.py <log> --check          # 동기 품질만 점검
+    python3 -m host.analysis.position <log> --range 2.0
+    python3 -m host.analysis.position <log> --range 2.0 --plot
+    python3 -m host.analysis.position <log> --check
 """
 
 import argparse
@@ -35,24 +35,17 @@ from collections import defaultdict
 
 import numpy as np
 
-# ---------------------------------------------------------------- 배치 설정
+from ..common.constants import CLOCK_WINDOW, CNT_M, I_MAC, I_SEQ, SEQ_WRAP, SYNC_MAC
+from ..common.positioning import solve_xy as solve_ranges_xy, tof_cnt
+from ..common.config import load_run_config
+from ..common.protocol import unwrapper
 
-C = 299_792_458.0
-U = 15.65e-12
-WRAP = 2 ** 40
-CNT_M = U * C                     # 4.69 mm
+# 앵커 배치와 보고 형식
 
-# 앵커 좌표 (m). 2026.08.28 배치 — 45cm 정사각형, RX1 이 원점.
-#   RX4(-0.45, 0.00)   RX1(0.00, 0.00)
-#   RX3(-0.45,-0.45)   RX2(0.00,-0.45)
-# 태그는 +x 방향(우측)에 위치.
-ANCHORS = {
-    'RX1': (0.00, 0.00),
-    'RX2': (0.00, -0.45),
-    'RX3': (-0.50, -0.45),
-    'RX4': (-0.50, 0.00),
-}
-MASTER = 'RX1'                    # 동기 마스터 = 기준 시계 = TDoA 기준
+CONFIG = load_run_config()
+ANCHORS = CONFIG.anchor_positions_m
+MASTER = CONFIG.master
+SLAVES = CONFIG.slaves
 
 # ⚠️ 안테나 지연 상수 (m). 삼각부등식으로 −64.8 ~ −19.9 cm 범위 확인됨.
 #    참값 역산치 −29.6 cm 를 사용하나 여전히 미검증.
@@ -61,10 +54,6 @@ DELTA = -0.296
 # 태그 안테나 지연 (m). 방식 B 의 왕복 측정에 들어간다.
 #    A 지점 역산 −46.4 cm. 두 지점 검증 미완료.
 K_TAG = -0.464
-
-SYNC_MAC = 0x0001
-I_SEQ, I_MAC, I_PSEQ = 2, 7, 9
-I_T1, I_SSEQ, I_T4 = 10, 15, 16
 
 LINE_RE = re.compile(
     r'\[(?P<rx>RX\d)\]\s+JS[0-9A-Fa-f]{4}'
@@ -76,36 +65,7 @@ TXTS_RE = re.compile(
 )
 
 
-# ---------------------------------------------------------------- 유틸
-
-
-def unwrapper():
-    """40비트 카운터 unwrap.
-
-    차분을 mod 2^40 으로 취하되 2^39 를 넘으면 음수로 되돌린다.
-    로거가 멀티스레드라 동기 프레임과 태그 프레임의 기록 순서가
-    가끔 뒤바뀌는데, 부호 없는 mod 만 쓰면 그때마다 가짜 wrap 이
-    생겨 스케일이 통째로 망가진다. 실제 간격이 ±8.6초 안이면 항상 옳다.
-    """
-    st = {'prev': None, 'acc': 0}
-
-    def f(v):
-        if st['prev'] is None:
-            st['acc'] = v
-        else:
-            d = (v - st['prev']) % WRAP
-            if d > WRAP // 2:
-                d -= WRAP
-            st['acc'] += d
-        st['prev'] = v
-        return st['acc']
-
-    return f
-
-
-def tof_cnt(p, q):
-    """두 점 사이 비행시간 (카운트)."""
-    return float(np.hypot(p[0] - q[0], p[1] - q[1]) / C / U)
+# 패킷 번호 확장과 같은 번호의 시각 보고 짝짓기
 
 
 def unwrap_seq(lst):
@@ -119,12 +79,12 @@ def unwrap_seq(lst):
     prev = None
     w = 0
     for v, s in lst:
-        if prev is not None and s < prev - 128:
+        if prev is not None and s < prev - SEQ_WRAP // 2:
             w += 1
-        elif prev is not None and s > prev + 128:
+        elif prev is not None and s > prev + SEQ_WRAP // 2:
             w -= 1
         prev = s
-        out[w * 256 + s] = v
+        out[w * SEQ_WRAP + s] = v
     return out
 
 
@@ -150,7 +110,7 @@ def match_by_seq(spine, other, look=12):
     return out
 
 
-# ---------------------------------------------------------------- 파싱
+# 앵커 이름이 붙은 원시 로그 읽기
 
 
 def parse(path):
@@ -208,7 +168,7 @@ def parse(path):
     return tx, sync, tag
 
 
-# ---------------------------------------------------------------- 시계 모델
+# 마스터를 기준으로 슬레이브 시계 보정
 
 
 class ClockModel:
@@ -273,21 +233,16 @@ def build_models(tx, sync, win):
     return models, quality
 
 
-# ---------------------------------------------------------------- 좌표
+# 거리차와 지정한 기준거리로 좌표 계산
 
 
 def solve_xy(names, ranges):
-    A = np.array([ANCHORS[n] for n in names], dtype=np.float64)
-    r = np.asarray(ranges, dtype=np.float64)
-    M = 2.0 * (A[1:] - A[0])
-    b = (A[1:] ** 2).sum(1) - (A[0] ** 2).sum() - r[1:] ** 2 + r[0] ** 2
-    sol, *_ = np.linalg.lstsq(M, b, rcond=None)
-    return sol
+    """이번 로그에 사용 가능한 앵커 순서로 좌표를 구한다."""
+    return solve_ranges_xy([ANCHORS[name] for name in names], ranges)
 
 
 def locate(tag_rx, models, r_master, verbose=True):
-    names = [MASTER] + [n for n in ANCHORS
-                        if n != MASTER and n in tag_rx and n in models]
+    names = [MASTER] + [n for n in SLAVES if n in tag_rx and n in models]
     if MASTER not in tag_rx:
         print(f'마스터 {MASTER} 의 태그 수신 없음')
         return None, None
@@ -321,8 +276,8 @@ def locate(tag_rx, models, r_master, verbose=True):
         # 태그 송신 주기(카운트) 추정
         gs = sorted(g0)
         per = (g0[gs[-1]] - g0[gs[0]]) / (gs[-1] - gs[0])
-        c = int(round(med / (256.0 * per)))
-        shift[n] = -c * 256
+        c = int(round(med / (float(SEQ_WRAP) * per)))
+        shift[n] = -c * SEQ_WRAP
         if verbose and c:
             print(f'  [{n}] SeqNum {c:+d}바퀴 어긋남 → 보정')
 
@@ -342,7 +297,7 @@ def locate(tag_rx, models, r_master, verbose=True):
     return np.array(ts), np.array(pts)
 
 
-# ---------------------------------------------------------------- main
+# 명령행 실행
 
 
 def main():
@@ -351,7 +306,7 @@ def main():
     ap.add_argument('--range', type=float, default=None,
                     help=f'{MASTER} 까지의 거리 (m). TWR 대체값')
     ap.add_argument('--tag-mac', type=lambda x: int(x, 0), default=None)
-    ap.add_argument('--window', type=int, default=10)
+    ap.add_argument('--window', type=int, default=CLOCK_WINDOW)
     ap.add_argument('--check', action='store_true', help='동기 품질만 점검')
     ap.add_argument('--plot', action='store_true')
     args = ap.parse_args()

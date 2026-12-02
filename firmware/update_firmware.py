@@ -111,10 +111,11 @@ class FirmwareFile(NamedTuple):
     original: Optional[bytes]
 
 
-def run_command(command, *, cwd=None, capture=False, timeout=None):
+def run_command(command, *, cwd=None, capture=False, timeout=None, quiet=False):
     """외부 도구를 shell 없이 실행하고 실패하면 다음 단계를 중단한다."""
     display = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
-    print(f"$ {display}", flush=True)
+    if not quiet:
+        print(f"$ {display}", flush=True)
     result = subprocess.run(
         command,
         cwd=cwd,
@@ -126,7 +127,7 @@ def run_command(command, *, cwd=None, capture=False, timeout=None):
         timeout=timeout,
         check=False,
     )
-    if capture and result.stdout:
+    if capture and result.stdout and not quiet:
         print(result.stdout.rstrip(), flush=True)
     if result.returncode:
         raise UpdateError(f"외부 도구 실패 (종료 코드 {result.returncode}): {command[0]}")
@@ -142,8 +143,9 @@ def find_tool(*names):
     raise UpdateError(f"실행 파일을 찾을 수 없습니다: {', '.join(names)}")
 
 
-def run_jlink(executable, commands, *, serial=None):
-    """검색은 SWD 접속 없이, 기록은 일련번호를 지정해 실행한다."""
+def run_jlink(executable, commands, *, serial=None, device=None, auto_connect=None,
+              timeout=None, quiet=False):
+    """Commander 명령을 실행하고 지정된 일련번호의 프로브만 선택한다."""
     with tempfile.TemporaryDirectory(prefix="forklift-jlink-") as temporary:
         script = Path(temporary) / "commands.jlink"
         script.write_text("\n".join(commands) + "\n", encoding="utf-8")
@@ -152,13 +154,13 @@ def run_jlink(executable, commands, *, serial=None):
             if not re.fullmatch(r"[0-9]+", serial):
                 raise UpdateError(f"잘못된 J-Link 일련번호: {serial}")
             command += [
-                "-USB", serial, "-Device", DEVICE, "-If", "SWD",
-                "-Speed", "4000", "-AutoConnect", "1",
+                "-USB", serial, "-Device", device or DEVICE, "-If", "SWD", "-Speed", "4000",
             ]
-        else:
-            command += ["-AutoConnect", "0"]
+        if auto_connect is None:
+            auto_connect = serial is not None
+        command += ["-AutoConnect", "1" if auto_connect else "0"]
         command += ["-CommandFile", str(script)]
-        output = run_command(command, capture=True, timeout=180 if serial else 30)
+        output = run_command(command, capture=True, timeout=timeout or (180 if serial else 30), quiet=quiet)
     # 일부 Commander 버전은 명령 오류를 출력하면서도 0을 반환할 수 있다.
     if re.search(
         r"(?im)^\s*(?:J-Link>\s*)?(?:ERROR\s*:|Unknown command|Cannot (?:connect|open|find)|"

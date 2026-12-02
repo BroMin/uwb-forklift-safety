@@ -12,6 +12,7 @@ set(MY_LD_FILE nRF52833.ld)
 set(CMAKE_CUSTOM_C_FLAGS
     "-Werror \
     -DBOARD_CUSTOM \
+    -DUSB_ENABLE \
     -DCONFIG_GPIO_AS_PINRESET"
 )
 
