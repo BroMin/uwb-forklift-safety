@@ -28,6 +28,14 @@
 #include "llhw.h"
 #include <stdio.h>
 #include "qirq.h"
+#ifdef USB_ENABLE
+#include "FreeRTOS.h"
+#include "task.h"
+#include "InterfUsb.h"
+#include "qtime.h"
+#include <stdlib.h>
+#include <string.h>
+#endif
 
 #define CMD_COLUMN_WIDTH      10
 #define CMD_COLUMN_MAX        4
@@ -799,6 +807,164 @@ REG_FN(f_setapp)
     return (CMD_FN_RET_OK);
 }
 
+#ifdef USB_ENABLE
+#define BANDWIDTH_TEST_FRAME_SIZE 512
+#define BANDWIDTH_TEST_TIMEOUT_MS 2000
+#define BANDWIDTH_TEST_MAX_SECONDS 30
+
+enum bandwidth_test_kind
+{
+    BANDWIDTH_TEST_START = 1,
+    BANDWIDTH_TEST_DATA,
+    BANDWIDTH_TEST_END,
+};
+
+/* Both transports send the same fixed-size, little-endian records. */
+static uint8_t bandwidth_test_frame[BANDWIDTH_TEST_FRAME_SIZE];
+
+static void bandwidth_test_put_u32(unsigned int offset, uint32_t value)
+{
+    for (unsigned int i = 0; i < 4; i++)
+    {
+        bandwidth_test_frame[offset + i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static void bandwidth_test_record(enum bandwidth_test_kind kind, uint32_t value, uint32_t detail, uint32_t busy)
+{
+    bandwidth_test_put_u32(8, kind);
+    bandwidth_test_put_u32(12, value);
+    bandwidth_test_put_u32(16, detail);
+    bandwidth_test_put_u32(20, busy);
+}
+
+static uint32_t bandwidth_test_ticks(void)
+{
+    return (uint32_t)qtime_get_uptime_ticks();
+}
+
+static uint32_t bandwidth_test_ms(uint32_t started)
+{
+    return (bandwidth_test_ticks() - started) * 1000U / configTICK_RATE_HZ;
+}
+
+static bool bandwidth_test_send_control(bool uart)
+{
+    uint32_t started = bandwidth_test_ticks();
+    do
+    {
+        if (bandwidth_test_queue(bandwidth_test_frame, sizeof(bandwidth_test_frame), uart))
+        {
+            return true;
+        }
+        qtime_msleep_yield(1);
+    } while (bandwidth_test_ms(started) < BANDWIDTH_TEST_TIMEOUT_MS);
+    return false;
+}
+
+static bool bandwidth_test_wait_idle(bool uart)
+{
+    uint32_t started = bandwidth_test_ticks();
+    while (!bandwidth_test_tx_idle(uart))
+    {
+        if (bandwidth_test_ms(started) >= BANDWIDTH_TEST_TIMEOUT_MS)
+        {
+            return false;
+        }
+        qtime_msleep_yield(1);
+    }
+    return true;
+}
+
+static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, unsigned int session, bool uart)
+{
+    memset(bandwidth_test_frame, 0xA5, sizeof(bandwidth_test_frame));
+    memcpy(bandwidth_test_frame, "UBW1", 4);
+    bandwidth_test_put_u32(4, session);
+    bandwidth_test_record(BANDWIDTH_TEST_START, seconds, rate, 0);
+    if (!bandwidth_test_send_control(uart))
+    {
+        return false;
+    }
+
+    uint32_t started = bandwidth_test_ticks();
+    uint32_t count = 0;
+    uint32_t busy = 0;
+    uint32_t elapsed;
+    while ((elapsed = bandwidth_test_ms(started)) < seconds * 1000U)
+    {
+        /* A zero rate fills the queue as fast as it will accept data. */
+        if (rate != 0 && (uint64_t)count * 1000U > (uint64_t)elapsed * rate)
+        {
+            qtime_msleep_yield(1);
+            continue;
+        }
+        bandwidth_test_record(BANDWIDTH_TEST_DATA, count, 0, 0);
+        if (bandwidth_test_queue(bandwidth_test_frame, sizeof(bandwidth_test_frame), uart))
+        {
+            count++;
+        }
+        else
+        {
+            busy++;
+            qtime_msleep_yield(1);
+        }
+    }
+
+    if (!bandwidth_test_wait_idle(uart))
+    {
+        return false;
+    }
+    bandwidth_test_record(BANDWIDTH_TEST_END, count, bandwidth_test_ms(started), busy);
+    return bandwidth_test_send_control(uart) && (!uart || bandwidth_test_wait_idle(true));
+}
+
+static const char *bandwidth_test_command(char *text, bool uart)
+{
+    unsigned int seconds, session;
+    char rate_text[16], extra;
+    if (sscanf(text, "%*s %u %15s %u %c", &seconds, rate_text, &session, &extra) != 3 ||
+        seconds == 0 || seconds > BANDWIDTH_TEST_MAX_SECONDS ||
+        (uart ? !is_uart_allowed() : is_uart_allowed() || UsbGetState() != USB_CONFIGURED))
+    {
+        return CMD_FN_RET_KO;
+    }
+
+    char *rate_end;
+    uint64_t rate = strtoull(rate_text, &rate_end, 10);
+    if (rate_text[0] < '0' || rate_text[0] > '9' || *rate_end || rate > UINT32_MAX)
+    {
+        return CMD_FN_RET_KO;
+    }
+
+    if (uart)
+    {
+        bandwidth_test_uart_active(true);
+    }
+    bool success = bandwidth_test_run(seconds, (uint32_t)rate, session, uart);
+    if (uart)
+    {
+        if (!success)
+        {
+            reset_report_buf();
+        }
+        bandwidth_test_uart_active(false);
+    }
+    return success ? CMD_FN_RET_OK : CMD_FN_RET_KO;
+}
+
+REG_FN(f_usb_test)
+{
+    return bandwidth_test_command(text, false);
+}
+
+REG_FN(f_uart_test)
+{
+    return bandwidth_test_command(text, true);
+}
+
+#endif
+
 const char STD_CMD_COMMENT[] = {"This command is described in the documentation"};
 const char COMMENT_STOP[] = {"Stops running any top-level application"};
 const char COMMENT_STAT[] = {"Displays the Status information"};
@@ -833,4 +999,8 @@ const struct command_s known_commands_service_all[] __attribute__((section(".kno
     {"DECAID", mIDLE, f_decaid, COMMENT_DECAID},
     {"SAVE", mIDLE, f_save, COMMENT_SAVE},
     {"SETAPP", mIDLE, f_setapp, COMMENT_SETAPP},
+#ifdef USB_ENABLE
+    {"USBTEST", mIDLE, f_usb_test, "USB CDC bandwidth test: USBTEST <seconds> <blocks/s, 0=max> <session>"},
+    {"UARTTEST", mIDLE, f_uart_test, "J9 UART bandwidth test: UARTTEST <seconds> <blocks/s, 0=max> <session>"},
+#endif
 };

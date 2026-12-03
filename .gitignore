@@ -33,6 +33,7 @@ __pycache__/
 !tests/run_tests.sh
 !tests/run_tests.bat
 !tests/run_tests.py
+!tests/usb_bandwidth.py
 !tests/firmware/.gitkeep
 !tests/firmware/*.py
 !tests/host/.gitkeep

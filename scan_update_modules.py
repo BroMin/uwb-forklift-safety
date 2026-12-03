@@ -287,9 +287,32 @@ def switch_app(reader, command, expected_apps, timeout):
     raise error_type(f"{command.decode('ascii')} 후 전환 확인 실패 ({detail})")
 
 
-def set_mode(serial, module, mode, args):
+def apply_mode(reader, mode, timeout):
+    """Apply a runtime mode using a reader with a fresh STAT response."""
     app, sync_master = mode
     expected = IDLE_APPS if app == "NONE" else (app,)
+
+    apps = reader.info.get("Apps")
+    if reader.app not in expected:
+        if app != "NONE" and isinstance(apps, list) and app not in apps:
+            raise ModeChangeError(f"이 펌웨어는 {app} 실행을 지원하지 않습니다.")
+        if reader.app not in IDLE_APPS:
+            switch_app(reader, b"STOP", IDLE_APPS, timeout)
+        if app != "NONE":
+            switch_app(reader, app.encode("ascii"), expected, timeout)
+
+    if sync_master is not None:
+        reader.query(b"SYNCM", "sync_master", timeout)
+        if reader.sync_master is not sync_master:
+            command = b"SYNCM 1" if sync_master else b"SYNCM 0"
+            reader.query(command, "sync_master", timeout)
+            if reader.sync_master is sync_master:
+                reader.query(b"SYNCM", "sync_master", timeout)
+            if reader.sync_master is not sync_master:
+                raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
+
+
+def set_mode(serial, module, mode, args):
     with open_reader(serial, module.port, args) as reader:
         for _ in range(3):
             if reader.query(b"STAT", "info", args.timeout):
@@ -300,24 +323,7 @@ def set_mode(serial, module, mode, args):
         if "DWM3001CDK" not in device.upper() or (module.device and device != module.device):
             raise ModeChangeError("전환 전 장치 확인 실패")
 
-        apps = reader.info.get("Apps")
-        if reader.app not in expected:
-            if app != "NONE" and isinstance(apps, list) and app not in apps:
-                raise ModeChangeError(f"이 펌웨어는 {app} 실행을 지원하지 않습니다.")
-            if reader.app not in IDLE_APPS:
-                switch_app(reader, b"STOP", IDLE_APPS, args.timeout)
-            if app != "NONE":
-                switch_app(reader, app.encode("ascii"), expected, args.timeout)
-
-        if sync_master is not None:
-            reader.query(b"SYNCM", "sync_master", args.timeout)
-            if reader.sync_master is not sync_master:
-                command = b"SYNCM 1" if sync_master else b"SYNCM 0"
-                reader.query(command, "sync_master", args.timeout)
-                if reader.sync_master is sync_master:
-                    reader.query(b"SYNCM", "sync_master", args.timeout)
-                if reader.sync_master is not sync_master:
-                    raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
+        apply_mode(reader, mode, args.timeout)
 
 
 def prompt_choice(prompt, choices, *, multiple=False, invalid_message="목록에 있는 번호를 입력하세요."):

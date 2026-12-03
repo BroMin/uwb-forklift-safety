@@ -21,6 +21,7 @@
 #include "circular_buffer.h"
 #include "HAL_error.h"
 #include "qlog.h"
+#include "qirq.h"
 
 #define UART_RX_BUF_SIZE 0x200
 
@@ -30,6 +31,7 @@ static CommRxCallback uart_rx_callback = NULL;
 
 static bool discard_next_symbol = false;
 static bool UART_is_down = false;
+static volatile bool uart_tx_pending = false;
 
 bool IsUartDown(void)
 {
@@ -54,6 +56,10 @@ void deca_uart_event_handle(app_uart_evt_t *p_event)
     else if (p_event->evt_type == APP_UART_FIFO_ERROR)
     {
         error_handler(0, _ERR_General_Error);
+    }
+    else if (p_event->evt_type == APP_UART_TX_EMPTY)
+    {
+        uart_tx_pending = false;
     }
     /* This event indicates that UART data has been received  */
     else if (p_event->evt_type == APP_UART_DATA_READY)
@@ -91,6 +97,7 @@ void deca_uart_close(void)
 {
     app_uart_flush();
     app_uart_close();
+    uart_tx_pending = false;
 }
 
 /**
@@ -100,16 +107,34 @@ void deca_uart_close(void)
  */
 int deca_uart_transmit(uint8_t *ptr, uint16_t size)
 {
-    int ret = NRF_SUCCESS;
-    for (int i = 0; i < size; i++)
+    return deca_uart_enqueue(ptr, size) == size ? NRF_SUCCESS : _ERR_UART_TX;
+}
+
+uint16_t deca_uart_enqueue(uint8_t *ptr, uint16_t size)
+{
+    uint16_t written = 0;
+    while (written < size)
     {
-        if (app_uart_put(ptr[i]) != NRF_SUCCESS)
+        /* TX_EMPTY can clear the flag as soon as the last queued byte leaves. */
+        unsigned int lock = qirq_lock();
+        uint32_t result = app_uart_put(ptr[written]);
+        if (result == NRF_SUCCESS)
         {
-            ret = _ERR_UART_TX;
+            uart_tx_pending = true;
+        }
+        qirq_unlock(lock);
+        if (result != NRF_SUCCESS)
+        {
             break;
         }
+        written++;
     }
-    return ret;
+    return written;
+}
+
+bool deca_uart_tx_idle(void)
+{
+    return !uart_tx_pending;
 }
 
 /**
