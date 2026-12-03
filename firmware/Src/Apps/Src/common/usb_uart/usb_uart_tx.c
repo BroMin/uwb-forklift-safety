@@ -47,7 +47,7 @@
 
 static uint8_t uart_tx_buffer[UART_TX_CHUNK_SIZE];
 #ifdef USB_ENABLE
-#define USB_TX_TRANSFER_SIZE 512
+#define USB_TX_TRANSFER_SIZE 64
 /* The USB driver retains the buffer until the transfer completes. */
 static uint8_t usb_tx_buffer[USB_TX_TRANSFER_SIZE] __attribute__((aligned(4)));
 #endif
