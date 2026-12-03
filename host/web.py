@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-web.py — 실시간 좌표 웹 뷰어
+web.py — 실시간 좌표 및 CIR 웹 뷰어
 
-realtime.py가 추가하는 CSV 행을 읽어 브라우저에서 궤적과 통계를 표시한다.
+realtime.py가 저장하는 측위 CSV와 같은 실행의 센서 로그를 읽는다.
 앵커 배치와 기준 앵커는 run.config에서 읽는다.
 
 사용법
-    터미널 1:  python3 host/realtime.py --k -0.784 --delta -0.304
+    터미널 1:  python3 host/realtime.py --cir
     터미널 2:  python3 host/web.py
     브라우저:  http://<라즈베리파이>:8000
 
@@ -17,24 +17,33 @@ realtime.py가 추가하는 CSV 행을 읽어 브라우저에서 궤적과 통�
 import argparse
 import glob
 import json
+import math
 import os
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 if __package__:
     from .common.config import load_run_config
+    from .common.sensors import valid_cir_payload
 else:
     from common.config import load_run_config
+    from common.sensors import valid_cir_payload
 
 # CSV 추적과 표시 상태
+
+CIR_ROLES = ('RX1', 'RX2', 'RX3', 'RX4')
+CIR_SCAN_BLOCK = 65536
 
 LIMIT_M = 30.0                  # 화면에 사용할 좌표의 축별 한계 [m]
 
 STATE = {
     'pts': deque(maxlen=1200),      # (t, x, y, d1, rsl)
     'file': '',
+    'csv_path': None,
+    'cir': {},
     'rows': 0,
     'true': None,
     'bad': 0,
@@ -51,77 +60,207 @@ def newest_csv():
     return g[-1] if g else None
 
 
-def tail(path):
+def tail(path, stop):
     """좌표 행을 이어서 읽고 파일 끝에 도달하면 새 로그를 확인한다."""
     cur = path
     f = None
     hdr = None
+    try:
+        while not stop.is_set():
+            if f is None:
+                if not cur or not os.path.exists(cur):
+                    stop.wait(0.5)
+                    cur = cur or newest_csv()
+                    continue
+                f = open(cur, errors='ignore')
+                header = f.readline()
+                if not header.endswith('\n'):
+                    f.close()
+                    f = None
+                    stop.wait(0.15)
+                    continue
+                hdr = header.strip().split(',')
+                with STATE['lock']:
+                    STATE['file'] = os.path.basename(cur)
+                    STATE['csv_path'] = Path(cur)
+                    STATE['cir'].clear()
+                    STATE['pts'].clear()
+                    STATE['rows'] = 0
+
+            line = f.readline()
+            if not line:
+                # 더 최신 CSV 가 생겼으면 전환
+                nw = newest_csv()
+                if nw and nw != cur:
+                    f.close()
+                    f = None
+                    cur = nw
+                    continue
+                stop.wait(0.15)
+                continue
+
+            p = line.strip().split(',')
+            if len(p) < len(hdr):
+                continue
+            d = dict(zip(hdr, p))
+            try:
+                t = float(d['wall'])
+                x = float(d['x'])
+                y = float(d['y'])
+                d1 = float(d.get('d1', 'nan'))
+                rs = [float(v) for k, v in d.items() if k.startswith('rsl_')]
+            except (ValueError, KeyError):
+                continue
+            # 좌표가 터무니없이 튄 행은 버린다. 남기면 자동 축이 망가진다.
+            if not (abs(x) < LIMIT_M and abs(y) < LIMIT_M):
+                with STATE['lock']:
+                    STATE['bad'] = STATE.get('bad', 0) + 1
+                continue
+            with STATE['lock']:
+                STATE['pts'].append((t, x, y, d1, min(rs) if rs else 0.0))
+                STATE['rows'] += 1
+    finally:
+        if f is not None:
+            f.close()
+
+
+def matching_sensor_log(csv_path):
+    """현재 좌표 파일과 실행 시각이 같은 센서 로그만 표시한다."""
+    if csv_path is not None and csv_path.name.startswith('fix_'):
+        return csv_path.with_name(f'sensor_{csv_path.stem[4:]}.jsonl')
+    return None
+
+
+def cir_log_record(line):
+    try:
+        row = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(row, dict) or row.get('kind') != 'cir':
+        return None
+    anchor = row.get('anchor')
+    stamp, seq, ts = row.get('wall_s'), row.get('blink_seq'), row.get('rx_ts40')
+    samples, payload = row.get('samples'), row.get('iq48_base64')
+    if (anchor not in CIR_ROLES or type(stamp) not in (int, float) or not math.isfinite(stamp)
+            or type(seq) is not int or not 0 <= seq < 256
+            or type(ts) is not int or not 0 <= ts < 1 << 40
+            or not valid_cir_payload(samples, payload)):
+        return None
+    return anchor, {'wall_s': stamp, 'blink_seq': seq, 'rx_ts40': ts, 'iq48_base64': payload}
+
+
+def seed_cir_log(stream):
+    """뒤에서 읽어 RX마다 최신 행을 찾고, 미완성 마지막 행 앞에 커서를 둔다."""
+    end = position = stream.seek(0, os.SEEK_END)
+    complete_end = 0
+    found_boundary = False
+    remainder = b''
+    latest = {}
+
+    while position and len(latest) < len(CIR_ROLES):
+        start = max(0, position - CIR_SCAN_BLOCK)
+        stream.seek(start)
+        chunk = stream.read(position - start) + remainder
+        remainder, *lines = chunk.split(b'\n')
+        if lines and not found_boundary:
+            complete_end = end - len(lines.pop())
+            found_boundary = True
+        if start == 0 and found_boundary:
+            lines.insert(0, remainder)
+        for line in reversed(lines):
+            if (record := cir_log_record(line)) is not None:
+                anchor, value = record
+                latest.setdefault(anchor, value)
+            if len(latest) == len(CIR_ROLES):
+                break
+        position = start
+
+    stream.seek(complete_end)
+    return latest
+
+
+def read_cir_updates(stream):
+    """새로 완료된 행을 읽고 아직 쓰는 중인 행은 다음 갱신까지 기다린다."""
+    updates = {}
     while True:
-        if f is None:
-            if not cur or not os.path.exists(cur):
-                time.sleep(0.5)
-                cur = cur or newest_csv()
-                continue
-            f = open(cur, errors='ignore')
-            hdr = f.readline().strip().split(',')
-            with STATE['lock']:
-                STATE['file'] = os.path.basename(cur)
-                STATE['pts'].clear()
-                STATE['rows'] = 0
+        position = stream.tell()
+        line = stream.readline()
+        if not line.endswith(b'\n'):
+            stream.seek(position)
+            return updates
+        if (record := cir_log_record(line)) is not None:
+            anchor, value = record
+            updates[anchor] = value
 
-        line = f.readline()
-        if not line:
-            # 더 최신 CSV 가 생겼으면 전환
-            nw = newest_csv()
-            if nw and nw != cur:
-                f.close()
-                f = None
-                cur = nw
-                continue
-            time.sleep(0.15)
-            continue
 
-        p = line.strip().split(',')
-        if len(p) < len(hdr):
-            continue
-        d = dict(zip(hdr, p))
-        try:
-            t = float(d['wall'])
-            x = float(d['x'])
-            y = float(d['y'])
-            d1 = float(d.get('d1', 'nan'))
-            rs = [float(v) for k, v in d.items() if k.startswith('rsl_')]
-        except (ValueError, KeyError):
-            continue
-        # 좌표가 터무니없이 튄 행은 버린다. 남기면 자동 축이 망가진다.
-        if not (abs(x) < LIMIT_M and abs(y) < LIMIT_M):
+def tail_cir(stop):
+    current = None
+    stream = None
+    try:
+        while not stop.is_set():
             with STATE['lock']:
-                STATE['bad'] = STATE.get('bad', 0) + 1
-            continue
-        with STATE['lock']:
-            STATE['pts'].append((t, x, y, d1, min(rs) if rs else 0.0))
-            STATE['rows'] += 1
+                path = matching_sensor_log(STATE['csv_path'])
+            if path != current:
+                if stream is not None:
+                    stream.close()
+                    stream = None
+                current = path
+            if current is not None:
+                try:
+                    if stream is None:
+                        stream = current.open('rb')
+                        updates = seed_cir_log(stream)
+                    else:
+                        updates = read_cir_updates(stream)
+                except OSError:
+                    if stream is not None:
+                        stream.close()
+                        stream = None
+                else:
+                    if updates:
+                        with STATE['lock']:
+                            if current == matching_sensor_log(STATE['csv_path']):
+                                STATE['cir'].update(updates)
+            stop.wait(0.2)
+    finally:
+        if stream is not None:
+            stream.close()
 
 
 # 브라우저 표시
 
 PAGE = """<!doctype html><meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
 <title>UWB live</title>
 <style>
 body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
-#wrap{display:flex;flex-wrap:wrap;gap:14px;padding:14px}
-canvas{background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
-#info{min-width:230px;line-height:1.9}
+#wrap{display:grid;grid-template-columns:minmax(0,1054px) minmax(250px,380px);gap:14px;padding:14px;align-items:start}
+#position{display:grid;grid-template-columns:repeat(2,minmax(0,520px));gap:14px;align-items:start}
+canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#info{line-height:1.9}
+#cir{display:grid;gap:8px;min-width:0}
+#cir h2{font-size:14px;font-weight:600;margin:0 0 2px;color:#e8e6dd}
+#cir figure{margin:0}
+#cir figcaption{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 2px 4px}
+.cir-meta{color:#a6a398;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
+#cir canvas{width:100%}
+@media(max-width:900px){#position{grid-template-columns:minmax(0,520px)}}
+@media(max-width:620px){#wrap{grid-template-columns:minmax(0,1fr)}}
 b{font-weight:500;color:#fff}
 .k{color:#8e8c80;display:inline-block;width:92px}
 .warn{color:#f0997b}
 </style>
 <div id=wrap>
-  <canvas id=map width=520 height=520></canvas>
-  <div>
-    <canvas id=ts width=520 height=200></canvas>
-    <div id=info></div>
+  <div id=position>
+    <canvas id=map width=520 height=520></canvas>
+    <div>
+      <canvas id=ts width=520 height=200></canvas>
+      <div id=info></div>
+    </div>
   </div>
+  <section id=cir aria-labelledby=cir-title>
+    <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
+  </section>
 </div>
 <script>
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
@@ -130,6 +269,15 @@ const map=document.getElementById('map'), mc=map.getContext('2d');
 const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const info=document.getElementById('info');
 let pts=[], file='', rows=0, bad=0, SPAN=SPAN_JSON, TRAIL=TRAIL_JSON;
+const cirSection=document.getElementById('cir');
+const cirPanels=['RX1','RX2','RX3','RX4'].map(name=>{
+  const panel=document.createElement('figure');
+  panel.innerHTML='<figcaption><b>'+name+'</b><span class="cir-meta"></span></figcaption>'+
+    '<canvas width="380" height="114" role="img" aria-label="'+name+' CIR 그래프"></canvas>';
+  cirSection.append(panel);
+  return {name,canvas:panel.querySelector('canvas'),meta:panel.querySelector('.cir-meta'),
+          row:null,values:null,peak:0};
+});
 
 function bounds(){
   const ax=Object.values(A).map(p=>p[0]), ay=Object.values(A).map(p=>p[1]);
@@ -244,13 +392,85 @@ function stats(){
   }
   info.innerHTML=h;
 }
+function updateCir(panels, records){
+  for(const panel of panels){
+    const row=records[panel.name];
+    if(row && row.iq48_base64===panel.row?.iq48_base64){
+      panel.row=row;
+      continue;
+    }
+    panel.row=row;
+    panel.values=null;
+    panel.peak=0;
+    if(!row)continue;
+    const bytes=atob(row.iq48_base64);
+    const sampleValue=offset=>{
+      const word=bytes.charCodeAt(offset)|(bytes.charCodeAt(offset+1)<<8)|(bytes.charCodeAt(offset+2)<<16);
+      // DW3000 stores the signed 18-bit component in three bytes.
+      return (word&0x3ffff)-((word&0xfc0000)?0x40000:0);
+    };
+    const values=new Float32Array(bytes.length/6);
+    for(let index=0;index<values.length;index++){
+      values[index]=Math.hypot(sampleValue(index*6),sampleValue(index*6+3));
+      panel.peak=Math.max(panel.peak,values[index]);
+    }
+    panel.values=values;
+  }
+}
+function drawCir(){
+  const peak=Math.max(10,...cirPanels.map(panel=>panel.peak));
+  const top=Math.ceil(peak/10)*10;
+  const clock=Date.now()/1000;
+  for(const {canvas,meta,row,values} of cirPanels){
+    const ctx=canvas.getContext('2d');
+    const left=48,right=canvas.width-16,upper=9,bottom=canvas.height-18;
+    const X=index=>left+(right-left)*index/1015;
+    const Y=value=>bottom-(bottom-upper)*value/top;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.font='11px system-ui';
+    ctx.fillStyle='#aba89d';
+    ctx.strokeStyle='#35352c';
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    ctx.textAlign='right';
+    for(const amplitude of [0,top/2,top]){
+      const y=Y(amplitude);
+      ctx.moveTo(left,y);ctx.lineTo(right,y);
+      ctx.fillText(amplitude.toLocaleString(),left-6,y+4);
+    }
+    ctx.textAlign='center';
+    for(const index of [0,256,512,768,1015]){
+      const x=X(index);
+      ctx.moveTo(x,upper);ctx.lineTo(x,bottom);
+      ctx.fillText(index,x,canvas.height-4);
+    }
+    ctx.stroke();
+    if(!values){
+      meta.textContent='수신 대기';
+      continue;
+    }
+    const blink=row.blink_seq.toString(16).padStart(2,'0').toUpperCase();
+    const age=Math.max(0,clock-row.wall_s);
+    meta.textContent='Blink '+blink+(age>=2?' · '+age.toFixed(1)+'초 전':'');
+    ctx.strokeStyle='#85B7EB';
+    ctx.lineWidth=1.4;
+    ctx.beginPath();
+    values.forEach((amplitude,index)=>{
+      if(index)ctx.lineTo(X(index),Y(amplitude));
+      else ctx.moveTo(X(index),Y(amplitude));
+    });
+    ctx.stroke();
+  }
+}
 async function tick(){
   try{
-    const r=await fetch('/data');const j=await r.json();
+    const r=await fetch('/data',{cache:'no-store'});const j=await r.json();
     pts=j.pts;file=j.file;rows=j.rows;bad=j.bad||0;
     if(j.span)SPAN=j.span;
     if(j.trail)TRAIL=j.trail;
     drawMap();drawTs();stats();
+    updateCir(cirPanels,j.cir||{});
+    drawCir();
   }catch(e){}
   setTimeout(tick,250);
 }
@@ -270,6 +490,7 @@ class H(BaseHTTPRequestHandler):
                 body = json.dumps({
                     'pts': list(STATE['pts'])[-400:],
                     'file': STATE['file'],
+                    'cir': STATE['cir'],
                     'rows': STATE['rows'],
                     'bad': STATE.get('bad', 0),
                     'span': STATE['span'],
@@ -318,7 +539,13 @@ def main():
 
     path = os.path.expanduser(args.csv) if args.csv else newest_csv()
     print(f'CSV  {path or "(대기 — realtime.py 를 먼저 실행하세요)"}')
-    threading.Thread(target=tail, args=(path,), daemon=True).start()
+    stop = threading.Event()
+    watchers = (
+        threading.Thread(target=tail, args=(path, stop), daemon=True),
+        threading.Thread(target=tail_cir, args=(stop,), daemon=True),
+    )
+    for watcher in watchers:
+        watcher.start()
 
     print(f'브라우저에서 열기')
     print(f'  http://<라즈베리파이 주소>:{args.port}')
@@ -330,6 +557,10 @@ def main():
             server.serve_forever()
     except KeyboardInterrupt:
         print('\n종료')
+    finally:
+        stop.set()
+        for watcher in watchers:
+            watcher.join()
 
 
 if __name__ == '__main__':

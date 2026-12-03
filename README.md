@@ -415,6 +415,18 @@ python3 host/logger.py --cir
 `--plot`을 사용하면 측위 창과 별도로 RX1~RX4의 최신 CIR 크기를 2×2로 표시한다.
 가로축은 CIR 표본 번호이고 세로축은 I/Q로 구한 크기다. 각 패널에는 해당 Blink 번호를 표시한다.
 디스플레이 없이 실행할 때는 `--plot`을 빼면 수집 파일과 터미널 수신 건수를 확인할 수 있다.
+
+SSH 환경에서는 두 터미널에서 다음을 실행한다.
+
+```bash
+python3 host/realtime.py --cir
+python3 host/web.py
+```
+
+브라우저에서 웹 뷰어를 열면 기존 측위 화면 오른쪽에 RX1~RX4의 최신 CIR을
+위에서 아래로 표시한다. 좌표 CSV와 실행 시각이 같은 센서 로그를 사용한다.
+VS Code Remote SSH에서는 포트 8000을 포워딩한 뒤 로컬 브라우저에서 열 수 있다.
+
 실시간 측위는 `~/uwb_logs/sensor_*.jsonl`에 CIR과 태그 가속도를 저장한다.
 CIR 행에는 앵커 이름, Blink 번호, 앵커의 40비트 수신 시각과 Ipatov
 I/Q 원시 데이터(`iq48_base64`)가 들어간다. 표본당 실수부와 허수부가

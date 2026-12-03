@@ -39,15 +39,21 @@ def parse_cir_report(line):
         return None
     seq, ts, count, payload = match.groups()
     samples = int(count)
-    if len(payload) != samples * CIR_SAMPLE_BYTES * 4 // 3:
-        return None
-    try:
-        raw = base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if len(raw) != samples * CIR_SAMPLE_BYTES:
+    if not valid_cir_payload(samples, payload):
         return None
     return int(seq, 16), int(ts, 16), samples, payload
+
+
+def valid_cir_payload(samples, payload):
+    """I/Q 원시 데이터의 표본 수와 Base64 길이를 확인한다."""
+    if samples not in (992, 1016) or not isinstance(payload, str):
+        return False
+    if len(payload) != samples * CIR_SAMPLE_BYTES * 4 // 3:
+        return False
+    try:
+        return len(base64.b64decode(payload, validate=True)) == samples * CIR_SAMPLE_BYTES
+    except (binascii.Error, ValueError):
+        return False
 
 
 def serial_report_lines(connection, stop):
