@@ -37,7 +37,6 @@
 #endif
 
 static volatile bool tx_pending = false;
-static UsbTxDoneCallback volatile tx_done_callback;
 
 static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const *p_inst, app_usbd_cdc_acm_user_event_t event);
 
@@ -89,15 +88,8 @@ static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const *p_inst, app_usb
             bsp_board_led_off(LED_CDC_ACM_OPEN);
             break;
         case APP_USBD_CDC_ACM_USER_EVT_TX_DONE:
-        {
             tx_pending = false;
-            UsbTxDoneCallback callback = tx_done_callback;
-            if (callback)
-            {
-                callback();
-            }
             break;
-        }
         case APP_USBD_CDC_ACM_USER_EVT_RX_DONE:
         {
             do
@@ -229,11 +221,6 @@ static bool isTxBufferEmpty(void)
     return tx_pending == false;
 }
 
-static void deca_usb_set_tx_done_callback(UsbTxDoneCallback callback)
-{
-    tx_done_callback = callback;
-}
-
 static void InterfaceUsbUpdate(void)
 {
 }
@@ -246,5 +233,4 @@ const struct hal_usb_s Usb = {
     .transmit = &deca_usb_transmit,
     .receive = NULL,
     .update = &InterfaceUsbUpdate,
-    .isTxBufferEmpty = &isTxBufferEmpty,
-    .setTxDoneCallback = &deca_usb_set_tx_done_callback};
+    .isTxBufferEmpty = &isTxBufferEmpty};

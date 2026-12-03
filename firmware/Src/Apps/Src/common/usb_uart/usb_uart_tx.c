@@ -81,9 +81,6 @@ error_e init_tx_msg(void)
         return _ERR;
     }
 
-#ifdef USB_ENABLE
-    Usb.setTxDoneCallback(NotifyFlushTask);
-#endif
     return _NO_ERR;
 }
 
