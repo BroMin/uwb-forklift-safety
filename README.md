@@ -455,7 +455,8 @@ baud 스윕을 지원하는 펌웨어를 먼저 기록하고 J9에서 기본 230
 기록하고 PNG 오른쪽 아래에 baud rate별 실측 송신 속도와 8N1의 명목 상한을 표시한다.
 
 ```bash
-python3 tests/usb_bandwidth.py --transport J9 --baud-sweep 230400 250000 460800 921600 1000000 --seconds 5
+python3 tests/usb_bandwidth.py --transport J9 \
+  --baud-sweep 28800 31250 38400 56000 57600 76800 115200 230400 250000 460800 921600 --seconds 5
 ```
 
 J9과 J20 모두 `--rate-sweep 시작 끝 간격`으로 여러 속도를 자동 측정할 수 있다.

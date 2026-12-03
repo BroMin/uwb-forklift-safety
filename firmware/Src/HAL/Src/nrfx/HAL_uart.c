@@ -100,6 +100,13 @@ static uint32_t uart_baudrate_config(uint32_t baudrate)
 {
     switch (baudrate)
     {
+        case 28800U: return UARTE_BAUDRATE_BAUDRATE_Baud28800;
+        case 31250U: return UARTE_BAUDRATE_BAUDRATE_Baud31250;
+        case 38400U: return UARTE_BAUDRATE_BAUDRATE_Baud38400;
+        case 56000U: return UARTE_BAUDRATE_BAUDRATE_Baud56000;
+        case 57600U: return UARTE_BAUDRATE_BAUDRATE_Baud57600;
+        case 76800U: return UARTE_BAUDRATE_BAUDRATE_Baud76800;
+        case 115200U: return UARTE_BAUDRATE_BAUDRATE_Baud115200;
         case DECA_UART_DEFAULT_BAUD: return UART_BAUDRATE_BAUDRATE_Baud230400;
         case 250000U: return UARTE_BAUDRATE_BAUDRATE_Baud250000;
         case 460800U: return UARTE_BAUDRATE_BAUDRATE_Baud460800;

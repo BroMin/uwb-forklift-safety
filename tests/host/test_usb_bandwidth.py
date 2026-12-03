@@ -293,22 +293,28 @@ class UsbBandwidthTests(unittest.TestCase):
                               stderr.getvalue() if timed_out else output.getvalue())
 
     def test_j9_baud_sweep_restores_baud_between_trials_and_records_csv(self):
+        presets = (28800, 31250, 38400, 56000, 57600, 76800, 115200, 230400, 250000, 460800, 921600)
+        self.assertTrue(set(presets).issubset(bench.J9_BAUDRATES))
         board = SimulatedBoard("LISTENER", True)
         output = io.StringIO()
         with (TemporaryDirectory() as tmp, patch.object(bench, "RESULT_DIR", Path(tmp)),
               patch.object(bench, "open_serial_port", return_value=board),
               patch.object(scan, "sleep"), redirect_stdout(output)):
             result = bench.benchmark(None, ["COM9"], 1, 0, {}, transport="J9",
-                                     baud_sweep=(230400, 250000, 1000000))
+                                     baud_sweep=presets)
             with next(Path(tmp).glob("j9_*.csv")).open(encoding="utf8", newline="") as log:
                 rows = list(csv.DictReader(log))
 
         self.assertEqual(result, 0)
-        self.assertEqual([row["baudrate"] for row in rows], ["230400", "250000", "1000000"])
-        self.assertEqual([row["requested_kb_s"] for row in rows], ["", "", ""])
-        self.assertEqual(board.baud_changes, [250000, 230400, 1000000, 230400])
+        self.assertEqual([row["baudrate"] for row in rows], list(map(str, presets)))
+        self.assertEqual([row["requested_kb_s"] for row in rows], [""] * len(presets))
+        expected_changes = []
+        for preset in presets:
+            if preset != bench.BAUD:
+                expected_changes.extend((preset, bench.BAUD))
+        self.assertEqual(board.baud_changes, expected_changes)
         self.assertEqual((board.app, board.sync_master), ("LISTENER", True))
-        self.assertIn("요청 1,000,000 baud", output.getvalue())
+        self.assertIn("요청 921,600 baud", output.getvalue())
 
     def test_j9_baud_returns_host_to_baseline_when_reply_is_lost(self):
         board = SimulatedBoard("NONE")
