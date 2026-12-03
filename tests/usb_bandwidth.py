@@ -43,7 +43,7 @@ SWEEP_COLUMNS = (
     "transport", "port", "requested_kb_s", "applied_kb_s", "seconds",
     "sent_blocks", "received_blocks", "lost_blocks", "lost_bytes", "loss_pct",
     "corrupt_blocks", "reordered_blocks", "tx_mb_s", "rx_mb_s", "queue_waits",
-    "port_status", "trial_status", "error",
+    "port_status", "trial_status", "error", "device_name", "aggregate_rx_mb_s",
 )
 
 
@@ -115,8 +115,16 @@ class Capture:
                 and self.missing == self.corrupt == self.reordered == 0)
 
 
-def select_ports(ports, devices, *, transport="J20", non_interactive=False):
+def registered_device_names(ports, transport):
     matches, normalize, index = (is_j9, j9_serial_number, 0) if transport == "J9" else (is_j20, j20_serial_number, 1)
+    serial_map, _ = load_serial_map(SERIAL_MAP, [])
+    codes_by_serial = registered_port_codes(serial_map, index)
+    return {port.device: format_module_codes(codes, False) for port in ports
+            if matches(port) and (codes := codes_by_serial.get(normalize(port.serial_number)))}
+
+
+def select_ports(ports, devices, *, transport="J20", non_interactive=False, device_names=None):
+    matches = is_j9 if transport == "J9" else is_j20
     available_ports = sorted((port for port in ports if matches(port)), key=lambda port: port.device)
     if not available_ports:
         raise ValueError(f"연결된 {transport} 시리얼 포트가 없습니다.")
@@ -135,11 +143,10 @@ def select_ports(ports, devices, *, transport="J20", non_interactive=False):
             return [available_ports[0].device]
         raise ValueError(f"{transport} 포트가 여러 개입니다. --port를 반복해 지정하세요.")
     choices = {str(i): port.device for i, port in enumerate(available_ports, 1)}
-    serial_map, _ = load_serial_map(SERIAL_MAP, [])
-    codes_by_serial = registered_port_codes(serial_map, index)
+    if device_names is None:
+        device_names = registered_device_names(available_ports, transport)
     for number, port in zip(choices, available_ports):
-        codes = format_module_codes(codes_by_serial.get(normalize(port.serial_number), ()), False)
-        print(f"[{number}] {codes} | {port.device} | S/N {port.serial_number or 'N/A'}")
+        print(f"[{number}] {device_names.get(port.device, 'N/A')} | {port.device} | S/N {port.serial_number or 'N/A'}")
     choice = prompt_choice(
         f"{transport} 동시 측정할 번호 (예 1, 3 / all / Enter로 취소) > ", (*choices, "all"), multiple=True,
     )
@@ -298,27 +305,40 @@ def measure_together(prepared, seconds, rate, *, transport="J20"):
     return results, failures
 
 
-def report_trial(ports, results, failures, record_sizes, transport, *, successful):
+def combined_receive(results, successful):
+    if not successful or len(results) < 2:
+        return None
+    first_request = min(capture.finished - elapsed for capture, elapsed, _ in results.values())
+    last_end = max(capture.finished for capture, _, _ in results.values())
+    total = sum(capture.received for capture, _, _ in results.values()) * FRAME_SIZE
+    return total, last_end - first_request
+
+
+def report_trial(ports, results, failures, record_sizes, transport, *, aggregate):
     for port in ports:
         if port in results:
             print(f"\n[{port}]")
             print_result(*results[port], record_sizes, transport=transport)
         else:
             print(f"[{port}] 측정 실패 · {failures[port]}", file=sys.stderr)
-    if len(ports) > 1 and successful:
-        first_request = min(capture.finished - elapsed for capture, elapsed, _ in results.values())
-        last_end = max(capture.finished for capture, _, _ in results.values())
-        total = sum(capture.received * FRAME_SIZE for capture, _, _ in results.values())
-        print(f"\n동시 합산 · {total:,} B · {units(total, last_end - first_request)}")
+    if aggregate is not None:
+        size, elapsed = aggregate
+        print(f"\n동시 합산 · {size:,} B · {units(size, elapsed)}")
 
 
-def write_trial(writer, ports, results, failures, transport, seconds, requested, rate, successful):
-    for port in ports:
+def write_trial(writer, ports, results, failures, transport, seconds, requested, rate, successful,
+                *, device_names, aggregate):
+    for index, port in enumerate(ports):
         row = {
             "transport": transport, "port": port, "requested_kb_s": f"{requested:f}",
             "applied_kb_s": f"{rate * KB_PER_BLOCK:.3f}", "seconds": seconds,
             "trial_status": "passed" if successful else "failed",
+            "device_name": device_names.get(port, ""),
         }
+        if index == 0 and aggregate is not None:
+            size, elapsed = aggregate
+            if elapsed > 0:
+                row["aggregate_rx_mb_s"] = f"{size / elapsed / 1_000_000:.6f}"
         if port in results:
             capture, host_time, _ = results[port]
             sent, elapsed_ms, busy = capture.result
@@ -340,22 +360,26 @@ def write_trial(writer, ports, results, failures, transport, seconds, requested,
 
 
 def save_sweep_plot(path):
-    """Plot sweep loss and how closely measured TX follows the requested rate."""
+    """Plot per-port and combined throughput from a sweep CSV."""
     if path.suffix.lower() != ".csv":
         raise ValueError("CSV 파일을 지정하세요.")
 
     tx_loss, rx_loss, requested_tx = {}, {}, {}
+    labels, trials = {}, {}
     with path.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.DictReader(source)
         if not {"port", "tx_mb_s", "rx_mb_s", "loss_pct"}.issubset(rows.fieldnames or ()):
             raise ValueError("그래프에 필요한 포트·송수신 속도·유실률 열이 없습니다.")
         for row in rows:
             port = row["port"]
+            if not port:
+                continue
+            labels[port] = row.get("device_name") or labels.get(port, port)
             try:
                 tx = float(row["tx_mb_s"])
             except (TypeError, ValueError):
                 continue
-            if not port or not isfinite(tx) or tx < 0:
+            if not isfinite(tx) or tx < 0:
                 continue
 
             try:
@@ -364,6 +388,14 @@ def save_sweep_plot(path):
                 requested = 0
             if isfinite(requested) and requested > 0:
                 requested_tx.setdefault(port, []).append((requested, tx * 1000))
+                try:
+                    sent = int(row.get("sent_blocks") or "")
+                    lost = int(row.get("lost_blocks") or "")
+                except ValueError:
+                    pass
+                else:
+                    if 0 <= lost <= sent:
+                        trials.setdefault(requested, {})[port] = (tx, sent, lost)
 
             try:
                 rx, loss = float(row["rx_mb_s"]), float(row["loss_pct"])
@@ -373,58 +405,80 @@ def save_sweep_plot(path):
                 tx_loss.setdefault(port, []).append((tx, loss))
                 rx_loss.setdefault(port, []).append((rx, loss))
 
-    panels = []
-    if tx_loss:
-        panels.extend((
-            (tx_loss, "Measured TX (MB/s)", "Missing blocks (%)"),
-            (rx_loss, "Measured RX (MB/s)", ""),
-        ))
-    if requested_tx:
-        panels.append((requested_tx, "Requested TX (KB/s)", "Measured TX (KB/s)"))
-    if not panels:
+    combined_loss = []
+    if len(labels) > 1:
+        for trial in trials.values():
+            if trial.keys() != labels.keys():
+                continue
+            sent = sum(sample[1] for sample in trial.values())
+            if sent:
+                tx = sum(sample[0] for sample in trial.values())
+                lost = sum(sample[2] for sample in trial.values())
+                combined_loss.append((tx, 100 * lost / sent))
+    if not (tx_loss or requested_tx or combined_loss):
         raise ValueError("그래프로 그릴 유효한 측정 행이 없습니다.")
 
     # FigureCanvasAgg renders to a file on a Pi without a desktop session.
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
 
-    fig = Figure(figsize=(5 * len(panels), 4.7), dpi=150, constrained_layout=True)
+    fig = Figure(figsize=(11, 8), dpi=150, constrained_layout=True)
     FigureCanvasAgg(fig)
     fig.suptitle("Serial bandwidth sweep")
-    axes = fig.subplots(1, len(panels), squeeze=False)[0]
-    if tx_loss:
-        axes[1].sharey(axes[0])
-        axes[1].tick_params(labelleft=False)
+    (tx_axis, rx_axis), (combined_axis, requested_axis) = fig.subplots(2, 2)
+    rx_axis.sharey(tx_axis)
+    panels = (
+        (tx_axis, tx_loss, "Measured TX vs. block loss", "Measured TX (MB/s)", "Missing blocks (%)"),
+        (rx_axis, rx_loss, "Measured RX vs. block loss", "Measured RX (MB/s)", "Missing blocks (%)"),
+        (combined_axis, {None: combined_loss}, "Combined TX vs. block loss",
+         "Combined measured TX (MB/s)", "Missing blocks (%)"),
+        (requested_axis, requested_tx, "Requested vs. measured TX", "Requested TX (KB/s)", "Measured TX (KB/s)"),
+    )
 
-    ports = dict.fromkeys((*tx_loss, *requested_tx))
-    colors = {port: f"C{index % 10}" for index, port in enumerate(ports)}
-    for axis, (points, xlabel, ylabel) in zip(axes, panels):
+    colors = {port: f"C{index % 10}" for index, port in enumerate(labels)}
+    device_handles = [Line2D([], [], color=colors[port], marker="o", markersize=4, label=label)
+                      for port, label in labels.items()]
+    for axis, points, title, xlabel, ylabel in panels:
+        plotted = False
         for port, series in points.items():
-            x, y = zip(*sorted(series))
-            axis.plot(x, y, marker="o", markersize=4, linewidth=1.2, alpha=0.85,
-                      color=colors[port], label=port, clip_on=False)
-        axis.set(xlabel=xlabel, ylabel=ylabel, xlim=(0, None))
+            if series:
+                x, y = zip(*sorted(series))
+                axis.plot(x, y, marker="o", markersize=4, linewidth=1.2, alpha=0.85,
+                          color=colors.get(port, "0.25"), clip_on=False)
+                plotted = True
+        axis.set(title=title, xlabel=xlabel, ylabel=ylabel, xlim=(0, None))
         axis.ticklabel_format(axis="x", style="plain", useOffset=False)
         axis.grid(alpha=0.28)
+        if not plotted:
+            message = "Requires a complete multi-port sweep" if axis is combined_axis else "No measurement data"
+            axis.text(0.5, 0.5, message, transform=axis.transAxes, ha="center", va="center", color="0.35")
 
-    if tx_loss:
-        axes[0].set_ylim(0, min(105, max(1, axes[0].get_ylim()[1])))
-        axes[1].legend(title="Port", loc="best", fontsize="small")
+    for axis in (tx_axis, combined_axis):
+        axis.set_ylim(0, min(105, max(1, axis.get_ylim()[1])))
+    for axis in (tx_axis, rx_axis):
+        axis.legend(handles=device_handles, title="Port", loc="best", fontsize="small")
+    # The combined curve uses all listed devices together.
+    participants = [Line2D([], [], linestyle="none", label=label) for label in labels.values()]
+    combined_axis.legend(handles=participants, title="Port", loc="best", fontsize="small",
+                         handlelength=0, handletextpad=0)
+
     if requested_tx:
-        axis = axes[-1]
-        limit = max(axis.get_xlim()[1], axis.get_ylim()[1])
-        axis.plot([0, limit], [0, limit], "--", color="0.35", linewidth=1,
-                  label="Ideal (y = x)", zorder=1)
-        axis.set(xlim=(0, limit), ylim=(0, limit), aspect="equal")
-        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        axis.legend(loc="best", fontsize="small")
+        limit = max(requested_axis.get_xlim()[1], requested_axis.get_ylim()[1])
+        ideal, = requested_axis.plot([0, limit], [0, limit], "--", color="0.35", linewidth=1,
+                                     label="Ideal (y = x)", zorder=1)
+        requested_axis.set(xlim=(0, limit), ylim=(0, limit))
+        requested_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        device_handles.append(ideal)
+    requested_axis.legend(handles=device_handles, title="Port", loc="best", fontsize="small")
 
     image = path.with_suffix(".png")
     fig.savefig(image)
     return image
 
 
-def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=()):
+def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=(), device_names=None):
+    device_names = device_names or {}
     with ExitStack() as stack:
         original = {}
         for port in ports:
@@ -472,9 +526,11 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                 trial_ok = not failures and all(capture.successful for capture, _, _ in results.values())
                 all_trials_ok &= trial_ok
                 if sweep:
-                    write_trial(writer, ports, results, failures, transport, seconds, requested, trial_rate, trial_ok)
+                    aggregate = combined_receive(results, trial_ok)
+                    write_trial(writer, ports, results, failures, transport, seconds, requested, trial_rate, trial_ok,
+                                device_names=device_names, aggregate=aggregate)
                     log.flush()
-                    report_trial(ports, results, failures, record_sizes, transport, successful=trial_ok)
+                    report_trial(ports, results, failures, record_sizes, transport, aggregate=aggregate)
                     print("속도별 결과 · " + ("통과" if trial_ok else "실패"))
                     if trial_ok and all(host_time > 0 for _, host_time, _ in results.values()):
                         for port, (capture, host_time, _) in results.items():
@@ -500,7 +556,8 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
         except (OSError, ValueError) as error:
             print(f"그래프 생략 · {error}", file=sys.stderr)
     if not sweep:
-        report_trial(ports, results, failures, record_sizes, transport, successful=successful)
+        report_trial(ports, results, failures, record_sizes, transport,
+                     aggregate=combined_receive(results, successful))
     elif best:
         print("\n무손실 최고 실측값 · 선택한 포트가 모두 통과한 시험 기준")
         for port, (tx_bps, rx_bps, requested) in best.items():
@@ -594,12 +651,14 @@ def main(argv=None):
         return 2
 
     try:
-        ports = select_ports(list_ports.comports(), args.port, transport=args.transport,
-                             non_interactive=args.non_interactive)
+        detected = list_ports.comports()
+        device_names = registered_device_names(detected, args.transport)
+        ports = select_ports(detected, args.port, transport=args.transport,
+                             non_interactive=args.non_interactive, device_names=device_names)
         if not ports:
             return 2
         return benchmark(serial, ports, args.seconds, args.rate, record_sizes,
-                         transport=args.transport, sweep=sweep)
+                         transport=args.transport, sweep=sweep, device_names=device_names)
     except (OSError, ValueError, ModeChangeError) as error:
         print(f"대역폭 시험 실패 · {error}", file=sys.stderr)
         return 1

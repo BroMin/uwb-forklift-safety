@@ -159,13 +159,16 @@ class UsbBandwidthTests(unittest.TestCase):
         self.assertNotIn("IMU 24 B/개", output.getvalue())
 
     def test_device_selection_shows_j20_only_and_accepts_multiple(self):
-        ports = [SimpleNamespace(device=f"COM{i}", vid=0x1915, pid=0x520F, serial_number=str(i)) for i in (1, 2, 3)]
+        ports = [SimpleNamespace(device=f"COM{i}", vid=0x1915, pid=0x520F, serial_number=f"c{i:011x}") for i in (1, 2, 3)]
         ports.append(SimpleNamespace(device="COM4", vid=0x1366, pid=0x0105, serial_number="42"))
         output = io.StringIO()
         with (patch.object(bench.sys.stdin, "isatty", return_value=True),
+              patch.object(bench, "load_serial_map", return_value=({("PI4", "RX1"): ("42", "C00000000001")}, {})),
               patch("builtins.input", return_value="1, 3"), redirect_stdout(output)):
+            self.assertEqual(bench.registered_device_names(ports, "J9"), {"COM4": "PI4-RX1"})
             self.assertEqual(bench.select_ports(ports, None), ["COM1", "COM3"])
-        self.assertIn("COM2", output.getvalue())
+        self.assertIn("PI4-RX1 | COM1", output.getvalue())
+        self.assertIn("N/A | COM2", output.getvalue())
         self.assertNotIn("COM4", output.getvalue())
         self.assertEqual(bench.select_ports(ports, ["COM3", "COM1", "COM3"]), ["COM3", "COM1"])
 
@@ -295,18 +298,26 @@ class UsbBandwidthTests(unittest.TestCase):
                     capture.result = (2, 1000, 20)
             elif rate == last:
                 capture.result = (1, 1100, 0)
+            if connection is boards["COM1"]:
+                capture.finished, elapsed = 4, 2
+            else:
+                capture.finished, elapsed = 5, 1
             return capture, elapsed, cpu
 
         with (TemporaryDirectory() as tmp, patch.object(bench, "RESULT_DIR", Path(tmp)),
               patch.object(bench, "open_serial_port", side_effect=lambda serial, port, **kw: boards[port]),
               patch.object(bench, "measure", side_effect=lose_one), patch.object(scan, "sleep"),
               redirect_stdout(output)):
-            result = bench.benchmark(None, list(boards), 1, 0, {}, sweep=sweep)
+            result = bench.benchmark(None, list(boards), 1, 0, {}, sweep=sweep,
+                                     device_names={"COM1": "PI4-RX1"})
             with next(Path(tmp).glob("j20_*.csv")).open(encoding="utf-8", newline="") as log:
                 rows = list(csv.DictReader(log))
 
         self.assertEqual(result, 1)
         self.assertEqual(len(rows), 6)
+        self.assertEqual([row["device_name"] for row in rows], ["PI4-RX1", ""] * 3)
+        self.assertEqual([row["aggregate_rx_mb_s"] for row in rows], ["0.000341", "", "", "", "0.000341", ""])
+        self.assertIn("동시 합산 · 1,024 B · 0.000341 MB/s", output.getvalue())
         failed, peer = rows[2:4]
         self.assertEqual((failed["requested_kb_s"], failed["applied_kb_s"]), ("20", "19.968"))
         self.assertEqual((failed["lost_blocks"], failed["lost_bytes"], failed["loss_pct"]), ("1", "512", "50.000000"))
@@ -374,7 +385,8 @@ class UsbBandwidthTests(unittest.TestCase):
                 image = bench.save_sweep_plot(path)
             self.assertTrue(image.is_file())
 
-        tx_loss, rx_loss, rate_axis = savefig.call_args.args[0].axes
+        tx_loss, rx_loss, combined_axis, rate_axis = savefig.call_args.args[0].axes
+        self.assertEqual(len(combined_axis.lines), 0)
         first, second, ideal = rate_axis.lines
         self.assertEqual((list(first.get_xdata()), list(first.get_ydata())), ([50, 100], [50, 62.5]))
         self.assertEqual((list(second.get_xdata()), list(second.get_ydata())), ([40], [31.25]))
@@ -385,6 +397,38 @@ class UsbBandwidthTests(unittest.TestCase):
         self.assertEqual(first.get_color(), rx_loss.lines[0].get_color())
         self.assertEqual(len(tx_loss.lines), 1)
         self.assertEqual(len(rx_loss.lines), 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def test_plot_has_combined_loss_and_device_legends_in_all_panels(self):
+        from matplotlib.figure import Figure
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.csv"
+            path.write_text(
+                "port,device_name,requested_kb_s,tx_mb_s,rx_mb_s,loss_pct,sent_blocks,lost_blocks\n"
+                "COM1,PI4-RX1,100,0.09,0.09,0,100,0\n"
+                "COM2,,100,0.08,0.072,10,300,30\n"
+                "COM1,PI4-RX1,50,0.05,0.05,0,100,0\n"
+                "COM2,,50,0.049,0.049,0,100,0\n"
+                "COM1,PI4-RX1,200,0.13,0.13,0,100,0\n"
+                "COM2,,200,,,,,\n",
+                encoding="utf8",
+            )
+            with patch.object(Figure, "savefig", autospec=True, side_effect=Figure.savefig) as savefig:
+                bench.save_sweep_plot(path)
+
+        axes = savefig.call_args.args[0].axes
+        self.assertEqual([axis.get_title() for axis in axes], [
+            "Measured TX vs. block loss", "Measured RX vs. block loss",
+            "Combined TX vs. block loss", "Requested vs. measured TX",
+        ])
+        self.assertEqual([axis.get_subplotspec().get_geometry()[:2] for axis in axes], [(2, 2)] * 4)
+        for axis in axes:
+            self.assertEqual([item.get_text() for item in axis.get_legend().get_texts()][:2],
+                             ["PI4-RX1", "COM2"])
+        combined, = axes[2].lines
+        self.assertEqual([round(value, 3) for value in combined.get_xdata()], [0.099, 0.170])
+        self.assertEqual(list(combined.get_ydata()), [0, 7.5])
 
     def test_interrupt_restores_original_modes_before_closing_ports(self):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("SIMPLETX")}
