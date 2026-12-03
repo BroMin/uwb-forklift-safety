@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-web.py — 실시간 좌표 및 CIR 웹 뷰어
+web.py — 실시간 좌표·CIR·태그 가속도 웹 뷰어
 
 realtime.py가 저장하는 측위 CSV와 같은 실행의 센서 로그를 읽는다.
 앵커 배치와 기준 앵커는 run.config에서 읽는다.
@@ -35,7 +35,9 @@ else:
 # CSV 추적과 표시 상태
 
 CIR_ROLES = ('RX1', 'RX2', 'RX3', 'RX4')
-CIR_SCAN_BLOCK = 65536
+SENSOR_SCAN_BLOCK = 65536
+IMU_WINDOW_S = 5
+IMU_MAX_POINTS = 160
 
 LIMIT_M = 30.0                  # 화면에 사용할 좌표의 축별 한계 [m]
 
@@ -44,6 +46,7 @@ STATE = {
     'file': '',
     'csv_path': None,
     'cir': {},
+    'imu': deque(maxlen=IMU_MAX_POINTS),
     'rows': 0,
     'true': None,
     'bad': 0,
@@ -84,6 +87,7 @@ def tail(path, stop):
                     STATE['file'] = os.path.basename(cur)
                     STATE['csv_path'] = Path(cur)
                     STATE['cir'].clear()
+                    STATE['imu'].clear()
                     STATE['pts'].clear()
                     STATE['rows'] = 0
 
@@ -131,34 +135,47 @@ def matching_sensor_log(csv_path):
     return None
 
 
-def cir_log_record(line):
+def sensor_log_record(line):
     try:
         row = json.loads(line)
     except (ValueError, UnicodeError):
         return None
-    if not isinstance(row, dict) or row.get('kind') != 'cir':
+    if not isinstance(row, dict) or row.get('kind') not in ('cir', 'imu'):
         return None
-    anchor = row.get('anchor')
-    stamp, seq, ts = row.get('wall_s'), row.get('blink_seq'), row.get('rx_ts40')
-    samples, payload = row.get('samples'), row.get('iq48_base64')
+
+    kind, anchor = row['kind'], row.get('anchor')
+    stamp, seq = row.get('wall_s'), row.get('blink_seq')
     if (anchor not in CIR_ROLES or type(stamp) not in (int, float) or not math.isfinite(stamp)
-            or type(seq) is not int or not 0 <= seq < 256
-            or type(ts) is not int or not 0 <= ts < 1 << 40
-            or not valid_cir_payload(samples, payload)):
+            or type(seq) is not int or not 0 <= seq < 256):
         return None
-    return anchor, {'wall_s': stamp, 'blink_seq': seq, 'rx_ts40': ts, 'iq48_base64': payload}
+    record = {'wall_s': stamp, 'blink_seq': seq}
+    if kind == 'cir':
+        ts = row.get('rx_ts40')
+        payload = row.get('iq48_base64')
+        if type(ts) is not int or not 0 <= ts < 1 << 40 or not valid_cir_payload(row.get('samples'), payload):
+            return None
+        record.update(rx_ts40=ts, iq48_base64=payload)
+    else:
+        axes = row.get('xyz_mg')
+        if (not isinstance(axes, list) or len(axes) != 3
+                or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
+            return None
+        record['xyz_mg'] = axes
+    return kind, anchor, record
 
 
-def seed_cir_log(stream):
-    """뒤에서 읽어 RX마다 최신 행을 찾고, 미완성 마지막 행 앞에 커서를 둔다."""
+def seed_sensor_log(stream):
+    """뒤에서 읽어 최신 CIR과 최근 가속도를 모으고 미완성 행 앞에 커서를 둔다."""
     end = position = stream.seek(0, os.SEEK_END)
     complete_end = 0
     found_boundary = False
     remainder = b''
-    latest = {}
+    cir, imu = {}, []
+    imu_start = None
+    imu_window_complete = False
 
-    while position and len(latest) < len(CIR_ROLES):
-        start = max(0, position - CIR_SCAN_BLOCK)
+    while position and (len(cir) < len(CIR_ROLES) or not imu_window_complete):
+        start = max(0, position - SENSOR_SCAN_BLOCK)
         stream.seek(start)
         chunk = stream.read(position - start) + remainder
         remainder, *lines = chunk.split(b'\n')
@@ -168,32 +185,46 @@ def seed_cir_log(stream):
         if start == 0 and found_boundary:
             lines.insert(0, remainder)
         for line in reversed(lines):
-            if (record := cir_log_record(line)) is not None:
-                anchor, value = record
-                latest.setdefault(anchor, value)
-            if len(latest) == len(CIR_ROLES):
+            if (record := sensor_log_record(line)) is None:
+                continue
+            kind, anchor, value = record
+            stamp = value['wall_s']
+            if imu_start is None:
+                imu_start = stamp - IMU_WINDOW_S
+            if stamp < imu_start:
+                imu_window_complete = True
+            if kind == 'cir':
+                cir.setdefault(anchor, value)
+            elif not imu_window_complete and len(imu) < IMU_MAX_POINTS:
+                imu.append(value)
+            if len(cir) == len(CIR_ROLES) and imu_window_complete:
                 break
         position = start
 
     stream.seek(complete_end)
-    return latest
+    imu.reverse()
+    return cir, imu
 
 
-def read_cir_updates(stream):
-    """새로 완료된 행을 읽고 아직 쓰는 중인 행은 다음 갱신까지 기다린다."""
-    updates = {}
+def read_sensor_updates(stream):
+    """완료된 센서 행만 읽고 마지막 미완성 행은 다음 갱신까지 기다린다."""
+    cir = {}
+    imu = deque(maxlen=IMU_MAX_POINTS)
     while True:
         position = stream.tell()
         line = stream.readline()
         if not line.endswith(b'\n'):
             stream.seek(position)
-            return updates
-        if (record := cir_log_record(line)) is not None:
-            anchor, value = record
-            updates[anchor] = value
+            return cir, imu
+        if (record := sensor_log_record(line)) is not None:
+            kind, anchor, value = record
+            if kind == 'cir':
+                cir[anchor] = value
+            else:
+                imu.append(value)
 
 
-def tail_cir(stop):
+def tail_sensors(stop):
     current = None
     stream = None
     try:
@@ -209,18 +240,24 @@ def tail_cir(stop):
                 try:
                     if stream is None:
                         stream = current.open('rb')
-                        updates = seed_cir_log(stream)
+                        cir, imu = seed_sensor_log(stream)
                     else:
-                        updates = read_cir_updates(stream)
+                        cir, imu = read_sensor_updates(stream)
                 except OSError:
                     if stream is not None:
                         stream.close()
                         stream = None
                 else:
-                    if updates:
+                    if cir or imu:
                         with STATE['lock']:
                             if current == matching_sensor_log(STATE['csv_path']):
-                                STATE['cir'].update(updates)
+                                STATE['cir'].update(cir)
+                                history = STATE['imu']
+                                history.extend(imu)
+                                if imu:
+                                    cutoff = history[-1]['wall_s'] - IMU_WINDOW_S
+                                    while history[0]['wall_s'] < cutoff:
+                                        history.popleft()
             stop.wait(0.2)
     finally:
         if stream is not None:
@@ -238,6 +275,17 @@ body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
 #position{display:grid;grid-template-columns:repeat(2,minmax(0,520px));gap:14px;align-items:start}
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
 #info{line-height:1.9}
+#imu{margin:12px 0;padding:10px;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+#imu header{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+#imu h2{font-size:14px;font-weight:600;margin:0}
+#imu-meta{color:#a6a398;font-size:12px;text-align:right;font-variant-numeric:tabular-nums}
+#imu-meta.stale{color:#f0997b}
+#imu-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0 4px}
+.imu-axis{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px}
+.imu-axis b{color:inherit;font-size:12px}
+.imu-axis output{font-size:clamp(12px,1.6vw,20px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.imu-x{color:#85B7EB}.imu-y{color:#5DCAA5}.imu-z{color:#EFBD6C}
+#imu-chart{width:100%;border:0;border-radius:0}
 #cir{display:grid;gap:8px;min-width:0}
 #cir h2{font-size:14px;font-weight:600;margin:0 0 2px;color:#e8e6dd}
 #cir figure{margin:0}
@@ -255,6 +303,15 @@ b{font-weight:500;color:#fff}
     <canvas id=map width=520 height=520></canvas>
     <div>
       <canvas id=ts width=520 height=200></canvas>
+      <section id=imu aria-labelledby=imu-title>
+        <header><h2 id=imu-title>태그 가속도 · mg</h2><span id=imu-meta>수신 대기</span></header>
+        <div id=imu-values>
+          <div class="imu-axis imu-x"><b>X</b><output id=imu-x aria-label="X 가속도">—</output></div>
+          <div class="imu-axis imu-y"><b>Y</b><output id=imu-y aria-label="Y 가속도">—</output></div>
+          <div class="imu-axis imu-z"><b>Z</b><output id=imu-z aria-label="Z 가속도">—</output></div>
+        </div>
+        <canvas id=imu-chart width=500 height=124 role=img aria-label="태그의 최근 5초 X Y Z 가속도"></canvas>
+      </section>
       <div id=info></div>
     </div>
   </div>
@@ -268,6 +325,11 @@ const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : n
 const map=document.getElementById('map'), mc=map.getContext('2d');
 const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const info=document.getElementById('info');
+const IMU_WINDOW=IMU_WINDOW_JSON;
+const imuCanvas=document.getElementById('imu-chart'), imuCtx=imuCanvas.getContext('2d');
+const imuMeta=document.getElementById('imu-meta');
+const imuOutputs=['imu-x','imu-y','imu-z'].map(id=>document.getElementById(id));
+const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
 let pts=[], file='', rows=0, bad=0, SPAN=SPAN_JSON, TRAIL=TRAIL_JSON;
 const cirSection=document.getElementById('cir');
 const cirPanels=['RX1','RX2','RX3','RX4'].map(name=>{
@@ -462,6 +524,65 @@ function drawCir(){
     ctx.stroke();
   }
 }
+function drawImu(samples,serverTime){
+  const latest=samples.at(-1);
+  const age=latest?Math.max(0,serverTime-latest.wall_s):0;
+  const blink=latest?.blink_seq.toString(16).padStart(2,'0').toUpperCase();
+  imuMeta.textContent=latest?'Blink '+blink+(age>=2?' · '+age.toFixed(1)+'초 전':''):'수신 대기';
+  imuMeta.classList.toggle('stale',Boolean(latest && age>=2));
+  imuOutputs.forEach((output,axis)=>{
+    const value=latest?.xyz_mg[axis];
+    output.textContent=value===undefined?'—':value.toLocaleString('en-US',{signDisplay:'exceptZero'});
+  });
+
+  const end=latest?.wall_s??0;
+  const recent=samples.filter(sample=>sample.wall_s>=end-IMU_WINDOW);
+  const peak=Math.max(1000,...recent.flatMap(sample=>sample.xyz_mg.map(Math.abs)));
+  const scale=Math.ceil(peak/500)*500;
+  const left=43,right=imuCanvas.width-15,top=10,bottom=imuCanvas.height-22;
+  const X=seconds=>right+(right-left)*seconds/IMU_WINDOW;
+  const Y=value=>top+(bottom-top)*(scale-value)/(2*scale);
+  imuCtx.clearRect(0,0,imuCanvas.width,imuCanvas.height);
+  imuCtx.fillStyle='#aba89d';
+  imuCtx.strokeStyle='#35352c';
+  imuCtx.lineWidth=1;
+  imuCtx.font='11px system-ui';
+  imuCtx.beginPath();
+  imuCtx.textAlign='right';
+  for(const value of [scale,0,-scale]){
+    const y=Y(value);
+    imuCtx.moveTo(left,y);imuCtx.lineTo(right,y);
+    imuCtx.fillText(value.toLocaleString(),left-5,y+4);
+  }
+  imuCtx.textAlign='center';
+  for(const seconds of [-IMU_WINDOW,-IMU_WINDOW/2,0]){
+    const x=X(seconds);
+    imuCtx.moveTo(x,top);imuCtx.lineTo(x,bottom);
+    imuCtx.fillText(seconds+' s',x,imuCanvas.height-5);
+  }
+  imuCtx.stroke();
+
+  imuColors.forEach((color,axis)=>{
+    imuCtx.strokeStyle=color;
+    imuCtx.fillStyle=color;
+    imuCtx.lineWidth=1.5;
+    imuCtx.beginPath();
+    let previous=null;
+    for(const sample of recent){
+      const x=X(sample.wall_s-end),y=Y(sample.xyz_mg[axis]);
+      if(previous===null || sample.wall_s-previous>0.5)imuCtx.moveTo(x,y);
+      else imuCtx.lineTo(x,y);
+      previous=sample.wall_s;
+    }
+    imuCtx.stroke();
+    if(latest){
+      imuCtx.beginPath();
+      imuCtx.arc(right,Y(latest.xyz_mg[axis]),2.4,0,2*Math.PI);
+      imuCtx.fill();
+    }
+  });
+}
+
 async function tick(){
   try{
     const r=await fetch('/data',{cache:'no-store'});const j=await r.json();
@@ -469,6 +590,7 @@ async function tick(){
     if(j.span)SPAN=j.span;
     if(j.trail)TRAIL=j.trail;
     drawMap();drawTs();stats();
+    drawImu(j.imu||[],j.server_time);
     updateCir(cirPanels,j.cir||{});
     drawCir();
   }catch(e){}
@@ -491,6 +613,8 @@ class H(BaseHTTPRequestHandler):
                     'pts': list(STATE['pts'])[-400:],
                     'file': STATE['file'],
                     'cir': STATE['cir'],
+                    'imu': list(STATE['imu']),
+                    'server_time': time.time(),
                     'rows': STATE['rows'],
                     'bad': STATE.get('bad', 0),
                     'span': STATE['span'],
@@ -507,7 +631,8 @@ class H(BaseHTTPRequestHandler):
                 .replace('MASTER_JSON', json.dumps(self.server.uwb_config.master))
                 .replace('TRUE_JSON', json.dumps(STATE['true']))
                 .replace('SPAN_JSON', json.dumps(STATE['span']))
-                .replace('TRAIL_JSON', json.dumps(STATE['trail'])))
+                .replace('TRAIL_JSON', json.dumps(STATE['trail']))
+                .replace('IMU_WINDOW_JSON', json.dumps(IMU_WINDOW_S)))
         body = page.encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -542,7 +667,7 @@ def main():
     stop = threading.Event()
     watchers = (
         threading.Thread(target=tail, args=(path, stop), daemon=True),
-        threading.Thread(target=tail_cir, args=(stop,), daemon=True),
+        threading.Thread(target=tail_sensors, args=(stop,), daemon=True),
     )
     for watcher in watchers:
         watcher.start()
