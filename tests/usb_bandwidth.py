@@ -1,6 +1,7 @@
 """J9 UART 또는 J20 USB CDC에서 받은 테스트 프레임의 속도와 무결성을 측정한다."""
 
 import argparse
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 import csv
@@ -124,12 +125,38 @@ class Capture:
                 and self.missing == self.corrupt == self.reordered == 0)
 
 
-def registered_device_names(ports, transport):
+def registered_device_names(ports, transport, serial_map=None):
     matches, normalize, index = (is_j9, j9_serial_number, 0) if transport == "J9" else (is_j20, j20_serial_number, 1)
-    serial_map, _ = load_serial_map(SERIAL_MAP, [])
+    if serial_map is None:
+        serial_map, _ = load_serial_map(SERIAL_MAP, [])
     codes_by_serial = registered_port_codes(serial_map, index)
     return {port.device: format_module_codes(codes, False) for port in ports
             if matches(port) and (codes := codes_by_serial.get(normalize(port.serial_number)))}
+
+
+def registered_j20_ports(ports, serial_map):
+    """등록표에서 양쪽 일련번호가 서로 유일하게 대응하는 포트만 찾는다."""
+    j9_pairs = defaultdict(set)
+    j20_pairs = defaultdict(set)
+    for j9, j20 in serial_map.values():
+        if j9 and j20:
+            j9_pairs[j9].add(j20)
+            j20_pairs[j20].add(j9)
+    connected_j9, connected_j20 = defaultdict(list), defaultdict(list)
+    for port in ports:
+        if is_j9(port) and (number := j9_serial_number(port.serial_number)):
+            connected_j9[number].append(port.device)
+        elif is_j20(port) and (number := j20_serial_number(port.serial_number)):
+            connected_j20[number].append(port.device)
+
+    result = {}
+    for j9, devices in connected_j9.items():
+        candidates = j9_pairs.get(j9, ())
+        if len(devices) == len(candidates) == 1:
+            j20, = candidates
+            if len(j20_pairs[j20]) == len(connected_j20[j20]) == 1:
+                result[devices[0]] = connected_j20[j20][0]
+    return result
 
 
 def select_ports(ports, devices, *, transport="J20", non_interactive=False, device_names=None):
@@ -164,14 +191,29 @@ def select_ports(ports, devices, *, transport="J20", non_interactive=False, devi
     return [choices[number] for number in choice.split(",")] if choice else []
 
 
-def read_status(connection):
+def read_status(connection, *, allow_no_response=False):
     reader = SerialReader(connection)
     connection.reset_input_buffer()
     if not query_with_retry(reader, b"STAT", "info", COMMAND_TIMEOUT):
+        if allow_no_response:
+            return None
         raise ModeChangeError("STAT 응답이 없습니다.")
     if "DWM3001CDK" not in reader.info["Device"].upper():
         raise ModeChangeError("DWM3001CDK 장치를 확인하지 못했습니다.")
     return reader
+
+
+def read_original_status(serial, stack, connection, j20_port, *, try_j20):
+    reader = read_status(connection, allow_no_response=try_j20)
+    if reader is not None:
+        return reader
+    if not j20_port:
+        raise ModeChangeError("STAT 응답이 없습니다. 일련번호표에 유일하게 대응하는 J20 포트가 연결돼 있지 않습니다.")
+    try:
+        j20 = stack.enter_context(closing(open_serial_port(serial, j20_port, timeout=0.05, write_timeout=1)))
+        return read_status(j20)
+    except (OSError, ModeChangeError) as error:
+        raise ModeChangeError(f"등록된 J20 [{j20_port}] 확인 실패. {error}") from error
 
 
 def saved_mode(reader):
@@ -200,11 +242,21 @@ def finish_without_interrupt():
         signal.signal(signal.SIGINT, previous)
 
 
-def restore_modes(prepared):
+def send_uart_route(connection, enabled):
+    command = b"UART 1\r" if enabled else b"UART 0\r"
+    if connection.write(command) != len(command):
+        raise OSError("UART 전환 명령을 모두 보내지 못했습니다.")
+
+
+def restore_modes(prepared, switched):
     failed = False
     for port, (connection, mode) in prepared.items():
         for _ in range(2):
             try:
+                if port in switched:
+                    # J20은 출력이 J9으로 향할 때도 명령을 받는다.
+                    connection = switched[port]
+                    send_uart_route(connection, False)
                 apply_mode(read_status(connection), mode, COMMAND_TIMEOUT)
             except (OSError, ModeChangeError) as error:
                 problem = str(error)
@@ -212,7 +264,8 @@ def restore_modes(prepared):
                 print(f"[{port}] 복원 확인 · {mode_label(*mode)}", flush=True)
                 break
         else:
-            print(f"[{port}] 복원 미확인 · 원래 모드 {mode_label(*mode)} · {problem}", file=sys.stderr)
+            route = "J20 출력 및 " if port in switched else ""
+            print(f"[{port}] 복원 미확인 · {route}원래 모드 {mode_label(*mode)} · {problem}", file=sys.stderr)
             failed = True
     return failed
 
@@ -460,6 +513,7 @@ def save_sweep_plot(path):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
+    from matplotlib.ticker import StrMethodFormatter
 
     fig = Figure(figsize=(11, 8), dpi=150, constrained_layout=True)
     FigureCanvasAgg(fig)
@@ -502,6 +556,8 @@ def save_sweep_plot(path):
     combined_axis.legend(handles=participants, title="Port", loc="best", fontsize="small",
                          handlelength=0, handletextpad=0)
 
+    if baud_plot:
+        requested_axis.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
     if requested_tx:
         x_limit = requested_axis.get_xlim()[1]
         y_limit = requested_axis.get_ylim()[1]
@@ -523,8 +579,10 @@ def save_sweep_plot(path):
     return image
 
 
-def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=(), baud_sweep=(), device_names=None):
+def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=(), baud_sweep=(),
+              device_names=None, j20_ports=None):
     device_names = device_names or {}
+    j20_ports = j20_ports or {}
     is_sweep = bool(sweep or baud_sweep)
     with ExitStack() as stack:
         original = {}
@@ -533,12 +591,12 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                 connection = stack.enter_context(closing(open_serial_port(
                     serial, port, timeout=0.05, write_timeout=1,
                 )))
-                reader = read_status(connection)
+                reader = read_original_status(serial, stack, connection, j20_ports.get(port),
+                                              try_j20=transport == "J9")
                 mode = saved_mode(reader)
             except (OSError, ModeChangeError) as error:
-                hint = " J9 UART 출력이 꺼져 있으면 대기 상태에서 J20으로 UART 1을 실행하세요." if transport == "J9" else ""
-                raise ModeChangeError(f"[{port}] 원래 모드를 확인할 수 없습니다. {error}{hint}") from error
-            original[port] = reader, mode
+                raise ModeChangeError(f"[{port}] 원래 모드를 확인할 수 없습니다. {error}") from error
+            original[port] = connection, reader, mode
             print(f"[{port}] 원래 모드 · {mode_label(*mode)}", flush=True)
 
         if is_sweep:
@@ -554,14 +612,22 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
         all_trials_ok = True
         best = {}
         prepared = {}
+        switched = {}
         try:
-            for port, (reader, mode) in original.items():
+            for port, (connection, reader, mode) in original.items():
                 # STOP이 실행됐어도 확인 응답을 놓칠 수 있으므로 먼저 복원 대상으로 남긴다.
                 prepared[port] = reader.connection, mode
                 try:
                     apply_mode(reader, ("NONE", None), COMMAND_TIMEOUT)
+                    if reader.connection is not connection:
+                        switched[port] = reader.connection
+                        send_uart_route(reader.connection, True)
+                        read_status(connection)
+                        prepared[port] = connection, mode
+                        print(f"[{port}] J20 → J9 출력 전환 확인", flush=True)
                 except (OSError, ModeChangeError) as error:
-                    raise ModeChangeError(f"[{port}] 테스트 모드 준비 실패. {error}") from error
+                    detail = "J20 → J9 출력 전환 실패" if port in switched else "테스트 모드 준비 실패"
+                    raise ModeChangeError(f"[{port}] {detail}. {error}") from error
             if baud_sweep:
                 total = len(baud_sweep)
                 trials = ((None, 0, baudrate) for baudrate in baud_sweep)
@@ -601,7 +667,7 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
                     break
         finally:
             with finish_without_interrupt():
-                restore_failed = restore_modes(prepared)
+                restore_failed = restore_modes(prepared, switched)
 
     successful = all_trials_ok and not restore_failed
     if is_sweep:
@@ -713,14 +779,17 @@ def main(argv=None):
 
     try:
         detected = list_ports.comports()
-        device_names = registered_device_names(detected, args.transport)
+        serial_map, _ = load_serial_map(SERIAL_MAP, [])
+        device_names = registered_device_names(detected, args.transport, serial_map)
+        j20_ports = registered_j20_ports(detected, serial_map) if args.transport == "J9" else {}
         ports = select_ports(detected, args.port, transport=args.transport,
                              non_interactive=args.non_interactive, device_names=device_names)
         if not ports:
             return 2
         return benchmark(serial, ports, args.seconds, args.rate, record_sizes,
                          transport=args.transport, sweep=sweep,
-                         baud_sweep=tuple(dict.fromkeys(args.baud_sweep or ())), device_names=device_names)
+                         baud_sweep=tuple(dict.fromkeys(args.baud_sweep or ())),
+                         device_names=device_names, j20_ports=j20_ports)
     except (OSError, ValueError, ModeChangeError) as error:
         print(f"대역폭 시험 실패 · {error}", file=sys.stderr)
         return 1

@@ -111,6 +111,31 @@ class SimulatedBoard:
         return len(wire)
 
 
+class SimulatedPort:
+    def __init__(self, board, name):
+        self.board = board
+        self.name = name
+        self.commands = []
+        self.closed = False
+
+    def __getattr__(self, name):
+        return getattr(self.board, name)
+
+    def close(self):
+        self.closed = True
+
+    def write(self, wire):
+        command = wire.decode().strip()
+        self.commands.append(command)
+        if command in ("UART 1", "UART 0"):
+            assert self.name == "J20"
+            assert self.board.app == "NONE"
+            self.board.route = "J9" if command == "UART 1" else "J20"
+        elif self.board.route == self.name:
+            self.board.write(wire)
+        return len(wire)
+
+
 class UsbBandwidthTests(unittest.TestCase):
     def test_checks_fragmented_frames_and_ignores_another_session(self):
         capture = bench.Capture(7)
@@ -236,6 +261,82 @@ class UsbBandwidthTests(unittest.TestCase):
         self.assertFalse(any(command.startswith("USBTEST ") for command in board.commands))
         self.assertEqual((board.app, board.sync_master), ("LISTENER", True))
         self.assertIn("J9 포트 1개", output.getvalue())
+
+    def test_j9_auto_switch_uses_j20_and_restores_original_mode(self):
+        board = SimulatedBoard("LISTENER", True)
+        board.route = "J20"
+        ports = {name: SimulatedPort(board, name) for name in ("J9", "J20")}
+        detected = [
+            SimpleNamespace(device="J9", vid=0x1366, pid=0x0105, serial_number="000760144486"),
+            SimpleNamespace(device="J20", vid=0x1915, pid=0x520F, serial_number="EE6079B561E6"),
+        ]
+        modules = {
+            "serial": SimpleNamespace(),
+            "serial.tools": SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: detected)),
+        }
+        output = io.StringIO()
+        with (patch.dict(bench.sys.modules, modules),
+              patch.object(bench, "load_serial_map", return_value=(
+                  {("PI4", "RX2"): ("760144486", "EE6079B561E6")}, {},
+              )),
+              patch.object(bench, "open_serial_port", side_effect=lambda serial, port, **kw: ports[port]),
+              patch.object(bench, "COMMAND_TIMEOUT", 0.02), patch.object(scan, "sleep"),
+              redirect_stdout(output)):
+            self.assertEqual(bench.main(["--transport", "J9", "--port", "J9", "--seconds", "1"]), 0)
+
+        self.assertEqual((board.route, board.app, board.sync_master), ("J20", "LISTENER", True))
+        commands = ports["J20"].commands
+        self.assertLess(commands.index("STOP"), commands.index("UART 1"))
+        self.assertLess(commands.index("UART 0"), commands.index("LISTENER"))
+        self.assertEqual(commands.count("UART 1"), 1)
+        self.assertEqual(commands.count("UART 0"), 1)
+        self.assertTrue(any(command.startswith("UARTTEST 1 0 ") for command in ports["J9"].commands))
+        self.assertTrue(all(port.closed for port in ports.values()))
+        self.assertIn("J20 → J9 출력 전환 확인", output.getvalue())
+
+    def test_j9_auto_switch_cleans_up_when_j9_confirmation_is_lost(self):
+        board = SimulatedBoard("SIMPLETX")
+        board.route = "J20"
+        j20 = SimulatedPort(board, "J20")
+        j9 = SimulatedPort(board, "J9")
+        with (patch.object(bench, "open_serial_port", side_effect=[j9, j20]),
+              patch.object(j9, "write", side_effect=len),
+              patch.object(bench, "COMMAND_TIMEOUT", 0.02), patch.object(scan, "sleep"),
+              patch.object(bench, "measure_together") as measure, redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(bench.ModeChangeError, "J20 → J9 출력 전환 실패"):
+                bench.benchmark(None, ["J9"], 1, 0, {}, transport="J9", j20_ports={"J9": "J20"})
+
+        measure.assert_not_called()
+        self.assertEqual((board.route, board.app), ("J20", "SIMPLETX"))
+        self.assertEqual([cmd for cmd in j20.commands if cmd.startswith("UART ")], ["UART 1", "UART 0"])
+
+    def test_j9_auto_switch_leaves_existing_j9_route_unchanged(self):
+        board = SimulatedBoard("SIMPLETX")
+        output = io.StringIO()
+        with (patch.object(bench, "open_serial_port", return_value=board) as open_port,
+              patch.object(scan, "sleep"), redirect_stdout(output)):
+            self.assertEqual(bench.benchmark(None, ["J9"], 1, 0, {}, transport="J9",
+                                             j20_ports={"J9": "J20"}), 0)
+
+        open_port.assert_called_once_with(None, "J9", timeout=0.05, write_timeout=1)
+        self.assertFalse(any(command.startswith("UART ") for command in board.commands))
+        self.assertEqual(board.app, "SIMPLETX")
+
+    def test_j9_auto_switch_pairs_only_unambiguous_registered_serials(self):
+        j9 = SimpleNamespace(device="COM9", vid=0x1366, pid=0x0105, serial_number="000760197764")
+        j20 = SimpleNamespace(device="COM20", vid=0x1915, pid=0x520F, serial_number="c9271905ee87")
+        entry = ("760197764", "C9271905EE87")
+        registered = {("PI4", "TAG"): entry, ("PI5", "TAG"): (entry[0], "")}
+
+        self.assertEqual(bench.registered_j20_ports([j9, j20], registered), {"COM9": "COM20"})
+        self.assertEqual(bench.registered_j20_ports([j9], registered), {})
+        duplicate = SimpleNamespace(**{**vars(j20), "device": "COM21"})
+        self.assertEqual(bench.registered_j20_ports([j9, j20, duplicate], registered), {})
+        for conflicting in (("760144486", entry[1]), (entry[0], "EE6079B561E6")):
+            with self.subTest(conflicting=conflicting):
+                self.assertEqual(bench.registered_j20_ports(
+                    [j9, j20], {**registered, ("PI4", "RX2"): conflicting},
+                ), {})
 
     def test_unrestorable_initial_mode_prevents_all_stops(self):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("INITF")}
@@ -518,6 +619,9 @@ class UsbBandwidthTests(unittest.TestCase):
         axis = savefig.call_args.args[0].axes[3]
         measured, nominal = axis.lines
         self.assertEqual(axis.get_xlabel(), "UART baud rate")
+        self.assertEqual(axis.xaxis.get_major_formatter()(230400), "230,400")
+        self.assertEqual(axis.xaxis.get_major_formatter()(1000000), "1,000,000")
+        self.assertIn("100,000", [label.get_text() for label in axis.get_xticklabels()])
         self.assertEqual(list(measured.get_xdata()), [230400, 250000])
         self.assertEqual(list(measured.get_ydata()), [23, 25])
         self.assertAlmostEqual(nominal.get_ydata()[-1], nominal.get_xdata()[-1] / 10_000)
