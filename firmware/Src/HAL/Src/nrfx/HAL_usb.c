@@ -37,6 +37,7 @@
 #endif
 
 static volatile bool tx_pending = false;
+static volatile uint32_t port_session;
 static UsbTxDoneCallback volatile tx_done_callback;
 
 static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const *p_inst, app_usbd_cdc_acm_user_event_t event);
@@ -75,6 +76,10 @@ static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const *p_inst, app_usb
     {
         case APP_USBD_CDC_ACM_USER_EVT_PORT_OPEN:
         {
+            if (++port_session == 0)
+            {
+                port_session = 1;
+            }
             tx_pending = false;
             bsp_board_led_on(LED_CDC_ACM_OPEN);
 
@@ -234,6 +239,16 @@ static bool isTxBufferEmpty(void)
     return tx_pending == false;
 }
 
+static uint32_t getPortSession(void)
+{
+    uint32_t dtr = 0;
+    if (app_usbd_cdc_acm_line_state_get(&m_app_cdc_acm, APP_USBD_CDC_ACM_LINE_STATE_DTR, &dtr) != NRF_SUCCESS)
+    {
+        return 0;
+    }
+    return dtr ? port_session : 0;
+}
+
 static void deca_usb_set_tx_done_callback(UsbTxDoneCallback callback)
 {
     tx_done_callback = callback;
@@ -252,4 +267,5 @@ const struct hal_usb_s Usb = {
     .receive = NULL,
     .update = &InterfaceUsbUpdate,
     .isTxBufferEmpty = &isTxBufferEmpty,
+    .getPortSession = &getPortSession,
     .setTxDoneCallback = &deca_usb_set_tx_done_callback};

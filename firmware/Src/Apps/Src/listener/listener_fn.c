@@ -18,6 +18,7 @@
 #include "cmd.h"
 #include "EventManager.h"
 #include "listener.h"
+#include "listener_cir.h"
 #include "reporter.h"
 #include "qmalloc.h"
 #include "qirq.h"
@@ -33,6 +34,27 @@ const char COMMENT_LISTENER[] = {"Listen for the UWB packets using the UWB confi
 extern const app_definition_t helpers_app_listener[];
 
 extern volatile bool g_sync_master;
+
+#ifdef USB_ENABLE
+static const char COMMENT_CIR[] = {"Enable/disable J20 CIR reports for tag Blinks. Usage: CIR 1"};
+
+REG_FN(f_cir)
+{
+    int value;
+    char extra;
+    int fields = sscanf(text, "%*s %d %c", &value, &extra);
+    if (fields == 1 && (value == 0 || value == 1))
+    {
+        listener_set_cir(value == 1);
+    }
+    else if (fields > 0)
+    {
+        return CMD_FN_RET_KO;
+    }
+    diag_printf("CIR: %d\r\n", listener_get_cir() ? 1 : 0);
+    return CMD_FN_RET_OK;
+}
+#endif
 
 const char COMMENT_SYNCM[] = {"Enable/disable sync master TX. Usage: SYNCM 1"};
 
@@ -108,4 +130,7 @@ const struct command_s known_app_listener[] __attribute__((section(".known_comma
 const struct command_s known_subcommands_listener[] __attribute__((section(".known_app_subcommands"))) = {
     {"LSTAT", mAPP, f_lstat,  COMMENT_LSTAT},
     {"SYNCM", mAPP, f_syncm,  COMMENT_SYNCM},
+#ifdef USB_ENABLE
+    {"CIR", mAPP, f_cir, COMMENT_CIR},
+#endif
 };

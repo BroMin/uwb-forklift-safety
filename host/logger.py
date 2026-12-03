@@ -10,38 +10,32 @@ import threading
 if __package__:
     from .common.constants import ANCHOR_ROLES, LOG_DIR, PI_GROUPS
     from .common.serial import find_uwb_ports, open_serial_port
+    from .common.sensors import cir_output, serial_report_lines
 else:
     from common.constants import ANCHOR_ROLES, LOG_DIR, PI_GROUPS
     from common.serial import find_uwb_ports, open_serial_port
+    from common.sensors import cir_output, serial_report_lines
 
 
 # 앵커별 수신과 공용 로그 기록
 
-def log_port(serial, port, role, stop, log, log_lock):
-    """시리얼 조각을 한 줄로 모은 뒤 분석기에 필요한 앵커 이름을 붙인다."""
+def log_port(serial, port, role, stop, log, log_lock, enable_cir=False):
+    """앵커 이름과 수신 시각을 붙여 원시 보고를 저장한다."""
     try:
-        with closing(open_serial_port(serial, port, timeout=1)) as connection:
+        with closing(open_serial_port(serial, port, timeout=0.2, write_timeout=1)) as connection:
             print(f"[{role}] J20 접속 {port}")
-            pending = b""
-            while not stop.is_set():
-                chunk = connection.readline()
-                if not chunk:
-                    continue
-                pending += chunk
-                if not chunk.endswith(b"\n"):
-                    continue
-                line = pending.decode("utf-8", errors="ignore").rstrip("\r\n")
-                pending = b""
-                if not line:
-                    continue
-
-                # 타임스탬프 생성과 기록을 같은 잠금 안에서 처리한다.
-                with log_lock:
-                    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-                    entry = f"[{timestamp}] [{role}] {line}\n"
-                    log.write(entry)
-                    log.flush()
-                    print(entry, end="")
+            with cir_output(connection, enable_cir):
+                for line in serial_report_lines(connection, stop):
+                    if not line:
+                        continue
+                    with log_lock:
+                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+                        entry = f"[{timestamp}] [{role}] {line}\n"
+                        log.write(entry)
+                        log.flush()
+                        # CIR 표본은 파일에 기록하고 터미널에는 상태 응답만 표시한다.
+                        if not line.startswith("CIR: ") or line in ("CIR: 0", "CIR: 1"):
+                            print(entry, end="")
     except (serial.SerialException, OSError) as error:
         print(f"[{role}] J20 오류 ({port}): {error}", file=sys.stderr)
 
@@ -51,6 +45,7 @@ def log_port(serial, port, role, stop, log, log_lock):
 def main():
     parser = argparse.ArgumentParser(description="등록된 RX1~RX4의 J20 보고를 하나의 분석용 로그로 저장합니다.")
     parser.add_argument("--mode", type=int, choices=PI_GROUPS, default=2, help="1=Pi5, 2=Pi4 (기본 2)")
+    parser.add_argument('--cir', action='store_true', help='연결된 모든 J20 앵커의 CIR 수집')
     args = parser.parse_args()
 
     try:
@@ -78,7 +73,7 @@ def main():
         threads = []
         try:
             for role, port in ports.items():
-                thread = threading.Thread(target=log_port, args=(serial, port, role, stop, log, log_lock))
+                thread = threading.Thread(target=log_port, args=(serial, port, role, stop, log, log_lock, args.cir))
                 thread.start()
                 threads.append(thread)
             for thread in threads:

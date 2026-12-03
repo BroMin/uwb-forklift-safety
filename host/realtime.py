@@ -25,6 +25,7 @@ CSV에 왕복 측정량과 거리차 보정 전 dt를 저장하므로 --replay�
 """
 
 import argparse
+import base64
 import csv
 import datetime
 import os
@@ -42,6 +43,7 @@ if __package__:
     from .common.positioning import fit_predict, make_xy_solver, tof_cnt
     from .common.config import RUN_CONFIG, load_run_config
     from .common.protocol import read_timestamp, unwrapper
+    from .common.sensors import SensorLog, cir_output, serial_report_lines
     from .common.serial import find_uwb_ports, open_serial_port
 else:
     from common.constants import (
@@ -50,6 +52,7 @@ else:
     from common.positioning import fit_predict, make_xy_solver, tof_cnt
     from common.config import RUN_CONFIG, load_run_config
     from common.protocol import read_timestamp, unwrapper
+    from common.sensors import SensorLog, cir_output, serial_report_lines
     from common.serial import find_uwb_ports, open_serial_port
 
 # 실시간 추적 설정과 보고 형식
@@ -448,76 +451,50 @@ class Tracker:
 
 
 # 시리얼 보고 수신
-def reader(serial, port, name, tr, stop, transport='J20'):
-    """
-    앵커 한 대의 USB 시리얼 보고를 읽고 공유 Tracker로 전달하는 스레드 함수
-    port: 설정에 따라 찾은 시리얼 포트 경로
-    name: 앵커 이름
-    tr:   공유 트래커
-    stop: 공통 종료 신호
-    종료 신호 또는 읽기 오류로 반복을 빠져나오면 포트를 닫음
-    """
-    #[3]: 포트 연결 시도 (읽기 타임아웃 0.2초, 연결 실패 시 이 reader 종료)
+def reader(serial, port, name, tr, stop, transport='J20', sensor_log=None, enable_cir=False):
+    """앵커의 시리얼 보고를 측위와 센서 로그에 전달한다."""
     try:
-        ser = open_serial_port(serial, port, timeout=0.2)
-    except (serial.SerialException, OSError) as e:
-        print(f'[{name}] {transport} 오픈 실패 ({port}): {e}', file=sys.stderr)
+        ser = open_serial_port(serial, port, timeout=0.2, write_timeout=1)
+    except (serial.SerialException, OSError) as error:
+        print(f'[{name}] {transport} 오픈 실패 ({port}): {error}', file=sys.stderr)
         return
 
-    #[4]: 접속 확인 후 종료 신호가 올 때까지 수신 데이터를 해석해 트래커에 전달
     print(f'[{name}] {transport} 접속 {port}')
-    buf = ''
-    while not stop.is_set():
-        #[4-1]: 도착한 바이트 읽기 (없으면 1바이트를 최대 0.2초 기다림)
-        try:
-            chunk = ser.read(ser.in_waiting or 1).decode('utf-8', 'ignore') #UTF-8 문자열로 변환하고 해석할 수 없는 바이트는 무시
-        except Exception as e:
-            print(f'[{name}] 읽기 오류: {e}')
-            break
-        if not chunk:
-            continue
+    try:
+        with cir_output(ser, enable_cir):
+            for line in serial_report_lines(ser, stop):
+                if line.startswith('CIR: '):
+                    if enable_cir and line == 'CIR: 1':
+                        print(f'[{name}] CIR 수집 켜짐')
+                    elif enable_cir and sensor_log is not None:
+                        sensor_log.record_cir(name, line)
+                    continue
 
-        #[4-2]: 수신 문자열을 모아 줄바꿈으로 끝난 한 줄씩 꺼내기
-        buf += chunk
-        while '\n' in buf:
-            #[4-2-1]: 첫 번째 줄만 꺼내고 나머지는 다음 처리에 사용하도록 buf에 유지
-            line, buf = buf.split(sep      = '\n', 
-                                  maxsplit = 1)
-            line = line.strip()
-            if not line:
-                continue
+                match = TXTS_RE.search(line)
+                if match:
+                    if name == tr.master:
+                        tr.on_txts(int(match.group('seq'), 16), int(match.group('ts'), 16))
+                    continue
 
-            #[4-2-2]: TXTS 보고이면 마스터의 Sync 송신 시각을 트래커에 전달
-            m = TXTS_RE.search(line)
-            if m:
-                if name == tr.master:
-                    # 시퀀스와 40비트 시각의 16진수 문자열을 정수로 변환
-                    tr.on_txts(int(m.group('seq'), 16), int(m.group('ts'), 16))
-                continue
+                match = LINE_RE.search(line)
+                if not match:
+                    continue
+                try:
+                    frame = [int(byte, 16) for byte in match.group('lstn').split(',')]
+                except ValueError:
+                    continue
+                if len(frame) < 11:
+                    continue
 
-            #[4-2-3]: LSTN 수신 보고 형식에 맞는 줄에서 프레임 바이트 추출
-            m = LINE_RE.search(line)
-            if not m:
-                continue
-            try:
-                a = [int(x, 16) for x in m.group('lstn').split(',')] #쉼표로 구분된 16진수 바이트들을 정수 리스트로 변환
-            except ValueError:
-                continue
-            if len(a) < 11:
-                continue
-
-            #[4-2-4]: 앵커 이름, 수신 시각, 프레임, 신호 세기를 트래커에 전달
-            tr.on_lstn(name = name, 
-                       raw  = int(m.group('ts'), 16), 
-                       lstn = a, 
-                       rsl  = float(m.group('rsl'))) #Sync/태그 구분, 시계 모델 갱신 및 좌표 계산 연결은 on_lstn에서 처리
-
-        #[4-3]: 버퍼 크기가 8192 초과 시 최근 1024 문자만 남기고 폐기
-        if 8192 < len(buf):
-            buf = buf[-1024:]
-
-    #[5]: 종료 신호 또는 읽기 오류로 수신 반복을 빠져나오면 포트 닫기
-    ser.close()
+                ts = int(match.group('ts'), 16)
+                tr.on_lstn(name=name, raw=ts, lstn=frame, rsl=float(match.group('rsl')))
+                # 가속도는 태그가 보낸 값이다. 마스터의 보고 한 건만 저장한다.
+                if sensor_log is not None and name == tr.master:
+                    sensor_log.record_accel(name, ts, frame)
+    except (OSError, ValueError) as error:
+        print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
+    finally:
+        ser.close()
 
 
 # 저장 CSV 재생
@@ -565,6 +542,42 @@ def replay(path, delta, tag_k, slaves, estimate_xy):
     return P
 
 
+def cir_magnitude(payload):
+    """DW3000의 24비트 부호 확장 I/Q 표본을 크기 |I+jQ|로 변환한다."""
+    components = np.frombuffer(base64.b64decode(payload), dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+    packed = components[:, 0] | (components[:, 1] << 8) | (components[:, 2] << 16)
+    signed = (packed & 0x3FFFF) - ((packed & 0xFC0000 != 0).astype(np.int32) << 18)
+    i, q = signed.reshape(-1, 2).T
+    return np.hypot(i, q)
+
+
+def setup_cir_plot(figure, roles):
+    """공통 축으로 네 앵커의 최근 CIR을 비교한다."""
+    axes = figure.subplots(2, 2, sharex=True, sharey=True)
+    figure.suptitle('Ipatov CIR')
+    figure.supxlabel('CIR sample index')
+    figure.supylabel('Magnitude (counts)')
+    traces = {}
+    for name, panel in zip(sorted(roles), axes.flat):
+        panel.set_title(name)
+        panel.set(xlim=(0, 1015), ylim=(0, 1))
+        panel.grid(alpha=0.25)
+        traces[name], = panel.plot([], [], linewidth=1)
+    return traces
+
+
+def update_cir_plot(traces, samples):
+    peak = 1.0
+    for name, (seq, payload) in samples.items():
+        trace = traces[name]
+        magnitude = cir_magnitude(payload)
+        trace.set_data(np.arange(magnitude.size), magnitude)
+        trace.axes.set_title(f'{name} | Blink {seq:02X}')
+        peak = max(peak, float(magnitude.max()))
+    if samples:
+        next(iter(traces.values())).axes.set_ylim(0, 1.05 * peak)
+
+
 # 명령행 실행
 def main():
     """
@@ -579,6 +592,7 @@ def main():
     ap.add_argument('--delta',  type=float,                     help='마스터 안테나 지연 (m), 기본 run.config의 ant_delay_m')
     ap.add_argument('--plot',   action='store_true',             help='실시간 그래프')
     ap.add_argument('--quiet',  action='store_true',             help='좌표 줄 출력 생략')
+    ap.add_argument('--cir', action='store_true', help='연결된 J20 앵커의 CIR 수집')
     ap.add_argument('--replay',                                  help='저장된 CSV 재계산')
     #---[1-2]: 입력을 해석하고 타입 변환 및 기본값 적용
     ap.add_argument(
@@ -606,6 +620,8 @@ def main():
         return
 
     transport, group = config.com_port, config.device_group
+    if args.cir and transport != 'J20':
+        ap.error('--cir는 J20에서만 사용할 수 있습니다.')
     master_xy = positions[0]
     if args.mode is not None:
         group = PI_GROUPS[args.mode]
@@ -632,6 +648,8 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     stamp    = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     csv_path = f'{LOG_DIR}/fix_{stamp}.csv'
+    sensor_path = f'{LOG_DIR}/sensor_{stamp}.jsonl'
+    sensor_log = SensorLog(sensor_path)
     #---[2-2]: 파일 열기 및 CSV Writer 생성
     fcsv = open(csv_path, 'w', newline='')
     w    = csv.writer(fcsv)
@@ -643,7 +661,7 @@ def main():
     print(f'마스터 {master}   거리: TWR 실측')
     print(f'K {args.k * 100:+.1f} cm   delta {args.delta * 100:+.1f} cm  '
           f'⚠️ 둘 다 미검증')
-    print(f'CSV {csv_path}\nCtrl+C 로 종료\n')
+    print(f'CSV {csv_path}\n센서 로그 {sensor_path}\nCtrl+C 로 종료\n')
 
 
     #[3]: 앵커별 수신 작업 시작
@@ -655,14 +673,18 @@ def main():
     print(f'[{group}-TAG] {transport} S/N {registered.get("TAG") or "N/A"} | {tag_port or "시리얼 미연결"}')
     readers = []
     for name, port in anchor_ports.items():
-        thread = threading.Thread(target=reader, args=(serial, port, name, tr, stop, transport), daemon=True)
+        thread = threading.Thread(
+            target=reader, args=(serial, port, name, tr, stop, transport),
+            kwargs={'sensor_log': sensor_log, 'enable_cir': args.cir}, daemon=True,
+        )
         thread.start()
         readers.append(thread)
 
         
 
     #[4]: 선택적 실시간 그래프 초기화
-    ax = None
+    ax = cir_figure = None
+    cir_traces = {}
     if args.plot:
         try:
             import matplotlib
@@ -678,6 +700,9 @@ def main():
             ax.grid(alpha=0.3)
             ax.set_xlabel('x (m)')
             ax.set_ylabel('y (m)')
+            if args.cir:
+                cir_figure = plt.figure(figsize=(10, 6), constrained_layout=True)
+                cir_traces = setup_cir_plot(cir_figure, roles)
         except ImportError:
             print('matplotlib 없음 — 그래프 생략')
             ax = None
@@ -747,13 +772,29 @@ def main():
                           f'태그모델없음 {s["no_tmodel"]:,}  '
                           f'거리이상 {s["bad_d1"]:,}')
 
+                cir_counts, accel, cir_samples = sensor_log.status()
+                if args.cir:
+                    print('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in roles))
+                if accel is None:
+                    print('          태그 가속도 수신 대기')
+                else:
+                    received, seq, (x_mg, y_mg, z_mg) = accel
+                    age = time.monotonic() - received
+                    if age < 1.0:
+                        print(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+                    else:
+                        print(f'          마지막 태그 가속도 {age:.1f}초 전')
+
                 #[6-3-3]: 그래프가 있고 좌표가 쌓였으면 최근 궤적과 현재 위치 갱신
                 if ax is not None and xs:
                     sc.set_data(list(xs), list(ys))
                     cur.set_data([xs[-1]], [ys[-1]])
                     ax.relim()
                     ax.autoscale_view()
-                    import matplotlib.pyplot as plt
+                if cir_figure is not None and plt.fignum_exists(cir_figure.number):
+                    update_cir_plot(cir_traces, cir_samples)
+                    cir_figure.canvas.draw_idle()
+                if ax is not None:
                     plt.pause(0.001)
 
                 #[6-3-4]: 주기 검사 기준 시각 갱신
@@ -769,7 +810,9 @@ def main():
     finally:
         #[8-1]: 수신 종료 신호 전달 및 CSV 파일 닫기
         stop.set()
-        time.sleep(0.3)
+        for thread in readers:
+            thread.join()
+        sensor_log.close()
         fcsv.close()
         print(f'저장: {csv_path}')
 

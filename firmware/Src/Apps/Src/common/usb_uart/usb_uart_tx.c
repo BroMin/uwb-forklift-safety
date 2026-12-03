@@ -109,14 +109,14 @@ int reset_report_buf(void)
  * HAL_ERROR - buffer overflow
  * HAL_OK - scheduled for transmission
  */
-static error_e enqueue_tx_msg(uint8_t *str, int len, bool benchmark)
+static error_e enqueue_tx_msg(uint8_t *str, int len, bool best_effort)
 {
     error_e ret = _NO_ERR;
     uint16_t head, tail;
     const uint16_t size = sizeof(txHandle.Report.buf) / sizeof(txHandle.Report.buf[0]);
 
     /* Check if buffer available, wait if not .*/
-    if (qmutex_lock(tx_buffer_mutex, benchmark ? 0 : USB_UART_MUTEX_TIMEMOUT_MS) != QERR_SUCCESS)
+    if (qmutex_lock(tx_buffer_mutex, best_effort ? 0 : USB_UART_MUTEX_TIMEMOUT_MS) != QERR_SUCCESS)
     {
         return _ERR;
     }
@@ -125,8 +125,8 @@ static error_e enqueue_tx_msg(uint8_t *str, int len, bool benchmark)
     head = txHandle.Report.head;
     tail = txHandle.Report.tail;
 
-    /* Leave room for CLI output if a USB bandwidth test stalls. */
-    if (benchmark && CIRC_CNT(head, tail, size) >= BANDWIDTH_TEST_QUEUE_LIMIT)
+    /* Leave room for timestamp and CLI reports when bulk output backs up. */
+    if (best_effort && CIRC_CNT(head, tail, size) >= BANDWIDTH_TEST_QUEUE_LIMIT)
     {
         ret = _ERR;
     }
@@ -144,7 +144,7 @@ static error_e enqueue_tx_msg(uint8_t *str, int len, bool benchmark)
     else
     {
         /* If packet can not fit, setup TX Buffer overflow ERROR and exit. */
-        if (!benchmark)
+        if (!best_effort)
         {
             error_handler(0, _ERR_TxBuf_Overflow);
         }
@@ -164,6 +164,19 @@ error_e copy_tx_msg(uint8_t *str, int len)
 static bool test_output_ready(bool uart)
 {
     return uart ? is_uart_allowed() : !is_uart_allowed() && UsbGetState() == USB_CONFIGURED;
+}
+
+uint32_t usb_report_session(void)
+{
+    return test_output_ready(false) ? Usb.getPortSession() : 0;
+}
+
+void try_queue_cir_report(uint8_t *data, int len)
+{
+    if (usb_report_session() && enqueue_tx_msg(data, len, true) == _NO_ERR)
+    {
+        NotifyFlushTask();
+    }
 }
 
 bool bandwidth_test_queue(uint8_t *frame, int size, bool uart)
