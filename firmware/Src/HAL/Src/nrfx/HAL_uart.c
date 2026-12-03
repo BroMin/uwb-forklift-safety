@@ -32,6 +32,7 @@ static CommRxCallback uart_rx_callback = NULL;
 static bool discard_next_symbol = false;
 static bool UART_is_down = false;
 static volatile bool uart_tx_pending = false;
+static bool uart_initialized;
 
 bool IsUartDown(void)
 {
@@ -71,7 +72,7 @@ void deca_uart_event_handle(app_uart_evt_t *p_event)
 /**
  * @brief Function for initializing the UART module.
  */
-void deca_uart_init(CommRxCallback callback)
+static bool uart_init(CommRxCallback callback, uint32_t baudrate)
 {
     uint32_t err_code;
     const app_uart_comm_params_t comm_params = {
@@ -81,7 +82,7 @@ void deca_uart_init(CommRxCallback callback)
         CTS_PIN_NUMBER,
         APP_UART_FLOW_CONTROL_DISABLED,
         false,
-        UART_BAUDRATE_BAUDRATE_Baud230400};
+        baudrate};
 
     assert(callback);
     uart_rx_callback = callback;
@@ -89,15 +90,56 @@ void deca_uart_init(CommRxCallback callback)
 
     /* Tx and Rx buffers have the same size. */
     APP_UART_FIFO_INIT(&comm_params, UART_RX_BUF_SIZE, UART_RX_BUF_SIZE, deca_uart_event_handle, APP_IRQ_PRIORITY_LOW, err_code);
-    if (err_code)
+    uart_initialized = err_code == NRF_SUCCESS;
+    if (!uart_initialized)
         QLOGE("UART: Init failed with error code: %u", err_code);
+    return uart_initialized;
+}
+
+static uint32_t uart_baudrate_config(uint32_t baudrate)
+{
+    switch (baudrate)
+    {
+        case DECA_UART_DEFAULT_BAUD: return UART_BAUDRATE_BAUDRATE_Baud230400;
+        case 250000U: return UARTE_BAUDRATE_BAUDRATE_Baud250000;
+        case 460800U: return UARTE_BAUDRATE_BAUDRATE_Baud460800;
+        case 921600U: return UARTE_BAUDRATE_BAUDRATE_Baud921600;
+        case 1000000U: return UARTE_BAUDRATE_BAUDRATE_Baud1M;
+        default: return 0;
+    }
+}
+
+void deca_uart_init(CommRxCallback callback)
+{
+    uart_init(callback, uart_baudrate_config(DECA_UART_DEFAULT_BAUD));
 }
 
 void deca_uart_close(void)
 {
-    app_uart_flush();
-    app_uart_close();
+    if (uart_initialized)
+    {
+        app_uart_flush();
+        app_uart_close();
+        uart_initialized = false;
+    }
     uart_tx_pending = false;
+}
+
+bool deca_uart_supports_baudrate(uint32_t baudrate)
+{
+    return uart_baudrate_config(baudrate) != 0;
+}
+
+bool deca_uart_set_baudrate(uint32_t baudrate)
+{
+    uint32_t config = uart_baudrate_config(baudrate);
+    if (!config || !uart_rx_callback)
+    {
+        return false;
+    }
+
+    deca_uart_close();
+    return uart_init(uart_rx_callback, config);
 }
 
 /**

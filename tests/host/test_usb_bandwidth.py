@@ -39,6 +39,25 @@ class SimulatedBoard:
         self.pending = b""
         self.commands = []
         self.closed = False
+        self._baudrate = bench.BAUD
+        self.baud_changes = []
+        self.temporary_frames = b""
+        self.restored_frame = b""
+
+    @property
+    def baudrate(self):
+        return self._baudrate
+
+    @baudrate.setter
+    def baudrate(self, value):
+        self._baudrate = value
+        self.baud_changes.append(value)
+        if value == bench.BAUD:
+            self.pending += self.restored_frame
+            self.restored_frame = b""
+        else:
+            self.pending += self.temporary_frames
+            self.temporary_frames = b""
 
     @property
     def in_waiting(self):
@@ -75,11 +94,18 @@ class SimulatedBoard:
             self.pending += f"\r\nSYNCM: {int(self.sync_master)}\r\n".encode()
         elif command.startswith(("USBTEST ", "UARTTEST ")):
             assert self.app == "NONE"
-            seconds, rate, session = map(int, command.split()[1:])
+            seconds, rate, session, *baud = map(int, command.split()[1:])
             if self.barrier:
                 self.barrier.wait(timeout=3)
-            self.pending += (frame(session, bench.START, seconds, rate) + frame(session, bench.DATA, 0)
-                             + frame(session, bench.END, 1, seconds * 1000))
+            data = (frame(session, bench.START, seconds, rate) + frame(session, bench.DATA, 0)
+                    + frame(session, bench.END, 1, seconds * 1000))
+            if baud:
+                assert self.baudrate == bench.BAUD
+                self.pending += frame(session, bench.BAUD_READY, baud[0])
+                self.temporary_frames = data
+                self.restored_frame = frame(session, bench.BAUD_RESTORED, bench.BAUD)
+            else:
+                self.pending += data
         else:
             raise AssertionError(command)
         return len(wire)
@@ -266,6 +292,44 @@ class UsbBandwidthTests(unittest.TestCase):
                 self.assertIn("[COM1] 측정 실패" if timed_out else "누락 1",
                               stderr.getvalue() if timed_out else output.getvalue())
 
+    def test_j9_baud_sweep_restores_baud_between_trials_and_records_csv(self):
+        board = SimulatedBoard("LISTENER", True)
+        output = io.StringIO()
+        with (TemporaryDirectory() as tmp, patch.object(bench, "RESULT_DIR", Path(tmp)),
+              patch.object(bench, "open_serial_port", return_value=board),
+              patch.object(scan, "sleep"), redirect_stdout(output)):
+            result = bench.benchmark(None, ["COM9"], 1, 0, {}, transport="J9",
+                                     baud_sweep=(230400, 250000, 1000000))
+            with next(Path(tmp).glob("j9_*.csv")).open(encoding="utf8", newline="") as log:
+                rows = list(csv.DictReader(log))
+
+        self.assertEqual(result, 0)
+        self.assertEqual([row["baudrate"] for row in rows], ["230400", "250000", "1000000"])
+        self.assertEqual([row["requested_kb_s"] for row in rows], ["", "", ""])
+        self.assertEqual(board.baud_changes, [250000, 230400, 1000000, 230400])
+        self.assertEqual((board.app, board.sync_master), ("LISTENER", True))
+        self.assertIn("요청 1,000,000 baud", output.getvalue())
+
+    def test_j9_baud_returns_host_to_baseline_when_reply_is_lost(self):
+        board = SimulatedBoard("NONE")
+        read = board.read
+
+        def drop_measurement(size):
+            if board.baudrate != bench.BAUD:
+                raise OSError("lost simulated link")
+            return read(size)
+
+        with (patch.object(board, "read", side_effect=drop_measurement),
+              patch.object(bench, "sleep") as wait):
+            with self.assertRaisesRegex(OSError, "lost simulated link"):
+                bench.measure(board, 1, 0, transport="J9", baudrate=250000)
+        self.assertEqual(board.baud_changes, [250000, 230400])
+        wait.assert_called_once()
+
+    def test_baud_sweep_requires_j9_transport(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.main(["--baud-sweep", "230400", "250000"])
+
     def test_rate_converts_decimal_kilobytes_to_whole_blocks(self):
         cases = (("0", 0), ("0.512", 1), ("99.999", 195), ("100", 195),
                  ("4194.304", 8192), ("5000", 9765), ("2199023255.040", 2**32 - 1))
@@ -429,6 +493,29 @@ class UsbBandwidthTests(unittest.TestCase):
         combined, = axes[2].lines
         self.assertEqual([round(value, 3) for value in combined.get_xdata()], [0.099, 0.170])
         self.assertEqual(list(combined.get_ydata()), [0, 7.5])
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def test_baud_plot_compares_measured_tx_with_nominal_uart_limit(self):
+        from matplotlib.figure import Figure
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "j9.csv"
+            path.write_text(
+                "port,baudrate,tx_mb_s,rx_mb_s,loss_pct,sent_blocks,lost_blocks\n"
+                "COM1,250000,0.025,0.025,0,100,0\n"
+                "COM1,230400,0.023,0.023,0,100,0\n",
+                encoding="utf8",
+            )
+            with patch.object(Figure, "savefig", autospec=True, side_effect=Figure.savefig) as savefig:
+                bench.save_sweep_plot(path)
+
+        axis = savefig.call_args.args[0].axes[3]
+        measured, nominal = axis.lines
+        self.assertEqual(axis.get_xlabel(), "UART baud rate")
+        self.assertEqual(list(measured.get_xdata()), [230400, 250000])
+        self.assertEqual(list(measured.get_ydata()), [23, 25])
+        self.assertAlmostEqual(nominal.get_ydata()[-1], nominal.get_xdata()[-1] / 10_000)
+        self.assertEqual(nominal.get_label(), "Nominal 8N1 limit")
 
     def test_interrupt_restores_original_modes_before_closing_ports(self):
         boards = {"COM1": SimulatedBoard("LISTENER", True), "COM2": SimulatedBoard("SIMPLETX")}
