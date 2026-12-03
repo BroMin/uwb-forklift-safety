@@ -17,6 +17,8 @@
 
 #include "comm_helpers.h"
 
+typedef void (*UsbTxDoneCallback)(void);
+
 struct hal_usb_s
 {
     void (*init)(CommRxCallback rx_callback);
@@ -25,6 +27,8 @@ struct hal_usb_s
     void (*receive)(void);
     void (*update)(void);
     bool (*isTxBufferEmpty)(void);
+    /* Register a callback that runs in the USB event context and must not block. */
+    void (*setTxDoneCallback)(UsbTxDoneCallback callback);
 };
 
 extern const struct hal_usb_s Usb;
