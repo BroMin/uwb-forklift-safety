@@ -39,14 +39,19 @@
 #endif
 /* The max timeout to output of the whole report buffer on UART speed 115200, ms. */
 #define USB_UART_TX_TIMEOUT_MS      ((USB_REPORT_BUFSIZE * 10) / 115)
-#define CDC_DATA_FS_MAX_PACKET_SIZE 64
+#define UART_TX_CHUNK_SIZE          64
+#ifdef USB_ENABLE
+#define USB_UART_TX_BUFFER_SIZE     512
+#else
+#define USB_UART_TX_BUFFER_SIZE     UART_TX_CHUNK_SIZE
+#endif
 #define BANDWIDTH_TEST_QUEUE_LIMIT       4096
 
 /* Mutex timeout in ms. */
 #define USB_UART_MUTEX_TIMEMOUT_MS USB_UART_TX_TIMEOUT_MS
 
-/* Linear buffer, to transmit next chunk of data. */
-static uint8_t ubuf[CDC_DATA_FS_MAX_PACKET_SIZE];
+/* Shared linear buffer for the next USB or UART transfer. */
+static uint8_t ubuf[USB_UART_TX_BUFFER_SIZE];
 
 static struct _txHandle
 {
@@ -244,8 +249,9 @@ error_e flush_report_buf(void)
         }
 #endif
 
-        /* Copy MAX allowed length from circular buffer to linear buffer. */
-        chunk = MIN(sizeof(ubuf), len);
+        const bool uart = is_uart_allowed();
+        const int capacity = uart ? UART_TX_CHUNK_SIZE : (int)sizeof(ubuf);
+        chunk = MIN(capacity, len);
 
         for (int i = 0; i < chunk; i++)
         {
@@ -257,7 +263,7 @@ error_e flush_report_buf(void)
 
         txHandle.Report.tail = tail;
 
-        if (is_uart_allowed())
+        if (uart)
         {
 #ifdef USB_ENABLE
             if (uart_test_active)
