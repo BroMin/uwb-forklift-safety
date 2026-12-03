@@ -31,6 +31,7 @@
 #ifdef USB_ENABLE
 #include "FreeRTOS.h"
 #include "task.h"
+#include "HAL_uart.h"
 #include "InterfUsb.h"
 #include "qtime.h"
 #include <stdlib.h>
@@ -811,12 +812,15 @@ REG_FN(f_setapp)
 #define BANDWIDTH_TEST_FRAME_SIZE 512
 #define BANDWIDTH_TEST_TIMEOUT_MS 2000
 #define BANDWIDTH_TEST_MAX_SECONDS 30
+#define BANDWIDTH_TEST_BAUD_SETTLE_MS 200
 
 enum bandwidth_test_kind
 {
     BANDWIDTH_TEST_START = 1,
     BANDWIDTH_TEST_DATA,
     BANDWIDTH_TEST_END,
+    BANDWIDTH_TEST_BAUD_READY,
+    BANDWIDTH_TEST_BAUD_RESTORED,
 };
 
 /* Both transports send the same fixed-size, little-endian records. */
@@ -876,11 +880,8 @@ static bool bandwidth_test_wait_idle(bool uart)
     return true;
 }
 
-static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, unsigned int session, bool uart)
+static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, bool uart)
 {
-    memset(bandwidth_test_frame, 0xA5, sizeof(bandwidth_test_frame));
-    memcpy(bandwidth_test_frame, "UBW1", 4);
-    bandwidth_test_put_u32(4, session);
     bandwidth_test_record(BANDWIDTH_TEST_START, seconds, rate, 0);
     if (!bandwidth_test_send_control(uart))
     {
@@ -922,8 +923,9 @@ static bool bandwidth_test_run(unsigned int seconds, unsigned int rate, unsigned
 static const char *bandwidth_test_command(char *text, bool uart)
 {
     unsigned int seconds, session;
-    char rate_text[16], extra;
-    if (sscanf(text, "%*s %u %15s %u %c", &seconds, rate_text, &session, &extra) != 3 ||
+    char rate_text[16], baud_text[16], extra;
+    int fields = sscanf(text, "%*s %u %15s %u %15s %c", &seconds, rate_text, &session, baud_text, &extra);
+    if ((fields != 3 && !(uart && fields == 4)) ||
         seconds == 0 || seconds > BANDWIDTH_TEST_MAX_SECONDS ||
         (uart ? !is_uart_allowed() : is_uart_allowed() || UsbGetState() != USB_CONFIGURED))
     {
@@ -937,17 +939,66 @@ static const char *bandwidth_test_command(char *text, bool uart)
         return CMD_FN_RET_KO;
     }
 
+    uint32_t baudrate = DECA_UART_DEFAULT_BAUD;
+    if (fields == 4)
+    {
+        uint64_t parsed_baud = strtoull(baud_text, &rate_end, 10);
+        if (baud_text[0] < '0' || baud_text[0] > '9' || *rate_end || parsed_baud > UINT32_MAX ||
+            !deca_uart_supports_baudrate((uint32_t)parsed_baud))
+        {
+            return CMD_FN_RET_KO;
+        }
+        baudrate = (uint32_t)parsed_baud;
+    }
+
+    memset(bandwidth_test_frame, 0xA5, sizeof(bandwidth_test_frame));
+    memcpy(bandwidth_test_frame, "UBW1", 4);
+    bandwidth_test_put_u32(4, session);
     if (uart)
     {
         bandwidth_test_uart_active(true);
     }
-    bool success = bandwidth_test_run(seconds, (uint32_t)rate, session, uart);
+
+    bool switched = false;
+    bool success = true;
+    if (baudrate != DECA_UART_DEFAULT_BAUD)
+    {
+        bandwidth_test_record(BANDWIDTH_TEST_BAUD_READY, baudrate, 0, 0);
+        if (bandwidth_test_send_control(true) && bandwidth_test_wait_idle(true))
+        {
+            switched = true;
+            success = deca_uart_set_baudrate(baudrate);
+            qtime_msleep_yield(BANDWIDTH_TEST_BAUD_SETTLE_MS);
+        }
+        else
+        {
+            success = false;
+        }
+    }
+    success = success && bandwidth_test_run(seconds, (uint32_t)rate, uart);
+
+    if (uart && !success)
+    {
+        reset_report_buf();
+    }
+    if (switched)
+    {
+        /* Restore even when the temporary link did not carry the test. */
+        bool restored = deca_uart_set_baudrate(DECA_UART_DEFAULT_BAUD);
+        if (restored && success)
+        {
+            qtime_msleep_yield(BANDWIDTH_TEST_BAUD_SETTLE_MS);
+            bandwidth_test_record(BANDWIDTH_TEST_BAUD_RESTORED, DECA_UART_DEFAULT_BAUD, 0, 0);
+            success = bandwidth_test_send_control(true) && bandwidth_test_wait_idle(true);
+            if (!success)
+            {
+                reset_report_buf();
+            }
+        }
+        success = success && restored;
+    }
     if (uart)
     {
-        if (!success)
-        {
-            reset_report_buf();
-        }
         bandwidth_test_uart_active(false);
     }
     return success ? CMD_FN_RET_OK : CMD_FN_RET_KO;
@@ -1001,6 +1052,6 @@ const struct command_s known_commands_service_all[] __attribute__((section(".kno
     {"SETAPP", mIDLE, f_setapp, COMMENT_SETAPP},
 #ifdef USB_ENABLE
     {"USBTEST", mIDLE, f_usb_test, "USB CDC bandwidth test: USBTEST <seconds> <blocks/s, 0=max> <session>"},
-    {"UARTTEST", mIDLE, f_uart_test, "J9 UART bandwidth test: UARTTEST <seconds> <blocks/s, 0=max> <session>"},
+    {"UARTTEST", mIDLE, f_uart_test, "J9 UART bandwidth test: UARTTEST <seconds> <blocks/s, 0=max> <session> [baudrate]"},
 #endif
 };
