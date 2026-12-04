@@ -83,8 +83,9 @@ def write_record(stream: BinaryIO, kind: str, anchor: str, wall: float, payload:
                              len(payload), crc32(payload)) + payload)
 
 
-def read_records(stream: BinaryIO, *, kinds: set[str] | None = None):
-    """현재 위치부터 (파일 위치, Record)를 순회한다. kinds에 없는 페이로드는 건너뛴다."""
+def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
+                 optional_kinds: frozenset[str] = frozenset()):
+    """레코드 헤더를 순회하고 kinds의 페이로드를 읽는다. optional_kinds는 손상 시 비워 둔다."""
     offset = stream.tell()
     stream.seek(0)
     magic = stream.read(len(MAGIC))
@@ -109,12 +110,13 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None):
         if not (0 < kind < len(KINDS) and anchor < len(ANCHORS)
                 and math.isfinite(wall) and size <= MAX_REPORT_BYTES):
             raise ValueError(f'바이너리 로그 레코드 헤더가 손상됐습니다 ({offset} B).')
-        if not valid_record_size(KINDS[kind], anchor, size):
+        kind = KINDS[kind]
+        if not valid_record_size(kind, anchor, size):
             raise ValueError(f'바이너리 로그 레코드 길이가 잘못됐습니다 ({offset} B).')
         if stream.tell() + size > end:
             return
-        if kinds is not None and KINDS[kind] not in kinds:
-            yield offset, Record(KINDS[kind], ANCHORS[anchor], wall, b'', mono_ns)
+        if kinds is not None and kind not in kinds and kind not in optional_kinds:
+            yield offset, Record(kind, ANCHORS[anchor], wall, b'', mono_ns)
             stream.seek(size, os.SEEK_CUR)
             continue
 
@@ -122,8 +124,10 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None):
         if len(payload) != size:
             return
         if crc32(payload) != checksum:
-            raise ValueError(f'바이너리 로그 레코드 검사가 실패했습니다 ({offset} B).')
-        yield offset, Record(KINDS[kind], ANCHORS[anchor], wall, payload, mono_ns)
+            if kind not in optional_kinds:
+                raise ValueError(f'바이너리 로그 레코드 검사가 실패했습니다 ({offset} B).')
+            payload = b''
+        yield offset, Record(kind, ANCHORS[anchor], wall, payload, mono_ns)
 
 
 def valid_record_size(kind: str, anchor: int, size: int) -> bool:

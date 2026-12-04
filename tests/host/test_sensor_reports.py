@@ -2,6 +2,7 @@ import base64
 from dataclasses import replace
 from collections import deque
 from contextlib import closing, redirect_stdout
+import csv
 import io
 import json
 from pathlib import Path
@@ -12,8 +13,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from host import binlog_to_csv
 from host.classes import realtime_session
 from host.classes.communication import CommunicationMonitor, PortMonitor
+from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
@@ -153,40 +156,57 @@ class SensorReportTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(record["iq48_base64"]), raw * 496)
 
     def test_realtime_passes_all_anchor_reports_to_tracker_and_sensor_log(self):
-        frame = tag_frame()
-        report = "JS0000{\"LSTN\":[%s],\"TS40\":\"0x0102030405\",\"O\":0,\"rsl\":-75.0,\"fsl\":-76.0}\r\n" % (
-            ",".join(f"{value:02X}" for value in frame),
-        )
-        stream = ("CIR: 1\r\n" + report + cir_line(1016) + "\r\n").encode()
         trackers = {name: Mock(master="RX1") for name in ("RX1", "RX2", "RX3", "RX4")}
         serial_api = SimpleNamespace(SerialException=OSError)
+        config = load_run_config()
+        viewer = WebViewer(config)
+        expected_reports = []
+        expected_axes = {}
         with TemporaryDirectory() as directory:
-            roles = tuple(trackers)
-            log = Logger(directory, load_run_config())
-            for anchor, tr in trackers.items():
-                stop = Event()
-                connection = SimulatedSerial(stop, [stream[i:i + 251] for i in range(0, len(stream), 251)])
-                with (patch.object(realtime_session, "open_serial_port", return_value=connection),
-                      redirect_stdout(io.StringIO())):
-                    realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
-                tr.on_lstn.assert_called_once_with(name=anchor, raw=0x0102030405, lstn=list(frame), rsl=-75.0)
-                self.assertEqual(connection.commands, [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
-                self.assertTrue(connection.closed)
-            counts, _, latest = log.status()
-            log.close()
+            with closing(Logger(directory, config, on_sensor=viewer.publish_sensor, metadata={'imu_by_anchor': True})) as log:
+                for i, (anchor, tr) in enumerate(trackers.items()):
+                    ts = 0x0102030405 + i
+                    frame = bytearray(tag_frame())
+                    frame[23:25] = (-100 + i).to_bytes(2, 'big', signed=True)
+                    expected_axes[anchor] = [-100 + i, 4, 1000]
+                    report = 'JS0000{"LSTN":[%s],"TS40":"0x%010X","O":0,"rsl":-75.0,"fsl":-76.0}' % (
+                        ",".join(f"{value:02X}" for value in frame), ts,
+                    )
+                    expected_reports.extend(((anchor, 'CIR: 1'), (anchor, report)))
+                    stream = f"CIR: 1\r\n{report}\r\n{cir_line(1016)}\r\n".encode()
+                    stop = Event()
+                    connection = SimulatedSerial(stop, [stream[start:start + 251] for start in range(0, len(stream), 251)])
+                    with (patch.object(realtime_session, "open_serial_port", return_value=connection),
+                          redirect_stdout(io.StringIO())):
+                        realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
+                    tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0)
+                    self.assertEqual(connection.commands, [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+                    self.assertTrue(connection.closed)
+                counts, accel, latest = log.status()
             with log.path.open("rb") as source:
                 read_header(source)
                 records = [record for _, record in read_records(source)]
+            playback = LogPlayback(log.path)
+            replayed = playback.snapshot(playback.duration, include_anchor_imu=True)['imu_by_anchor']
+            output, size = binlog_to_csv.convert(log.path, None, {'imu'}, {'RX2', 'RX4'}, 0, playback.duration + 1)
+            with output.open(encoding='utf-8', newline='') as source:
+                exported = list(csv.DictReader(source))
 
         self.assertEqual(counts, dict.fromkeys(trackers, 1))
         self.assertEqual(set(latest), set(trackers))
-        expected = [(role, line) for role in roles for line in stream.decode().splitlines()[:2]]
-        self.assertEqual([(row.anchor, row.payload.decode()) for row in records if row.kind == 'report'], expected)
+        self.assertEqual(accel[2], tuple(expected_axes['RX1']))
+        self.assertEqual([(row.anchor, row.payload.decode()) for row in records if row.kind == 'report'], expected_reports)
         cir = [row for row in records if row.kind == 'cir']
         self.assertEqual([row.anchor for row in cir], list(trackers))
         self.assertTrue(all(row.payload[CIR_HEADER.size:] == bytes(range(6)) * 1016 for row in cir))
-        imu, = [sensor_fields(row) for row in records if row.kind == 'imu']
-        self.assertEqual((imu["anchor"], imu["blink_seq"], imu["xyz_mg"]), ("RX1", 0x7F, [-100, 4, 1000]))
+        imu = [sensor_fields(row) for row in records if row.kind == 'imu']
+        self.assertEqual(len(imu), len(expected_axes))
+        self.assertEqual({row['anchor']: row['xyz_mg'] for row in imu}, expected_axes)
+        live = viewer.snapshot(query={'imu': ['anchors']})['imu_by_anchor']
+        self.assertEqual({name: data['latest']['xyz_mg'] for name, data in live.items()}, expected_axes)
+        self.assertEqual({name: data['latest']['xyz_mg'] for name, data in replayed.items()}, expected_axes)
+        self.assertEqual(size, 2)
+        self.assertEqual([(row['anchor'], int(row['ax_mg'])) for row in exported], [('RX2', -99), ('RX4', -97)])
 
     def test_realtime_without_log_files_keeps_coordinates_and_sensors_on_web(self):
         config = replace(load_run_config(), save_logs=False)

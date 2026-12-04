@@ -18,7 +18,7 @@ from ..common.constants import I_MAC, LOG_DIR, PI_GROUPS
 from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
 from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
-from ..common.sensors import TAG_MAC, SensorLog, cir_output, parse_tag_accel, serial_report_lines
+from ..common.sensors import TAG_MAC, SensorLog, cir_output, serial_report_lines
 from ..common.serial import find_uwb_ports, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
@@ -57,15 +57,16 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         if is_cir:
             return
 
-        #[3]: TXTS·LSTN을 측위기에 전달하고 마스터가 받은 태그 가속도를 처리
+        #[3]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
         received = process_position_report(name, line, tracker, received_ns=received_ns)
-        if received is not None:
-            if name == tracker.master:
-                sensors.record_accel(name, *received)
-            if monitor is not None:
-                _, frame = received
-                if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) == TAG_MAC:
-                    monitor.blink_report(parse_tag_accel(frame) is not None)
+        if received is None:
+            return
+        _, frame = received
+        if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) != TAG_MAC:
+            return
+        has_imu = sensors.record_accel(name, *received, primary=name == tracker.master)
+        if monitor is not None:
+            monitor.blink_report(has_imu)
 
 
 def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
@@ -206,7 +207,7 @@ class RealtimeSession:
     def recording_metadata(self, ports: dict, registered: dict, tag_port: str | None) -> dict:
         """연결된 포트와 사전에 확인한 설정을 이 실행의 메타데이터로 만든다."""
         connected = dict(ports, TAG=tag_port)
-        return {'host': host_metadata(), 'transport': 'J20', 'startup_modes': self.modes,
+        return {'host': host_metadata(), 'transport': 'J20', 'startup_modes': self.modes, 'imu_by_anchor': True,
                 'performance_sampling': {'report_every': 16, 'buffered_write_every': 64,
                                          'performance_update_every': 64} if self.performance else None,
                 'devices': {role: {'j20_serial': registered.get(role) or None, 'port': connected.get(role),

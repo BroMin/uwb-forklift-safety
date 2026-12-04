@@ -150,21 +150,24 @@ class SensorLog:
             self.latest_cir[anchor] = seq, payload
         return True
 
-    def record_accel(self, anchor, ts, frame):
+    def record_accel(self, anchor: str, ts: int, frame: bytes | list[int], *, primary: bool = True) -> bool:
         """
-        태그 Blink에서 X/Y/Z 가속도를 읽어 기록한다.
+        태그 Blink에서 유효한 X/Y/Z 가속도를 기록했으면 True를 반환한다.
 
         입력
             anchor (str)       — 보고를 전달한 앵커 이름
             ts (int)           — 앵커의 40비트 수신 시각 [count]
-            frame (list[int])  — 수신 프레임의 바이트 목록
+            frame (bytes | list[int]) — 수신 프레임의 바이트
+            primary (bool)     — 마스터 앵커의 표본을 터미널 요약에도 반영
         """
         axes = parse_tag_accel(frame)
-        if axes is None:
-            return
+        if axes is None or not 0 <= ts < 1 << 40:
+            return False
         with self.lock:
             self.publish("imu", anchor, frame[2], ts, xyz_mg=list(axes))
-            self.latest_accel = time.monotonic(), frame[2], axes
+            if primary:
+                self.latest_accel = time.monotonic(), frame[2], axes
+        return True
 
     def publish(self, kind, anchor, seq, ts, *, iq=None, **data):
         """

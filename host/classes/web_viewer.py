@@ -14,10 +14,11 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
+from ..common.constants import ANCHOR_ROLES
 from ..common.sensors import valid_cir_payload
 
 
-CIR_ROLES      = ('RX1', 'RX2', 'RX3', 'RX4')
+SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
 IMU_WINDOW_S   = 5
 IMU_MAX_POINTS = 160
 LIMIT_M        = 30.0
@@ -74,7 +75,7 @@ def sensor_record(row):
         return None
     kind, anchor = row.get('kind'), row.get('anchor')
     stamp, seq   = row.get('wall_s'), row.get('blink_seq')
-    if (anchor not in CIR_ROLES or type(stamp) not in (int, float) or not -sys.float_info.max <= stamp <= sys.float_info.max
+    if (anchor not in SENSOR_ANCHORS or type(stamp) not in (int, float) or not -sys.float_info.max <= stamp <= sys.float_info.max
             or type(seq) is not int or not 0 <= seq < 256):
         return None
 
@@ -188,7 +189,7 @@ class WebViewer:
         self._trail   = trail
         self._points  = deque(maxlen=max(400, trail))
         self._comparison = deque(maxlen=self._points.maxlen)
-        self._imu     = deque(maxlen=IMU_MAX_POINTS)
+        self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
         self._cir     = {}
         self._performance = None
         self._view    = None
@@ -253,7 +254,7 @@ class WebViewer:
             if kind == 'cir':
                 self._cir[anchor] = record
             else:
-                self._imu.append(record)
+                self._imu[anchor].append(record)
 
     def publish_performance(self, snapshot: dict) -> None:
         """snapshot (dict)의 최신 누적 성능 집계를 뷰어에 전달한다."""
@@ -290,15 +291,25 @@ class WebViewer:
         options = {name: True for name, param in (('include_comparison', 'compare'),
                                                   ('include_performance', 'performance'))
                    if query.get(param) == ['1']}
+        if query.get('imu') == ['anchors']:
+            options['include_anchor_imu'] = True
         if playback is not None:
             state = playback.snapshot(seconds, **options)
         else:
             with self._lock:
                 now = time.time() if self.live else 0
-                imu = [sample for sample in self._imu if now - IMU_WINDOW_S <= sample['wall_s'] <= now]
+                def imu_window(samples):
+                    recent = [sample for sample in samples if now - IMU_WINDOW_S <= sample['wall_s'] <= now]
+                    return dict(samples=recent, latest=samples[-1] if samples else None)
+
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
-                             cir=self._cir.copy(), imu=imu, latest_imu=self._imu[-1] if self._imu else None,
-                             server_time=now)
+                             cir=self._cir.copy(), server_time=now)
+                if 'include_anchor_imu' in options:
+                    state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self._imu.items()
+                                              if samples}
+                else:
+                    imu = imu_window(self._imu[self.config.master])
+                    state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if self._view is not None:
                     state['view'] = self._view
                 if 'include_comparison' in options:

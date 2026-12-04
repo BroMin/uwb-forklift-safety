@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 from threading import Lock
 
-from ..common.binlog import fix_fields, read_header, read_records, sensor_fields
-from .web_viewer import CIR_ROLES, IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, normalize_view, sensor_log_record
+from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
+from ..common.protocol import parse_listener_report
+from ..common.sensors import TAG_MAC, parse_tag_accel
+from .web_viewer import IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, SENSOR_ANCHORS, normalize_view, sensor_log_record
 
 
 def matching_sensor_log(csv_path):
@@ -60,8 +62,8 @@ class LogPlayback:
         self.bad_times = []
         self.comparison = []
         self.comparison_bad_times = []
-        self.imu = []
-        self.cir = {name: [] for name in CIR_ROLES}
+        self.imu = {name: [] for name in SENSOR_ANCHORS}
+        self.cir = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
         self.views = []
         self.config = None
@@ -83,8 +85,9 @@ class LogPlayback:
             bounds.extend((self.points[0][0], self.points[-1][0]))
         if self.bad_times:
             bounds.extend((self.bad_times[0], self.bad_times[-1]))
-        if self.imu:
-            bounds.extend((self.imu[0]['wall_s'], self.imu[-1]['wall_s']))
+        for samples in self.imu.values():
+            if samples:
+                bounds.extend((samples[0]['wall_s'], samples[-1]['wall_s']))
         for records in self.cir.values():
             if records:
                 bounds.extend((records[0][0], records[-1][0]))
@@ -96,8 +99,11 @@ class LogPlayback:
         """바이너리 로그에서 배치와 시간 범위를 읽고 좌표·센서 탐색 위치를 만든다."""
         start = end = None
         with path.open('rb') as stream:
-            self.config = read_header(stream)
-            for offset, record in read_records(stream, kinds={'fix', 'imu', 'view'}):
+            self.config, metadata = read_log_header(stream)
+            #[1]: 마스터 IMU만 저장한 로그에서는 다른 앵커의 LSTN에서 가속도를 복원
+            recovered = {anchor: [] for anchor in SENSOR_ANCHORS} if metadata.get('imu_by_anchor') is not True else {}
+            optional = frozenset({'report'}) if recovered else frozenset()
+            for offset, record in read_records(stream, kinds={'fix', 'imu', 'view'}, optional_kinds=optional):
                 if start is None:
                     start = end = record.wall
                 end = max(end, record.wall)
@@ -109,7 +115,18 @@ class LogPlayback:
                         self._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
                                       row['d1_no_prediction'], rsls, comparison=True)
                 elif record.kind == 'imu':
-                    self.imu.append(sensor_fields(record))
+                    self.imu[record.anchor].append(sensor_fields(record))
+                    recovered.pop(record.anchor, None)
+                elif (record.kind == 'report' and record.anchor in recovered and b'"LSTN":[' in record.payload):
+                    parsed = parse_listener_report(record.payload.decode('utf-8', errors='replace'))
+                    if parsed is not None:
+                        ts, frame, _ = parsed
+                        axes = parse_tag_accel(frame)
+                        if axes is not None and 0 <= ts < 1 << 40:
+                            recovered[record.anchor].append(dict(
+                                kind='imu', anchor=record.anchor, wall_s=record.wall, blink_seq=frame[2],
+                                rx_ts40=ts, tag_mac=TAG_MAC, xyz_mg=list(axes),
+                            ))
                 elif record.kind == 'cir':
                     self.cir[record.anchor].append((record.wall, offset))
                 elif record.kind == 'counters':
@@ -123,7 +140,9 @@ class LogPlayback:
         self.bad_times.sort()
         self.comparison.sort(key=itemgetter(0))
         self.comparison_bad_times.sort()
-        self.imu.sort(key=itemgetter('wall_s'))
+        self.imu.update(recovered)
+        for samples in self.imu.values():
+            samples.sort(key=itemgetter('wall_s'))
         self.counter_offsets.sort(key=itemgetter(0))
         self.views.sort(key=itemgetter(0))
         for records in self.cir.values():
@@ -180,11 +199,12 @@ class LogPlayback:
                 if parsed is not None:
                     kind, anchor, sample = parsed
                     if kind == 'imu':
-                        self.imu.append(sample)
+                        self.imu[anchor].append(sample)
                     else:
                         self.cir[anchor].append((sample['wall_s'], offset))
                 offset += len(line)
-        self.imu.sort(key=itemgetter('wall_s'))
+        for samples in self.imu.values():
+            samples.sort(key=itemgetter('wall_s'))
         for records in self.cir.values():
             records.sort(key=itemgetter(0))
 
@@ -202,13 +222,15 @@ class LogPlayback:
             return None
         return None
 
-    def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False):
+    def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
+                 include_anchor_imu: bool = False):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
             seconds (float) — 첫 보고로부터의 경과 시간 [s]
             include_comparison (bool) — 예측 미적용 좌표도 포함할지 여부
             include_performance (bool) — 직전 성능 집계도 포함할지 여부
+            include_anchor_imu (bool) — 앵커별 가속도 구간을 표시할지 여부
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -217,8 +239,11 @@ class LogPlayback:
         if seconds >= self.duration:
             wall = self.end_time
         n_points  = bisect_right(self.points, wall, key=itemgetter(0))
-        imu_end   = bisect_right(self.imu, wall, key=itemgetter('wall_s'))
-        imu_begin = bisect_left(self.imu, wall - IMU_WINDOW_S, hi=imu_end, key=itemgetter('wall_s'))
+
+        def imu_window(samples):
+            end = bisect_right(samples, wall, key=itemgetter('wall_s'))
+            begin = bisect_left(samples, wall - IMU_WINDOW_S, hi=end, key=itemgetter('wall_s'))
+            return dict(samples=samples[max(begin, end - IMU_MAX_POINTS):end], latest=samples[end - 1] if end else None)
 
         #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
         latest = {}
@@ -251,10 +276,14 @@ class LogPlayback:
             'pts':         self.points[max(0, n_points - self.point_limit):n_points],
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
-            'imu':         self.imu[max(imu_begin, imu_end - IMU_MAX_POINTS):imu_end],
-            'latest_imu':  self.imu[imu_end - 1] if imu_end else None,
             'cir':         latest,
         }
+        if include_anchor_imu:
+            state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self.imu.items() if samples}
+        else:
+            anchor = self.config.master if self.config else next((name for name in self.imu if self.imu[name]), 'RX1')
+            primary = imu_window(self.imu[anchor])
+            state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - self.point_limit):end],

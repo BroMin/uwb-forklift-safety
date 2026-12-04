@@ -19,13 +19,13 @@ import numpy as np
 
 from host import binlog_to_csv
 from host.analysis import replay
-from host.classes.log_library import LogLibrary
+from host.classes.log_library import LogLibrary, LogPlayback
 from host.classes.logger import Logger
 from host.classes.realtime_session import RealtimeSession
 from host.classes.tracker import Tracker
 from host.classes.web_viewer import WebViewer
 from host.common.binlog import (
-    CIR_HEADER, FIX, HEADER_V1, OLD_MAGIC, SIZE, fix_fields, ground_truth_fields,
+    CIR_HEADER, FIX, HEADER_V1, IMU, OLD_MAGIC, SIZE, fix_fields, ground_truth_fields,
     read_header, read_log_header, read_records, sensor_fields, write_record,
 )
 from host.common.config import load_run_config
@@ -147,6 +147,35 @@ class SessionLoggerTests(unittest.TestCase):
                 row, = csv.DictReader(stream)
             self.assertEqual((row['tx_ts40'], row['recorded_mono_ns']), ('32', ''))
             self.assertEqual(binlog_to_csv.inspect_metadata(path)['metadata'], {})
+
+    def test_legacy_playback_recovers_anchor_imu_from_raw_blink(self):
+        settings = json.dumps(asdict(load_run_config())).encode('utf-8')
+        frame = bytes.fromhex('41 88 7F 26 00 FF FF 02 00') + bytes(12)
+        frame += bytes.fromhex('A5 01 FF 9C 00 04 03 E8 00 00')
+        raw = ('JS0000{"LSTN":[%s],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}'
+               % ','.join(f'{byte:02X}' for byte in frame)).encode('ascii')
+        explicit = IMU.pack(0x7F, 0x0102030405, -100, 4, 1000)
+        records = [
+            HEADER_V1.pack(4, 1, 100., len(raw), crc32(raw)) + raw,
+            HEADER_V1.pack(2, 1, 100.1, len(explicit), crc32(explicit)) + explicit,
+            HEADER_V1.pack(4, 3, 101., len(raw), crc32(raw) ^ 1) + raw,
+            HEADER_V1.pack(4, 2, 102., len(raw), crc32(raw)) + raw,
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'legacy-anchors.binlog')
+            path.write_bytes(OLD_MAGIC + SIZE.pack(len(settings)) + settings + b''.join(records))
+            playback = LogPlayback(path)
+            before = playback.snapshot(1., include_anchor_imu=True)['imu_by_anchor']
+            self.assertIsNone(before['RX2']['latest'])
+            end = playback.snapshot(playback.duration, include_anchor_imu=True)['imu_by_anchor']
+            self.assertEqual(set(end), {'RX1', 'RX2'})
+            self.assertEqual([row['wall_s'] for row in end['RX1']['samples']], [100.1])
+            self.assertEqual(end['RX2']['latest']['xyz_mg'], [-100, 4, 1000])
+            self.assertEqual(end['RX2']['latest']['rx_ts40'], 0x0102030405)
+            with path.open('rb') as source:
+                read_header(source)
+                with self.assertRaisesRegex(ValueError, '검사가 실패'):
+                    list(read_records(source))
 
     def test_one_file_keeps_coordinates_and_sensor_sample_times(self):
         received = []

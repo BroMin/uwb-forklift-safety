@@ -12,6 +12,20 @@ LINE_RE = re.compile(r'JS[0-9A-Fa-f]{4}\{"LSTN":\[(?P<lstn>[^\]]+)\].*?'
 TXTS_RE = re.compile(r'TXTS:\s+(?P<seq>[0-9A-Fa-f]{2})\s+0x(?P<ts>[0-9A-Fa-f]{10})')
 
 
+def parse_listener_report(line: str) -> tuple[int, list[int], float] | None:
+    """LSTN 보고 line에서 수신 시각 [count], 프레임 바이트, 신호 세기 [dBm]를 읽는다."""
+    match = LINE_RE.search(line)
+    if not match:
+        return None
+    try:
+        frame = [int(byte, 16) for byte in match['lstn'].split(',')]
+        if len(frame) >= 11:
+            return int(match['ts'], 16), frame, float(match['rsl'])
+    except ValueError:
+        pass
+    return None
+
+
 def process_position_report(name, line, tracker, *, received_ns=None):
     """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 (수신 시각, 프레임)을 반환한다.
 
@@ -29,17 +43,11 @@ def process_position_report(name, line, tracker, *, received_ns=None):
         return None
 
     #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
-    match = LINE_RE.search(line)
-    if not match:
+    report = parse_listener_report(line)
+    if report is None:
         return None
-    try:
-        frame = [int(byte, 16) for byte in match['lstn'].split(',')]
-    except ValueError:
-        return None
-    if len(frame) < 11:
-        return None
-    ts = int(match['ts'], 16)
-    observation = dict(name=name, raw=ts, lstn=frame, rsl=float(match['rsl']))
+    ts, frame, rsl = report
+    observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl)
     if received_ns is not None:
         observation['received_ns'] = received_ns
     tracker.on_lstn(**observation)
