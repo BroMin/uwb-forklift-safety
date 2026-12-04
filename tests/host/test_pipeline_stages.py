@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from host.classes.realtime_session import RealtimeSession
 from host.classes.tracker import Tracker
 from host.common.config import load_run_config
 from host.stages.base import Devices
@@ -59,6 +60,26 @@ class PipelineStageTests(unittest.TestCase):
         self.assertEqual(timing['checkpoints_ns']['first_fix'], 200)
         self.assertEqual(timing['durations']['positioning.solve']['mean_ns'], 30)
         self.assertEqual(timing['durations']['blink.first_receive_to_fix']['mean_ns'], 100)
+
+    def test_realtime_publishes_performance_without_log_recording(self):
+        config = replace(load_run_config(), save_logs=False)
+        args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
+        performance = ReportLatency()
+        started = 10**16 + 1
+        performance.checkpoint('program_start', started)
+        performance.checkpoint('first_report', started + 1_250_000)
+        performance.checkpoint('first_fix', started + 3_500_000)
+        performance.observe('positioning.solve', started, started + 800_000)
+        tracker = Tracker(0., 0., config, lambda _: np.array([0.3, 0.4]))
+        session = RealtimeSession(args, config, tracker, performance=performance)
+
+        query = {'performance': ['1']}
+        self.assertIsNone(session.viewer.snapshot(query=query)['performance'])
+        session.save_counters()
+        self.assertNotIn('performance', session.viewer.snapshot())
+        data = session.viewer.snapshot(query=query)['performance']
+        self.assertEqual(data['elapsed_ms'], {'first_report': 1.25, 'first_fix': 3.5})
+        self.assertEqual(data['durations']['positioning.solve'], {'count': 1, 'mean_ms': 0.8, 'max_ms': 0.8})
 
 
 if __name__ == '__main__':

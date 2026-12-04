@@ -404,11 +404,12 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 비교할 수 있다. `replay`에 `--stage-config 비교용.config`를 주면 기록 당시의 배치와 보정값을
 사용하면서 동기화·측위 구현을 비교용 설정에서 가져온다.
 
-`analyze_performance`를 `false`로 지정하면 계측을 끈다. 성능 측정은 켜고 파일 기록을
-끄면 종료 시 터미널에서 결과를 볼 수 있다. 두 옵션이 켜져 있으면 `counters` 레코드에 누적 결과를
-저장한다. `program_start`는 `main()` 진입 시점이며, 같은 Blink의 지연은 네 앵커 중 첫 호스트
-수신부터 좌표 완성까지의 시간이다. 앵커별 보고 처리와 로그 버퍼 쓰기는 각각 16건, 64건 단위로
-시간을 샘플링한다. 버퍼 비우기는 매번 별도 측정한다.
+`analyze_performance`를 켜면 실시간 뷰어의 **성능 지표**에서 첫 수신·측정·좌표 지연과
+단계별 평균·최대·건수를 볼 수 있다. 종료 시에는 터미널에도 성능 요약이 나온다.
+`save_logs`도 켜면 `counters` 레코드에 누적 결과를 저장한다. `program_start`는 `main()` 진입
+시점이며, 같은 Blink의 지연은 네 앵커 중 첫 호스트 수신부터 좌표 완성까지의 시간이다.
+앵커별 보고 처리와 로그 버퍼 쓰기는 각각 16건, 64건 단위로 시간을 샘플링한다.
+버퍼 비우기는 매번 별도 측정한다.
 
 ```bash
 python3 host/realtime.py --k -0.5885 --delta -0.268
@@ -435,6 +436,7 @@ python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
 직접 열 때는 `run.config`의 배치를 사용한다.
 새 바이너리 로그에는 계산된 비교 좌표도 저장되어, 재생 화면에서 같은 체크박스로 확인할 수 있다.
 비교 좌표의 CSV 열은 `x_no_prediction`, `y_no_prediction`, `d1_no_prediction`이다.
+**성능 지표**를 펼치면 현재 재생 위치까지 바이너리 로그에 저장된 마지막 누적 집계를 볼 수 있다.
 
 ```bash
 python3 host/view_log.py

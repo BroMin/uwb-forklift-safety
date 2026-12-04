@@ -297,17 +297,23 @@ class RealtimeSession:
                 last_refresh = now
 
     def save_counters(self):
-        """누적 앵커 CIR 수와 호스트 측위 카운터를 같은 레코드에 저장한다."""
+        """성능 집계를 뷰어로 보내고, 로그가 켜져 있으면 수신 카운터와 함께 저장한다."""
+        snapshot = None
+        if self.performance is not None:
+            started = time.monotonic_ns()
+            snapshot = self.performance.snapshot()
+            self.performance.observe('performance.snapshot', started, time.monotonic_ns())
+            self.viewer.publish_performance(snapshot)
+        if self.logger is None:
+            return
+
         with self.tracker.lock:
             tracker = dict(self.tracker.stat)
         cir, _, _ = self.sensors.status()
         counters = {'tracker': tracker, 'cir': cir}
-        if self.performance is not None:
-            started = time.monotonic_ns()
-            counters['performance'] = self.performance.snapshot()
-            self.performance.observe('performance.snapshot', started, time.monotonic_ns())
-        if self.logger is not None:
-            self.logger.record_counters(counters)
+        if snapshot is not None:
+            counters['performance'] = snapshot
+        self.logger.record_counters(counters)
 
     def print_performance(self):
         """종료 시 첫 수신·첫 측위 지연과 주요 단계의 평균 시간을 표시한다."""

@@ -1,8 +1,9 @@
-"""기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·IMU·CIR을 복원한다."""
+"""기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·센서·성능 지표를 복원한다."""
 
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 import csv
+import json
 import math
 from operator import itemgetter
 import os
@@ -26,7 +27,7 @@ def matching_sensor_log(csv_path):
 
 
 class LogPlayback:
-    """기록 시각으로 좌표와 센서 표본을 찾아 웹 재생 화면에 전달한다."""
+    """기록 시각으로 좌표·센서 표본과 성능 지표를 찾아 웹 재생 화면에 전달한다."""
 
     def __init__(self, path, trail=400):
         """바이너리 로그 또는 기존 실행의 파일을 읽고 시각순 탐색 인덱스를 만든다.
@@ -61,9 +62,10 @@ class LogPlayback:
         self.comparison_bad_times = []
         self.imu = []
         self.cir = {name: [] for name in CIR_ROLES}
+        self.counter_offsets = []
         self.config = None
 
-        #[2]: 좌표·IMU는 표본을, CIR은 파일 안의 줄 위치를 저장
+        #[2]: 좌표·IMU는 표본을, CIR과 성능 집계는 파일 위치를 저장
         if self.binary:
             self.start_time, self.end_time = self._index_binary(path)
             self.duration = self.end_time - self.start_time
@@ -109,11 +111,14 @@ class LogPlayback:
                     self.imu.append(sensor_fields(record))
                 elif record.kind == 'cir':
                     self.cir[record.anchor].append((record.wall, offset))
+                elif record.kind == 'counters':
+                    self.counter_offsets.append((record.wall, offset))
         self.points.sort(key=itemgetter(0))
         self.bad_times.sort()
         self.comparison.sort(key=itemgetter(0))
         self.comparison_bad_times.sort()
         self.imu.sort(key=itemgetter('wall_s'))
+        self.counter_offsets.sort(key=itemgetter(0))
         for records in self.cir.values():
             records.sort(key=itemgetter(0))
         return start if start is not None else 0.0, end if end is not None else 0.0
@@ -176,12 +181,27 @@ class LogPlayback:
         for records in self.cir.values():
             records.sort(key=itemgetter(0))
 
-    def snapshot(self, seconds, *, include_comparison: bool = False):
-        """지정한 재생 시각까지의 궤적, 최근 가속도, 앵커별 마지막 CIR을 반환한다.
+    def _read_performance(self, stream, position: int) -> dict | None:
+        """파일에서 position에 해당하는 누적 성능 집계를 읽는다."""
+        stamp, offset = self.counter_offsets[position]
+        stream.seek(offset)
+        try:
+            entry = next(read_records(stream), None)
+            if entry is not None and (entry[1].kind, entry[1].wall) == ('counters', stamp):
+                counters = json.loads(entry[1].payload)
+                if isinstance(counters, dict):
+                    return counters.get('performance')
+        except (ValueError, RecursionError):
+            return None
+        return None
+
+    def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False):
+        """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
             seconds (float) — 첫 보고로부터의 경과 시간 [s]
             include_comparison (bool) — 예측 미적용 좌표도 포함할지 여부
+            include_performance (bool) — 직전 성능 집계도 포함할지 여부
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -193,14 +213,16 @@ class LogPlayback:
         imu_end   = bisect_right(self.imu, wall, key=itemgetter('wall_s'))
         imu_begin = bisect_left(self.imu, wall - IMU_WINDOW_S, hi=imu_end, key=itemgetter('wall_s'))
 
-        #[2]: 각 앵커의 마지막 CIR 한 줄만 파일에서 복원
+        #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
         latest = {}
+        performance = None
         offsets = []
         for anchor, records in self.cir.items():
             end = bisect_right(records, wall, key=itemgetter(0))
             if end:
                 offsets.append((anchor, *records[end - 1]))
-        if offsets and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
+        counter_end = bisect_right(self.counter_offsets, wall, key=itemgetter(0)) if include_performance else 0
+        if (offsets or counter_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
             with self.sensor_path.open('rb') as stream:
                 for anchor, stamp, offset in offsets:
                     stream.seek(offset)
@@ -212,6 +234,8 @@ class LogPlayback:
                     parsed = sensor_log_record(stream.readline())
                     if parsed is not None and parsed[:2] == ('cir', anchor) and parsed[2]['wall_s'] == stamp:
                         latest[anchor] = parsed[2]
+                if counter_end:
+                    performance = self._read_performance(stream, counter_end - 1)
 
         state = {
             'file':        self.filename,
@@ -228,6 +252,8 @@ class LogPlayback:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - self.point_limit):end],
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
+        if include_performance:
+            state['performance'] = performance
         return state
 
 

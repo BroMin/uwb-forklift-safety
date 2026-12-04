@@ -15,6 +15,16 @@ canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background
 .predicted{color:#85b7eb}.unpredicted{color:#efbd6c}
 #comparison-status:not(:empty){display:block;margin-top:6px;color:#a6a398}
 #info{line-height:1.9}
+#performance-panel{grid-column:1 / -1;min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+#performance-panel summary{padding:10px 12px;cursor:pointer;font-weight:600}
+#performance-status{margin:0;padding:0 12px 12px;color:#a6a398}
+#performance-tables{padding:0 12px 12px;overflow-x:auto}
+#performance-tables table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#performance-tables table+table{margin-top:12px}
+#performance-tables caption{text-align:left;color:#a6a398;padding-bottom:4px}
+#performance-tables th,#performance-tables td{padding:4px 8px;border-bottom:1px solid #3a3a30;text-align:right}
+#performance-tables th:first-child{text-align:left}
+#performance-tables th[scope=row]{font-weight:500}
 #imu{margin:12px 0;padding:10px;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
 #imu header{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
 #imu h2{font-size:14px;font-weight:600;margin:0}
@@ -93,6 +103,26 @@ b{font-weight:500;color:#fff}
       </section>
       <div id=info></div>
     </div>
+    <details id=performance-panel>
+      <summary>성능 지표</summary>
+      <p id=performance-status role=status></p>
+      <div id=performance-tables hidden>
+        <table>
+          <caption>프로그램 시작 기준 (ms)</caption>
+          <thead><tr>
+            <th scope=col>범위</th><th scope=col>수신 시작</th><th scope=col>첫 수신</th>
+            <th scope=col>첫 측정</th><th scope=col>첫 좌표</th>
+          </tr></thead>
+          <tbody id=performance-checkpoints></tbody>
+        </table>
+        <table>
+          <thead><tr>
+            <th scope=col>단계</th><th scope=col>평균 (ms)</th><th scope=col>최대 (ms)</th><th scope=col>건수</th>
+          </tr></thead>
+          <tbody id=performance-stages></tbody>
+        </table>
+      </div>
+    </details>
   </div>
   <section id=cir aria-labelledby=cir-title>
     <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
@@ -110,6 +140,12 @@ const imuMeta=document.getElementById('imu-meta');
 const imuOutputs=['imu-x','imu-y','imu-z'].map(id=>document.getElementById(id));
 const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
 const SPAN=SPAN_JSON, TRAIL=TRAIL_JSON;
+const performancePanel=document.getElementById('performance-panel');
+const performanceStatus=document.getElementById('performance-status');
+const performanceTables=document.getElementById('performance-tables');
+const checkpointRows=document.getElementById('performance-checkpoints');
+const stageRows=document.getElementById('performance-stages');
+const performanceEnabled=PERFORMANCE_ENABLED_JSON;
 const predicted={toggle:document.getElementById('show-predicted'), label:'예측 적용',
                  color:'#85b7eb', rgb:'133,183,235', points:[], rows:0, bad:0};
 const unpredicted={toggle:document.getElementById('show-unpredicted'), label:'예측 미적용',
@@ -481,6 +517,50 @@ function refresh(){
   request?.abort();
   tick();
 }
+function metricRows(body,rows){
+  body.replaceChildren(...rows.map(([label,...values])=>{
+    const row=document.createElement('tr');
+    const heading=document.createElement('th');
+    heading.scope='row';
+    heading.textContent=label;
+    row.append(heading);
+    for(const value of values)row.insertCell().textContent=value;
+    return row;
+  }));
+}
+function drawPerformance(snapshot){
+  performanceTables.hidden=!snapshot;
+  performanceStatus.hidden=Boolean(snapshot);
+  if(!snapshot){
+    const message=duration!==null?'이 시점까지 저장된 성능 지표가 없습니다.'
+      :performanceEnabled?'성능 지표 수집 대기':'성능 분석 꺼짐';
+    if(performanceStatus.textContent!==message)performanceStatus.textContent=message;
+    return;
+  }
+
+  //[1]: 프로그램 시작 기준의 전체·앵커별 첫 이벤트
+  const ms=value=>Number.isFinite(value)?value.toFixed(3):'—';
+  const elapsed=snapshot.elapsed_ms;
+  const checkpoints=[['전체',ms(elapsed.runtime_start),ms(elapsed.first_report),
+                      ms(elapsed.first_measurement),ms(elapsed.first_fix)]];
+  for(const anchor of Object.keys(A)){
+    const received=elapsed['first_report.'+anchor], measured=elapsed['first_measurement.'+anchor];
+    if(received!==undefined || measured!==undefined)checkpoints.push([anchor,'—',ms(received),ms(measured),'—']);
+  }
+  metricRows(checkpointRows,checkpoints);
+
+  //[2]: 단계별 누적 처리 시간과 건수
+  const stages=Object.entries(snapshot.durations).sort(([a],[b])=>a.localeCompare(b));
+  stageRows.parentElement.hidden=!stages.length;
+  metricRows(stageRows,stages.map(([name,row])=>[name,ms(row.mean_ms),ms(row.max_ms),row.count.toLocaleString()]));
+}
+performancePanel.ontoggle=()=>{
+  if(!performancePanel.open)return;
+  performanceTables.hidden=true;
+  performanceStatus.hidden=false;
+  performanceStatus.textContent='성능 지표 읽는 중';
+  refresh();
+};
 predicted.toggle.onchange=drawPositions;
 unpredicted.toggle.onchange=()=>{
   drawPositions();
@@ -537,6 +617,7 @@ async function tick(){
   try{
     const url=new URL('/data',location.href);
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
+    if(performancePanel.open)url.searchParams.set('performance','1');
     if(replay){
       if(selectedId!==null)url.searchParams.set('log',selectedId);
       url.searchParams.set('t',t);
@@ -545,7 +626,7 @@ async function tick(){
     if(!response.ok)throw new Error(response.status);
     const j=await response.json();
     if(request!==active)return;
-    //[2]: 같은 시점의 좌표·IMU·CIR 갱신
+    //[2]: 같은 시점의 좌표·센서·성능 지표 갱신
     file=j.file;
     Object.assign(predicted,{points:j.pts,rows:j.rows,bad:j.bad});
     Object.assign(unpredicted,{points:j.comparison??[],rows:j.comparison_rows??0,bad:j.comparison_bad??0});
@@ -553,6 +634,7 @@ async function tick(){
     drawImu(j.imu,j.server_time,j.latest_imu);
     updateCir(cirPanels,j.cir);
     drawCir(j.server_time);
+    if(performancePanel.open)drawPerformance(j.performance);
     notice.textContent='';
   }catch(error){
     if(request!==active || active.signal.aborted)return;

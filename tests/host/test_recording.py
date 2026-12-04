@@ -30,6 +30,32 @@ from host.common.positioning import prepare_positioning
 
 
 class SessionLoggerTests(unittest.TestCase):
+    def test_replay_uses_the_last_performance_snapshot_at_each_playhead_position(self):
+        config = load_run_config()
+        first = {'checkpoints_ns': {'program_start': 0, 'first_report': 1_250_000},
+                 'durations': {'positioning.solve': {'count': 1, 'mean_ns': 800_000, 'max_ns': 800_000}}}
+        second = {'checkpoints_ns': dict(first['checkpoints_ns'], first_fix=4_500_000),
+                  'durations': {'positioning.solve': {'count': 2, 'mean_ns': 900_000, 'max_ns': 1_000_000}}}
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                log.record_fix(100., 1, 1., 2., 3., [0.] * 3, [-70.] * 4, 0., 0.)
+                with patch('host.classes.logger.time.time', return_value=101.):
+                    log.record_counters({'performance': first})
+                with patch('host.classes.logger.time.time', return_value=103.):
+                    log.record_counters({'performance': second})
+
+            viewer = WebViewer(config, playback=LogLibrary(directory).load(log.path.name))
+            query = {'performance': ['1']}
+            self.assertNotIn('performance', viewer.snapshot(3.))
+            self.assertIsNone(viewer.snapshot(0.5, query=query)['performance'])
+            end = viewer.snapshot(3., query=query)['performance']
+            self.assertEqual(end['elapsed_ms'], {'first_report': 1.25, 'first_fix': 4.5})
+            self.assertEqual(end['durations']['positioning.solve'], {'count': 2, 'mean_ms': 0.9, 'max_ms': 1.})
+            past = viewer.snapshot(1., query=query)['performance']
+            self.assertEqual(past['elapsed_ms'], {'first_report': 1.25})
+            self.assertEqual(past['durations']['positioning.solve']['count'], 1)
+            self.assertIsNone(viewer.snapshot(0., query=query)['performance'])
+
     def test_comparison_is_saved_for_the_same_blink_and_optional_in_playback_and_csv(self):
         config = load_run_config()
         with TemporaryDirectory() as directory:
@@ -70,6 +96,8 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertLessEqual(truth.recorded_mono_ns, device.recorded_mono_ns)
             self.assertLessEqual(device.recorded_mono_ns, counters.recorded_mono_ns)
             self.assertEqual(json.loads(counters.payload)['tracker'], {'fix': 2})
+            viewer = WebViewer(config, playback=LogLibrary(directory).load(log.path.name))
+            self.assertIsNone(viewer.snapshot(100., query={'performance': ['1']})['performance'])
             self.assertEqual(binlog_to_csv.inspect_metadata(log.path)['device_responses']['RX1'],
                              {'RX Events': {'CRCG': 12}})
             output, count = binlog_to_csv.convert(log.path, None, {'ground_truth'}, set(), 0, 0)

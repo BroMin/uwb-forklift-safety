@@ -1,4 +1,4 @@
-"""실시간 측위와 로그 재생에서 사용하는 좌표·CIR·IMU 웹 뷰어."""
+"""실시간 측위와 로그 재생의 좌표·센서·성능 지표 웹 뷰어."""
 
 import argparse
 from collections import deque
@@ -103,6 +103,34 @@ def sensor_log_record(line):
     return sensor_record(row)
 
 
+def performance_record(snapshot: dict | None) -> dict | None:
+    """성능 스냅샷에서 시작 기준 지연과 단계별 평균·최대 [ms]와 건수를 꺼낸다."""
+    if not isinstance(snapshot, dict):
+        return None
+
+    #[1]: 단조 시각의 차이를 구한 뒤 밀리초로 변환
+    elapsed_ms = {}
+    checkpoints = snapshot.get('checkpoints_ns')
+    if isinstance(checkpoints, dict) and type(start := checkpoints.get('program_start')) is int:
+        elapsed_ms = {name: (stamp - start) / 1e6 for name, stamp in checkpoints.items()
+                      if isinstance(name, str) and name != 'program_start' and type(stamp) is int
+                      and 0 <= stamp - start <= sys.float_info.max}
+
+    #[2]: 표에 사용할 단계별 건수와 처리 시간
+    durations = {}
+    stages = snapshot.get('durations')
+    if isinstance(stages, dict):
+        for name, values in stages.items():
+            if not isinstance(name, str) or not isinstance(values, dict):
+                continue
+            count, mean, maximum = values.get('count'), values.get('mean_ns'), values.get('max_ns')
+            if (type(count) is int and 0 < count <= sys.float_info.max and
+                    all(type(value) in (int, float) and 0 <= value <= sys.float_info.max
+                        for value in (mean, maximum))):
+                durations[name] = dict(count=count, mean_ms=mean / 1e6, max_ms=maximum / 1e6)
+    return dict(elapsed_ms=elapsed_ms, durations=durations) if elapsed_ms or durations else None
+
+
 class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
@@ -122,7 +150,7 @@ class WebViewer:
             recording_id (str | None)   — 기본으로 선택한 로그의 목록 ID
             live (bool | None)          — 실시간 수신기가 연결된 실행인지 여부
         """
-        #[1]: 화면에 표시할 좌표와 센서 기록
+        #[1]: 화면에 표시할 좌표, 센서와 성능 집계
         self.port     = port
         self.filename = filename
         self.playback = playback
@@ -136,6 +164,7 @@ class WebViewer:
         self._comparison = deque(maxlen=self._points.maxlen)
         self._imu     = deque(maxlen=IMU_MAX_POINTS)
         self._cir     = {}
+        self._performance = None
         self._rows    = 0
         self._bad     = 0
         self._comparison_rows = 0
@@ -145,7 +174,8 @@ class WebViewer:
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S}
+        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S,
+                    'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
         for name, value in settings.items():
             html = html.replace(name, json.dumps(value, allow_nan=False).replace('<', '\\u003c'))
@@ -192,6 +222,11 @@ class WebViewer:
             else:
                 self._imu.append(record)
 
+    def publish_performance(self, snapshot: dict) -> None:
+        """snapshot (dict)의 최신 누적 성능 집계를 뷰어에 전달한다."""
+        with self._lock:
+            self._performance = snapshot
+
     def selected_recording(self, query, *, refresh=False):
         """브라우저의 query (dict)에서 선택한 기록을 찾는다. refresh (bool)는 파일 변경을 확인한다."""
         if 'log' in query:
@@ -219,10 +254,11 @@ class WebViewer:
         """query (dict)의 기록에서 seconds (float)초의 상태를 반환한다. 실시간 화면은 최신 표본을 쓴다."""
         query = query or {}
         playback = self.selected_recording(query)
-        include_comparison = query.get('compare') == ['1']
+        options = {name: True for name, param in (('include_comparison', 'compare'),
+                                                  ('include_performance', 'performance'))
+                   if query.get(param) == ['1']}
         if playback is not None:
-            state = (playback.snapshot(seconds, include_comparison=True) if include_comparison
-                     else playback.snapshot(seconds))
+            state = playback.snapshot(seconds, **options)
         else:
             with self._lock:
                 now = time.time() if self.live else 0
@@ -230,9 +266,13 @@ class WebViewer:
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
                              cir=self._cir.copy(), imu=imu, latest_imu=self._imu[-1] if self._imu else None,
                              server_time=now)
-                if include_comparison:
+                if 'include_comparison' in options:
                     state.update(comparison=list(self._comparison), comparison_rows=self._comparison_rows,
                                  comparison_bad=self._comparison_bad)
+                if 'include_performance' in options:
+                    state['performance'] = self._performance
+        if 'include_performance' in options:
+            state['performance'] = performance_record(state.get('performance'))
         return dict(state, span=self._span, trail=self._trail)
 
     def start(self):
