@@ -34,6 +34,8 @@ __pycache__/
 !host/analysis/*.py
 !host/classes/*.py
 !host/classes/viewer.html
+!host/classes/viewer_controls.js
+!host/classes/viewer_metrics.js
 !host/common/*.py
 !host/stages/*.py
 

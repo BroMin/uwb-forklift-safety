@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from host.classes import realtime_session
+from host.classes.communication import CommunicationMonitor, PortMonitor
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
@@ -70,6 +71,10 @@ class SensorReportTests(unittest.TestCase):
         self.assertIsNone(parse_tag_accel(frame[:21] + frame[-2:]))
         self.assertIsNone(parse_tag_accel(frame[:7] + b"\x01" + frame[8:]))
         self.assertIsNone(parse_tag_accel(frame[:22] + b"\x02" + frame[23:]))
+        for offset in (0, 21, 23):
+            invalid = list(frame)
+            invalid[offset] = 256
+            self.assertIsNone(parse_tag_accel(invalid))
 
     def test_cir_has_exact_complex_sample_length(self):
         for count in (992, 1016):
@@ -87,6 +92,41 @@ class SensorReportTests(unittest.TestCase):
         line = (cir_line(1016) + "\r\n").encode()
         connection = SimulatedSerial(stop, [b"x" * MAX_REPORT_BYTES, b"overflow\n" + line[:63], line[63:]])
         self.assertEqual(list(serial_report_lines(connection, stop)), [line.decode().strip()])
+
+    def test_runtime_j20_counts_raw_bytes_and_received_report_types(self):
+        stop = Event()
+        frame = ",".join(f"{byte:02X}" for byte in tag_frame())
+        blink = f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
+        payload = (blink + cir_line(1016) + "\r\n").encode()
+        connection = SimulatedSerial(stop, [payload[:30], payload[30:]])
+        monitor = PortMonitor()
+        tracker = Mock(master="RX1")
+        viewer = WebViewer(load_run_config())
+        sensors = realtime_session.SensorLog(on_sensor=viewer.publish_sensor)
+        with patch.object(realtime_session, "open_serial_port", return_value=connection), redirect_stdout(io.StringIO()):
+            realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM2", "RX2",
+                                    tracker, stop, sensors, monitor=monitor)
+        counts, buffers = monitor.sample()
+        self.assertEqual(counts[:2], (len(payload), len(b"CIR 1\rCIR 0\r")))
+        self.assertEqual(counts[2:], (1, 1, 1))
+        self.assertEqual(buffers, (0, len(payload) - 30, 0, 30))
+
+    def test_rolling_traffic_peaks_use_pi_aggregate(self):
+        monitor = CommunicationMonitor(("RX1", "RX2"), started_ns=0)
+        first = monitor.ports["RX1"]
+        second = monitor.ports["RX2"]
+        first.received(10_000, 1024)
+        first.cir_report()
+        first.blink_report(True)
+        self.assertNotIn("pi", monitor.snapshot(now_ns=4_000_000_000))
+        initial = monitor.snapshot(now_ns=5_000_000_000)
+        self.assertEqual(initial["ports"]["RX1"]["reports"], (0.2, 0.2, 0.2))
+        self.assertEqual(initial["pi"]["rx"], (2., 2., 2.))
+        second.received(10_000, 512)
+        latest = monitor.snapshot(now_ns=10_000_000_000)
+        self.assertEqual(latest["pi"]["rx"], (2., 2., 2.))
+        self.assertEqual(latest["ports"]["RX1"]["rx"], (0., 0., 2.))
+        self.assertEqual(latest["ports"]["RX2"]["rx"], (2., 0., 2.))
 
     def test_live_viewer_and_sensor_log_receive_the_same_signed_cir_from_each_anchor(self):
         config = load_run_config()

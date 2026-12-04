@@ -62,4 +62,5 @@ def start_realtime(args, config: RunConfig, started_ns: int):
                       performance=performance, compare_prediction=True)
     comparison_estimator = load_stage(config.stages, 'positioning').build(config)
     RealtimeSession(args, config, tracker, performance=performance, recording=stages['logging'],
-                    modes=modes, comparison_estimator=comparison_estimator).run(devices)
+                    modes=modes, comparison_estimator=comparison_estimator,
+                    postprocessor=stages.get('postprocessing')).run(devices)

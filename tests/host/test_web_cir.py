@@ -23,6 +23,13 @@ def sensor_row(anchor, seq, **changes):
 
 
 class WebViewerTests(unittest.TestCase):
+    def test_live_counts_out_of_range_prediction_comparisons(self):
+        viewer = WebViewer(CONFIG)
+        viewer.publish_fix(100., 0.1, -0.2, 0.25, [-70.], comparison=(13_082_128., -22_318_063., 5.85))
+        state = viewer.snapshot(query={'compare': ['1']})
+        self.assertEqual((state['rows'], state['bad']), (1, 0))
+        self.assertEqual((state['comparison'], state['comparison_rows'], state['comparison_bad']), ([], 0, 1))
+
     def test_live_keeps_recent_trail_latest_cir_and_imu(self):
         viewer = WebViewer(CONFIG, filename="fix_test.csv", trail=2)
         for i in range(401):

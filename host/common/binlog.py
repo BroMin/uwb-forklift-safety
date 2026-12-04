@@ -26,7 +26,7 @@ FIX_COMPARISON = Struct('<3d')  # 같은 Blink의 예측 미적용 x, y, 마스�
 IMU = Struct('<BQhhh')
 CIR_HEADER = Struct('<BQ')
 GROUND_TRUTH = Struct('<ddd')
-KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters')
+KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view')
 ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
 MAX_METADATA = 16 * 1024
 
@@ -132,7 +132,7 @@ def valid_record_size(kind: str, anchor: int, size: int) -> bool:
         return anchor == 0 and size in (FIX.size, FIX.size + FIX_COMPARISON.size)
     if kind == 'ground_truth':
         return anchor == 0 and size == GROUND_TRUTH.size
-    if kind == 'counters':
+    if kind in ('counters', 'view'):
         return anchor == 0 and size > 0
     if anchor == 0:
         return False

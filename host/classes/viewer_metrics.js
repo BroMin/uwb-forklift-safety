@@ -1,0 +1,133 @@
+//[1]: 실행 순서에 맞춘 성능 지표와 측정 단위
+const startupSteps=[
+  ['startup.options_and_modules','옵션·모듈 로딩'],['startup.discover','J20 장치 탐색'],
+  ['startup.mode_setup','모드 설정'],['startup.mode_check','모드 확인'],
+  ['startup.anchor_layout','앵커 배치 확인'],['logging.open','로그 열기']
+];
+const timingHeader=['단계','최소','평균','최대','건수'];
+const endToEnd='blink.first_receive_to_fix';
+
+function metric(value,unit,digits){
+  return Number.isFinite(value)?(digits===undefined?value.toLocaleString():value.toFixed(digits))+unit:'—';
+}
+
+function metricTable(title,columns,rows,{wide=false,groups=null}={}){
+  const section=document.createElement('section');
+  section.className='metrics-group'+(wide?' metrics-wide':'');
+  const heading=document.createElement('h3');
+  heading.textContent=title;
+  section.append(heading);
+  const scrolling=document.createElement('div');
+  scrolling.className='metrics-scroll';
+  const table=document.createElement('table');
+  table.setAttribute('aria-label',title);
+  if(groups)table.className='metrics-traffic';
+  else if(columns===timingHeader)table.className='metrics-timing';
+  const head=table.createTHead();
+
+  function header(row,label,scope){
+    const cell=document.createElement('th');
+    cell.scope=scope;
+    cell.textContent=label;
+    row.append(cell);
+    return cell;
+  }
+  if(groups){
+    const groupRow=head.insertRow();
+    header(groupRow,columns[0],'col').rowSpan=2;
+    for(const name of groups)header(groupRow,name,'colgroup').colSpan=3;
+  }
+  const headers=head.insertRow();
+  for(const label of (groups?columns.slice(1):columns))header(headers,label,'col');
+  const body=table.createTBody();
+  for(const [label,...values] of rows){
+    const row=body.insertRow();
+    if(label==='전체' || label==='Raspberry Pi')row.className='metrics-total';
+    header(row,label,'row');
+    for(const value of values)row.insertCell().textContent=value;
+  }
+  scrolling.append(table);
+  section.append(scrolling);
+  return section;
+}
+
+function timingValues(row){
+  return ['min_ms','mean_ms','max_ms'].map(key=>metric(row?.[key],'ms',3)).concat(metric(row?.count,'건'));
+}
+
+function timingTable(title,steps,durations){
+  return metricTable(title,timingHeader,steps.map(([key,label])=>[label,...timingValues(durations[key])]));
+}
+
+function metricsGrid(details){
+  const content=details.querySelector('.metrics-content');
+  const grid=document.createElement('div');
+  grid.className='metrics-grid';
+  content.replaceChildren(grid);
+  return grid;
+}
+
+function metricsMessage(details,message){
+  const content=details.querySelector('.metrics-content');
+  if(content.firstElementChild?.tagName==='P' && content.textContent===message)return;
+  const p=document.createElement('p');
+  p.textContent=message;
+  content.replaceChildren(p);
+}
+
+function renderStartup(details,snapshot,anchors){
+  const grid=metricsGrid(details);
+  const e=snapshot.elapsed_ms;
+  const ms=value=>metric(value,'ms',3);
+  const checkpoints=[['전체',ms(e.runtime_start),ms(e.first_report),ms(e.first_measurement),ms(e.first_fix)]];
+  for(const name of anchors){
+    checkpoints.push([name,'—',ms(e['first_report.'+name]),ms(e['first_measurement.'+name]),'—']);
+  }
+  grid.append(timingTable('준비 단계',startupSteps,snapshot.durations),
+              metricTable('첫 이벤트 · 프로그램 시작 기준',['범위','수신 시작','첫 수신','첫 측정','첫 좌표'],checkpoints));
+}
+
+function renderRuntime(details,snapshot,anchors){
+  const grid=metricsGrid(details);
+  const stages=snapshot.durations;
+  const groups=[
+    ['수신 보고 처리',anchors.map(name=>['report.'+name,name])],
+    ['동기화',[['synchronization.match','Sync 매칭']]],
+    ['분석 & 측위',[['positioning.prepare','거리 준비'],['positioning.solve','기본 좌표 계산'],
+                  ['positioning.comparison','비교 좌표 계산']]],
+    ['후속 처리',[['postprocessing.process','UI 상태 계산']]],
+    ['성능 분석',[['performance.observe_sample','성능 집계 갱신'],['performance.snapshot','성능 스냅샷']]],
+    ['저장',[['logging.write_sample','로그 버퍼 쓰기'],['logging.flush','로그 버퍼 비우기']]]
+  ];
+  for(const [title,steps] of groups)grid.append(timingTable(title,steps,stages));
+  const known=new Set([...startupSteps,...groups.flatMap(group=>group[1])].map(step=>step[0]));
+  known.add(endToEnd);
+  const custom=Object.keys(stages).filter(key=>!known.has(key)).map(key=>[key,key]);
+  if(custom.length)grid.append(timingTable('추가 단계',custom,stages));
+  const overall=stages[endToEnd];
+  grid.append(metricTable('측위 지연',['구간','최근 1건','최소','평균','최대','건수'],
+              [['첫 보고 수신 → 기본 좌표 완성',metric(overall?.last_ms,'ms',3),...timingValues(overall)]],
+              {wide:true}));
+}
+
+//[2]: Pi 수신은 앵커 송신 방향으로 표시
+function renderCommunication(details,data){
+  const grid=metricsGrid(details);
+  const speeds=values=>[0,1,2].map(index=>metric(values?.[index],'KB/s',3));
+  const ports=Object.entries(data.ports);
+  const values=ports.map(([name,port])=>['UWB '+name,...speeds(port.rx),...speeds(port.tx)]);
+  values.unshift(['Raspberry Pi',...speeds(data.pi.tx),...speeds(data.pi.rx)]);
+  grid.append(metricTable('송수신 속도 · 최근 '+data.window_s+'초 평균과 최소·최대',
+    ['장치','최근 평균','최소','최대','최근 평균','최소','최대'],values,{wide:true,groups:['송신','수신']}));
+  grid.append(metricTable('수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','측위 보고','IMU 포함 Blink'],
+    ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))])));
+  const buffers=metricTable('Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],
+    ports.map(([name,port])=>[name,...[0,1,2,3].map(index=>metric(port.buffers?.[index],'B'))]));
+  if(Object.keys(data.queues).length){
+    const note=document.createElement('p');
+    note.className='metrics-note';
+    note.textContent='Blink 조합 대기 '+metric(data.queues.blinks,'건')+' · 좌표 반영 대기 '+metric(data.queues.fixes,'건');
+    buffers.append(note);
+  }
+  grid.append(buffers);
+}

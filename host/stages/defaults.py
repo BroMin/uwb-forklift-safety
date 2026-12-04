@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, Recording, Synchronizer
+from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
 from ..classes.logger import Logger
 from ..common.constants import CLOCK_MAX_AGE_S, CLOCK_WINDOW, U
 from ..common.positioning import fit_predict, make_xy_solver, solve_xy
@@ -112,11 +112,26 @@ class LinearPositioner(Positioner):
         return lambda ranges: solve_xy(anchors, ranges)
 
 
+class NoPostProcessing(PostProcessor):
+    """기본 뷰어에 보조 표시를 추가하지 않는 단계."""
+
+    def process(self, position, config):
+        return None
+
+
+class DistanceStatus(PostProcessor):
+    """후속 처리 예제로 마스터까지의 거리와 보조 위치를 표시한다."""
+
+    def process(self, position, config):
+        return {'status': f'{config.master} 기준 거리 {position["master_distance_m"]:.2f}m',
+                'marker': [position['x'], position['y']]}
+
+
 class ReportLatency(Performance):
     """호스트의 작업별 시간 [ns]과 첫 이벤트 시점을 집계한다."""
 
     def __init__(self):
-        """작업별 건수와 합계·최댓값을 보호할 잠금을 준비한다."""
+        """작업별 건수와 합계·최소·최대·최근 시간을 보호할 잠금을 준비한다."""
         self._lock = Lock()
         self._stats = {}
         self._checkpoints = {}
@@ -135,8 +150,8 @@ class ReportLatency(Performance):
 
     def _add_duration(self, stage, duration):
         """잠금 범위 안에서 한 단계의 누적 통계를 갱신한다."""
-        count, total, longest = self._stats.get(stage, (0, 0, 0))
-        self._stats[stage] = (count + 1, total + duration, max(longest, duration))
+        count, total, shortest, longest, _ = self._stats.get(stage, (0, 0, duration, duration, 0))
+        self._stats[stage] = (count + 1, total + duration, min(shortest, duration), max(longest, duration), duration)
 
     def checkpoint(self, name, timestamp_ns):
         """같은 이벤트가 여러 스레드에서 발생해도 이른 시각을 보존한다."""
@@ -144,11 +159,12 @@ class ReportLatency(Performance):
             self._checkpoints[name] = min(timestamp_ns, self._checkpoints.get(name, timestamp_ns))
 
     def snapshot(self):
-        """체크포인트와 각 작업의 건수, 평균 및 최대 처리 시간 [ns]을 반환한다."""
+        """체크포인트와 각 작업의 건수, 평균·최소·최대·최근 처리 시간 [ns]을 반환한다."""
         with self._lock:
             return {'checkpoints_ns': self._checkpoints.copy(),
-                    'durations': {stage: dict(count=count, mean_ns=total / count, max_ns=longest)
-                                  for stage, (count, total, longest) in self._stats.items()}}
+                    'durations': {stage: dict(count=count, mean_ns=total / count, min_ns=shortest,
+                                              max_ns=longest, last_ns=latest)
+                                  for stage, (count, total, shortest, longest, latest) in self._stats.items()}}
 
 
 class BinaryRecording(Recording):

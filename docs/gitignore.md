@@ -32,6 +32,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
 | `!host/classes/viewer.html` | 실시간·재생 웹 뷰어 화면 |
+| `!host/classes/viewer_controls.js`, `!host/classes/viewer_metrics.js` | 지도·그래프 조작과 성능·통신 표 |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
 | `!host/analysis/*.py`, `!host/classes/*.py`, `!host/common/*.py` | 분석 도구, 실시간 측위 클래스, 공용 모듈 디렉토리 바로 아래의 Python 파일 |
 | `!host/stages/*.py` | 실행 단계 계약과 교체 가능한 구현 |

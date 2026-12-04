@@ -7,6 +7,7 @@ from datetime import datetime
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -20,6 +21,8 @@ from host import binlog_to_csv
 from host.analysis import replay
 from host.classes.log_library import LogLibrary
 from host.classes.logger import Logger
+from host.classes.realtime_session import RealtimeSession
+from host.classes.tracker import Tracker
 from host.classes.web_viewer import WebViewer
 from host.common.binlog import (
     CIR_HEADER, FIX, HEADER_V1, OLD_MAGIC, SIZE, fix_fields, ground_truth_fields,
@@ -27,9 +30,33 @@ from host.common.binlog import (
 )
 from host.common.config import load_run_config
 from host.common.positioning import prepare_positioning
+from host.stages.defaults import DistanceStatus, NoPostProcessing
 
 
 class SessionLoggerTests(unittest.TestCase):
+    def test_position_postprocessor_reaches_live_view_and_replay(self):
+        config = load_run_config()
+        tracker = Tracker(0., 0., config, lambda _: (1., 2.))
+        args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0,
+                               span=None, trail=400, true_xy=None)
+        session = RealtimeSession(args, config, tracker, postprocessor=DistanceStatus())
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                session.logger = log
+                tracker.fixes.append(((100., 1, 1., 2., 3., [0.]*3, [-70.]*4), None))
+                session.publish_fixes(show=False)
+                view = session.viewer.snapshot()['view']
+                self.assertEqual(view, {'status': 'RX1 기준 거리 3.00m', 'marker': [1., 2.]})
+                session.postprocessor = NoPostProcessing()
+                tracker.fixes.append(((102., 2, 2., 3., 4., [0.]*3, [-70.]*4), None))
+                session.publish_fixes(show=False)
+                self.assertNotIn('view', session.viewer.snapshot())
+
+            playback = LogLibrary(directory).load(log.path.name)
+            self.assertEqual(playback.snapshot(1.)['view'], view)
+            self.assertIsNone(playback.snapshot(2.)['view'])
+            self.assertEqual(playback.snapshot(2.)['pts'][-1][1:3], (2., 3.))
+
     def test_replay_uses_the_last_performance_snapshot_at_each_playhead_position(self):
         config = load_run_config()
         first = {'checkpoints_ns': {'program_start': 0, 'first_report': 1_250_000},

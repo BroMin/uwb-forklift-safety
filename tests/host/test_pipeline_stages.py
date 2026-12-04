@@ -79,7 +79,8 @@ class PipelineStageTests(unittest.TestCase):
         self.assertNotIn('performance', session.viewer.snapshot())
         data = session.viewer.snapshot(query=query)['performance']
         self.assertEqual(data['elapsed_ms'], {'first_report': 1.25, 'first_fix': 3.5})
-        self.assertEqual(data['durations']['positioning.solve'], {'count': 1, 'mean_ms': 0.8, 'max_ms': 0.8})
+        self.assertEqual(data['durations']['positioning.solve'],
+                         {'count': 1, 'mean_ms': 0.8, 'max_ms': 0.8, 'min_ms': 0.8, 'last_ms': 0.8})
 
 
 if __name__ == '__main__':

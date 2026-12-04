@@ -22,7 +22,7 @@ from host.common.constants import LOG_DIR
 from host.common.protocol import LINE_RE, TXTS_RE
 
 
-TYPES = ('fix', 'imu', 'cir', 'txts', 'lstn', 'raw', 'ground_truth', 'device', 'counters')
+TYPES = ('fix', 'imu', 'cir', 'txts', 'lstn', 'raw', 'ground_truth', 'device', 'counters', 'view')
 ANCHORS = ('RX1', 'RX2', 'RX3', 'RX4')
 
 
@@ -110,7 +110,7 @@ def csv_columns(kinds: set[str]) -> list[str]:
         fields += ['report']
     if 'txts' in kinds:
         fields += ['tx_ts40']
-    if kinds.intersection(('device', 'counters')):
+    if kinds.intersection(('device', 'counters', 'view')):
         fields += ['details']
     return fields
 
@@ -121,7 +121,7 @@ def csv_rows(record, config, base: dict):
         yield dict(base, **{name: value for name, value in fix_fields(record, config).items() if name != 'wall'})
     elif record.kind == 'ground_truth':
         yield base | ground_truth_fields(record)
-    elif record.kind in ('device', 'counters'):
+    elif record.kind in ('device', 'counters', 'view'):
         yield dict(base, details=record.payload.decode('utf-8'))
     elif record.kind == 'imu':
         imu = sensor_fields(record)
@@ -166,7 +166,7 @@ def convert(source: Path, output: Path | None, kinds: set[str], anchors: set[str
     """BINLOG에서 지정한 조건을 만족하는 레코드를 CSV에 쓰고 경로와 행 수를 반환한다."""
     #[1]: 필터에 맞춰 디코딩할 레코드 종류를 제한
     reports = kinds.intersection(('txts', 'lstn', 'raw'))
-    record_kinds = kinds.intersection(('fix', 'imu', 'cir', 'ground_truth', 'device', 'counters'))
+    record_kinds = kinds.intersection(('fix', 'imu', 'cir', 'ground_truth', 'device', 'counters', 'view'))
     if reports:
         record_kinds.add('report')
     with source.open('rb') as input_stream:

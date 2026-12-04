@@ -13,6 +13,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from .communication import communication_record
 from ..common.sensors import valid_cir_payload
 
 
@@ -103,8 +104,22 @@ def sensor_log_record(line):
     return sensor_record(row)
 
 
+def normalize_view(view: dict | None) -> dict | None:
+    """후속 처리 결과의 표시 문구와 유한한 보조 위치 [m]를 골라낸다."""
+    if not isinstance(view, dict):
+        return None
+    info = {}
+    if isinstance(status := view.get('status'), str) and status.strip():
+        info['status'] = status.strip()[:180]
+    marker = view.get('marker')
+    if (isinstance(marker, (tuple, list)) and len(marker) in (2, 3) and
+            all(type(value) in (int, float) and -LIMIT_M < value < LIMIT_M for value in marker)):
+        info['marker'] = list(marker)
+    return info or None
+
+
 def performance_record(snapshot: dict | None) -> dict | None:
-    """성능 스냅샷에서 시작 기준 지연과 단계별 평균·최대 [ms]와 건수를 꺼낸다."""
+    """성능 스냅샷의 시작 지연과 단계별 통계 [ms], 통신 집계를 반환한다."""
     if not isinstance(snapshot, dict):
         return None
 
@@ -127,8 +142,19 @@ def performance_record(snapshot: dict | None) -> dict | None:
             if (type(count) is int and 0 < count <= sys.float_info.max and
                     all(type(value) in (int, float) and 0 <= value <= sys.float_info.max
                         for value in (mean, maximum))):
-                durations[name] = dict(count=count, mean_ms=mean / 1e6, max_ms=maximum / 1e6)
-    return dict(elapsed_ms=elapsed_ms, durations=durations) if elapsed_ms or durations else None
+                row = dict(count=count, mean_ms=mean / 1e6, max_ms=maximum / 1e6)
+                for key in ('min', 'last'):
+                    value = values.get(f'{key}_ns')
+                    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+                        row[f'{key}_ms'] = value / 1e6
+                durations[name] = row
+    communication = communication_record(snapshot.get('communication'))
+    if not elapsed_ms and not durations and communication is None:
+        return None
+    record = dict(elapsed_ms=elapsed_ms, durations=durations)
+    if communication is not None:
+        record['communication'] = communication
+    return record
 
 
 class WebViewer:
@@ -165,6 +191,7 @@ class WebViewer:
         self._imu     = deque(maxlen=IMU_MAX_POINTS)
         self._cir     = {}
         self._performance = None
+        self._view    = None
         self._rows    = 0
         self._bad     = 0
         self._comparison_rows = 0
@@ -175,13 +202,17 @@ class WebViewer:
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S,
+                    'POSITION_LIMIT_JSON': LIMIT_M,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
+        controls = Path(__file__).with_name('viewer_controls.js').read_text(encoding='utf-8')
+        metrics = Path(__file__).with_name('viewer_metrics.js').read_text(encoding='utf-8')
         for name, value in settings.items():
             html = html.replace(name, json.dumps(value, allow_nan=False).replace('<', '\\u003c'))
-        self._html = html
+        self._html = html.replace('/* VIEWER_CONTROLS */', controls).replace('/* VIEWER_METRICS */', metrics)
 
-    def publish_fix(self, wall, x, y, d1, rsls, *, comparison: tuple[float, float, float] | None = None):
+    def publish_fix(self, wall, x, y, d1, rsls, *, comparison: tuple[float, float, float] | None = None,
+                    view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
         입력
@@ -190,11 +221,13 @@ class WebViewer:
             d1 (float)   — 마스터 기준거리 [m]
             rsls (list)  — 앵커별 신호 세기 [dBm]
             comparison (tuple | None) — 예측 미적용 x, y, 마스터 거리 [m]
+            view (dict | None) — 후속 처리 표시 상태
         """
         with self._lock:
             if not math.isfinite(wall):
                 self._bad += 1
                 return
+            self._view = view
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
@@ -266,6 +299,8 @@ class WebViewer:
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
                              cir=self._cir.copy(), imu=imu, latest_imu=self._imu[-1] if self._imu else None,
                              server_time=now)
+                if self._view is not None:
+                    state['view'] = self._view
                 if 'include_comparison' in options:
                     state.update(comparison=list(self._comparison), comparison_rows=self._comparison_rows,
                                  comparison_bad=self._comparison_bad)
@@ -335,7 +370,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 pass
 
     def do_GET(self):
@@ -384,5 +419,5 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass

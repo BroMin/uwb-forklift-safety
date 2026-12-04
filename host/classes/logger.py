@@ -60,6 +60,12 @@ class Logger(SensorLog):
         with self.lock:
             self.write_entry("report", role, time.time(), line.encode('utf-8'))
 
+    def record_view(self, wall: float, view: dict | None) -> None:
+        """좌표 후속 처리로 달라진 표시 상태와 해당 좌표 시각을 저장한다."""
+        payload = json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        with self.lock:
+            self.write_entry("view", "", wall, payload)
+
     def record_ground_truth(self, wall: float, x: float, y: float, z: float | None = None):
         """외부 장치에서 얻은 참값 좌표 [m]를 같은 좌표계와 호스트 시각 [s]으로 기록한다."""
         if not all(map(math.isfinite, (wall, x, y))) or (z is not None and not math.isfinite(z)):

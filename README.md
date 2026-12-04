@@ -397,6 +397,7 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 | `anchor_layout` | `AnchorLayout` | 지정된 앵커 좌표 검증. 별도 구현은 여기서 새 배치를 반환 |
 | `synchronization` | `Synchronizer` | Sync 보고 짝짓기와 시계 오프셋 예측 |
 | `positioning` | `Positioner` | 마스터·슬레이브 순서의 거리 배열로 X·Y 좌표 계산 |
+| `postprocessing` | `PostProcessor` | 좌표를 받아 웹 뷰어용 표시 상태와 보조 위치 계산 |
 | `performance` | `Performance` | 단계별 경과 시간과 첫 수신·좌표 체크포인트 집계 |
 | `logging` | `Recording` | 실행별 바이너리 로그 기록 |
 
@@ -405,11 +406,24 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 사용하면서 동기화·측위 구현을 비교용 설정에서 가져온다.
 
 `analyze_performance`를 켜면 실시간 뷰어의 **성능 지표**에서 첫 수신·측정·좌표 지연과
-단계별 평균·최대·건수를 볼 수 있다. 종료 시에는 터미널에도 성능 요약이 나온다.
+단계별 최소·평균·최대·건수를 볼 수 있다. **시작**, **런타임**, **통신**은 각각 펼친다.
+런타임의 마지막 표는 같은 Blink의 첫 호스트 보고부터 기본 좌표 계산까지의 지연을 집계한다.
+종료 시에는 터미널에도 성능 요약이 나온다.
 `save_logs`도 켜면 `counters` 레코드에 누적 결과를 저장한다. `program_start`는 `main()` 진입
 시점이며, 같은 Blink의 지연은 네 앵커 중 첫 호스트 수신부터 좌표 완성까지의 시간이다.
 앵커별 보고 처리와 로그 버퍼 쓰기는 각각 16건, 64건 단위로 시간을 샘플링한다.
 버퍼 비우기는 매번 별도 측정한다.
+
+통신 표에는 앵커별·Pi 합계 J20 송수신 속도의 최근 5초 평균과 실행 중 최솟값·최댓값이 나온다.
+RX는 호스트가 받은 바이트, TX는 시리얼 드라이버가 받아들인 바이트로 집계한다.
+앵커별 수신 빈도에는 유효 CIR, 태그 Blink 보고, IMU 포함 Blink를 표시한다.
+버퍼 표는 호스트의 J20 수신 대기와 줄 조립에 남은 바이트의 최근 관측값과 최댓값을 보여준다.
+
+후속 처리 구현은 `process(position, config)`에서 `wall_s`, `blink_seq`, `x`, `y`,
+`master_distance_m`을 읽고, 표시 문구 `status`와 보조 위치 `marker`를 선택해 반환한다.
+`marker`는 설정 좌표계의 `[x, y]` 또는 `[x, y, z]`다.
+`stages.postprocessing`을 `host.stages.defaults:DistanceStatus`로 지정하면 마스터 기준 거리와
+보조 마커를 표시하는 예제 모듈을 쓸 수 있다. 화면 상태의 변경은 `view` 레코드로 저장한다.
 
 ```bash
 python3 host/realtime.py --k -0.5885 --delta -0.268
@@ -424,6 +438,11 @@ python3 host/realtime.py --k -0.5885 --delta -0.268
 예측 적용은 기존 시계 오프셋 모델을 사용한다. 예측 미적용은 같은 Blink에서 태그와 각 앵커의
 직전 Sync 실측 오프셋을 그대로 쓴다. 유효한 비교 거리를 구할 수 있는 Blink에 비교 좌표가 표시된다.
 
+지도에서 **2D / 3D**와 **설정 원점 / 앵커 중심**을 선택할 수 있다. 앵커 중심은 앵커 X·Y 좌표의
+산술평균이며 지도 축과 숫자 표시에 적용된다. 3D 화면은 계산한 X·Y 좌표를 Z=0 평면에 놓는다.
+휠은 확대·축소, 드래그는 2D 이동 또는 3D 회전, Shift+드래그는 3D 화면 이동이다.
+거리·IMU·CIR 그래프도 휠과 드래그로 조작하며 더블 클릭으로 초기화한다.
+
 ```bash
 python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
 ```
@@ -436,7 +455,8 @@ python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
 직접 열 때는 `run.config`의 배치를 사용한다.
 새 바이너리 로그에는 계산된 비교 좌표도 저장되어, 재생 화면에서 같은 체크박스로 확인할 수 있다.
 비교 좌표의 CSV 열은 `x_no_prediction`, `y_no_prediction`, `d1_no_prediction`이다.
-**성능 지표**를 펼치면 현재 재생 위치까지 바이너리 로그에 저장된 마지막 누적 집계를 볼 수 있다.
+**시작**, **런타임**, **통신**을 펼치면 현재 재생 위치까지 저장된 마지막 집계를 볼 수 있다.
+이전 로그의 미수집 항목은 빈 값으로 표시된다. 후속 처리 표시 상태도 기록 시각을 따라 재생된다.
 
 ```bash
 python3 host/view_log.py
@@ -476,7 +496,7 @@ python3 host/binlog_to_csv.py --file uwb_YYYYMMDD_HHMMSS_ffffff.binlog \
 
 종류는 `fix`(좌표·거리), `imu`(가속도), `cir`(I/Q), `txts`(동기 송신 보고),
 `lstn`(앵커 수신 보고), `raw`(기타 원시 보고), `ground_truth`(참값), `device`(장치 응답),
-`counters`(호스트 누적 통계) 중에서 고른다. CIR은 I/Q 표본당 한 행으로
+`counters`(호스트 누적 통계), `view`(후속 처리 표시 상태) 중에서 고른다. CIR은 I/Q 표본당 한 행으로
 내보낸다. 앵커 필터는 수신 앵커가 지정된 레코드에 적용한다. 여러 앵커로 계산한 좌표만 뽑으려면
 `--kind fix`를 주고 앵커 필터를 생략한다. 출력 경로를 생략하면 원본 폴더에 생성한다.
 

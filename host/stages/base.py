@@ -61,6 +61,17 @@ class Positioner(ABC):
         """config의 앵커 지오메트리로 거리 배열 [m]을 X·Y 좌표 [m]로 바꾸는 함수를 반환한다."""
 
 
+class PostProcessor(ABC):
+    """계산한 좌표를 받아 뷰어에 표시할 상태나 보조 위치를 만든다."""
+
+    @abstractmethod
+    def process(self, position: dict, config: RunConfig) -> dict | None:
+        """position의 wall_s, blink_seq, x, y, master_distance_m로 status 또는 marker를 반환한다.
+
+        status는 짧은 표시 문구이고 marker는 현재 설정 좌표계의 [x, y] 또는 [x, y, z] [m]이다.
+        """
+
+
 class Performance(ABC):
     """호스트 처리 지연과 건수를 관측한다."""
 

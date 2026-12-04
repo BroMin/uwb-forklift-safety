@@ -12,7 +12,7 @@ import re
 from threading import Lock
 
 from ..common.binlog import fix_fields, read_header, read_records, sensor_fields
-from .web_viewer import CIR_ROLES, IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, sensor_log_record
+from .web_viewer import CIR_ROLES, IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, normalize_view, sensor_log_record
 
 
 def matching_sensor_log(csv_path):
@@ -63,6 +63,7 @@ class LogPlayback:
         self.imu = []
         self.cir = {name: [] for name in CIR_ROLES}
         self.counter_offsets = []
+        self.views = []
         self.config = None
 
         #[2]: 좌표·IMU는 표본을, CIR과 성능 집계는 파일 위치를 저장
@@ -96,7 +97,7 @@ class LogPlayback:
         start = end = None
         with path.open('rb') as stream:
             self.config = read_header(stream)
-            for offset, record in read_records(stream, kinds={'fix', 'imu'}):
+            for offset, record in read_records(stream, kinds={'fix', 'imu', 'view'}):
                 if start is None:
                     start = end = record.wall
                 end = max(end, record.wall)
@@ -113,12 +114,18 @@ class LogPlayback:
                     self.cir[record.anchor].append((record.wall, offset))
                 elif record.kind == 'counters':
                     self.counter_offsets.append((record.wall, offset))
+                elif record.kind == 'view':
+                    try:
+                        self.views.append((record.wall, normalize_view(json.loads(record.payload))))
+                    except (ValueError, RecursionError):
+                        continue
         self.points.sort(key=itemgetter(0))
         self.bad_times.sort()
         self.comparison.sort(key=itemgetter(0))
         self.comparison_bad_times.sort()
         self.imu.sort(key=itemgetter('wall_s'))
         self.counter_offsets.sort(key=itemgetter(0))
+        self.views.sort(key=itemgetter(0))
         for records in self.cir.values():
             records.sort(key=itemgetter(0))
         return start if start is not None else 0.0, end if end is not None else 0.0
@@ -254,6 +261,9 @@ class LogPlayback:
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
         if include_performance:
             state['performance'] = performance
+        view_end = bisect_right(self.views, wall, key=itemgetter(0))
+        if view_end:
+            state['view'] = self.views[view_end - 1][1]
         return state
 
 

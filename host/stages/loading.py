@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, Recording, Synchronizer
+from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
 
 
 STAGES = {
@@ -11,6 +11,7 @@ STAGES = {
     'anchor_layout': (AnchorLayout, 'FixedAnchorLayout'),
     'synchronization': (Synchronizer, 'WindowSynchronizer'),
     'positioning': (Positioner, 'LeastSquaresPositioner'),
+    'postprocessing': (PostProcessor, 'NoPostProcessing'),
     'performance': (Performance, 'ReportLatency'),
     'logging': (Recording, 'BinaryRecording'),
 }

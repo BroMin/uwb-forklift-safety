@@ -20,16 +20,20 @@ CIR_LINE = re.compile(r"CIR: ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (992|1016) ([A-Z
 MAX_REPORT_BYTES = 8192
 
 
-def parse_tag_accel(frame):
-    """기존 Blink와 구분해 태그의 X/Y/Z 가속도 [mg]를 복원한다."""
-    if len(frame) != ACCEL_FRAME_LEN or bytes(frame[:2]) != b"\x41\x88":
+def parse_tag_accel(frame: bytes | list[int]) -> tuple[int, int, int] | None:
+    """태그 Blink의 frame에서 X/Y/Z 가속도 [mg]를 복원한다."""
+    if len(frame) != ACCEL_FRAME_LEN:
         return None
-    if bytes(frame[3:9]) != b"\x26\x00\xff\xff\x02\x00":
+    try:
+        frame = bytes(frame)
+    except ValueError:
+        return None
+    if frame[:2] != b"\x41\x88" or frame[3:9] != b"\x26\x00\xff\xff\x02\x00":
         return None
     start = ACCEL_HEADER_OFFSET + len(ACCEL_HEADER)
-    if bytes(frame[ACCEL_HEADER_OFFSET:start]) != ACCEL_HEADER:
+    if frame[ACCEL_HEADER_OFFSET:start] != ACCEL_HEADER:
         return None
-    return ACCEL_AXES.unpack(bytes(frame[start:start + ACCEL_AXES.size]))
+    return ACCEL_AXES.unpack_from(frame, start)
 
 
 def parse_cir_report(line):
@@ -68,12 +72,15 @@ def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
-def serial_report_lines(connection, stop):
+def serial_report_lines(connection, stop, *, monitor=None):
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
     while not stop.is_set():
-        chunk = connection.read(min(connection.in_waiting or 1, 65536))
+        waiting = connection.in_waiting
+        chunk = connection.read(min(waiting or 1, 65536))
+        if monitor is not None:
+            monitor.received(len(chunk), waiting)
         if not chunk:
             continue
         *lines, tail = (pending + chunk).split(b"\n")
@@ -84,18 +91,25 @@ def serial_report_lines(connection, stop):
         if len(tail) > MAX_REPORT_BYTES:
             dropping = True
         pending = b"" if dropping else tail
+        if monitor is not None:
+            monitor.assembled(len(pending))
 
 
 @contextmanager
-def cir_output(connection):
+def cir_output(connection, *, monitor=None):
     """connection (시리얼 연결)의 CIR 출력을 켜고 수신이 끝나면 끈다."""
     try:
-        if connection.write(b"CIR 1\r") != len(b"CIR 1\r"):
+        size = connection.write(b"CIR 1\r")
+        if monitor is not None:
+            monitor.sent(size)
+        if size != len(b"CIR 1\r"):
             raise OSError("CIR 켜기 명령을 모두 보내지 못했습니다.")
         yield
     finally:
         try:
-            connection.write(b"CIR 0\r")
+            size = connection.write(b"CIR 0\r")
+            if monitor is not None:
+                monitor.sent(size)
         except OSError:
             pass
 
