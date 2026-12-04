@@ -1,12 +1,11 @@
 //[1]: 캔버스 좌표에서 확대 중심과 드래그 위치 유지
 class CanvasView {
-  constructor(canvas, redraw, rotate=null){
+  constructor(canvas, redraw, {rotate=null, horizontalOnly=false}={}){
     this.canvas=canvas;
     this.redraw=redraw;
     this.rotate=rotate;
-    this.scale=1;
-    this.dx=0;
-    this.dy=0;
+    this.horizontalOnly=horizontalOnly;
+    this.transform={scale:1,dx:0,dy:0};
     this.drag=null;
     canvas.tabIndex=0;
     canvas.addEventListener('wheel',event=>{
@@ -25,11 +24,9 @@ class CanvasView {
       if(this.drag?.id!==event.pointerId)return;
       const [x,y]=this.location(event);
       const dx=x-this.drag.position[0],dy=y-this.drag.position[1];
-      if(!this.rotate?.(dx,dy,event)){
-        this.dx+=dx;
-        this.dy+=dy;
-      }
       this.drag.position=[x,y];
+      if(this.horizontalOnly && dx===0)return;
+      if(!this.rotate?.(dx,dy,event))this.pan(dx,dy);
       redraw();
     });
     for(const reason of ['pointerup','pointercancel','lostpointercapture']){
@@ -41,9 +38,8 @@ class CanvasView {
       if(event.key==='0')this.reset(false);
       else if(event.key==='+' || event.key==='=' || event.key==='-'){
         this.zoom(canvas.width/2,canvas.height/2,event.key==='-'?1/1.25:1.25);
-      }else if(offsets[event.key]){
-        this.dx+=offsets[event.key][0];
-        this.dy+=offsets[event.key][1];
+      }else if(offsets[event.key] && (!horizontalOnly || offsets[event.key][0])){
+        this.pan(...offsets[event.key]);
       }else return;
       event.preventDefault();
       redraw();
@@ -57,23 +53,29 @@ class CanvasView {
   }
 
   zoom(x,y,factor){
-    const next=Math.max(.25,Math.min(32,this.scale*factor));
-    const ratio=next/this.scale;
-    this.dx=x-this.canvas.width/2-(x-this.canvas.width/2-this.dx)*ratio;
-    this.dy=y-this.canvas.height/2-(y-this.canvas.height/2-this.dy)*ratio;
-    this.scale=next;
+    const t=this.transform;
+    const next=Math.max(.25,Math.min(32,t.scale*factor));
+    const ratio=next/t.scale;
+    const cx=x-this.canvas.width/2,cy=y-this.canvas.height/2;
+    t.dx=cx-(cx-t.dx)*ratio;
+    if(!this.horizontalOnly)t.dy=cy-(cy-t.dy)*ratio;
+    t.scale=next;
+  }
+
+  pan(dx,dy){
+    this.transform.dx+=dx;
+    if(!this.horizontalOnly)this.transform.dy+=dy;
   }
 
   reset(draw=true){
-    this.scale=1;
-    this.dx=0;
-    this.dy=0;
+    Object.assign(this.transform,{scale:1,dx:0,dy:0});
     if(draw)this.redraw();
   }
 
   point(x,y){
     const cx=this.canvas.width/2,cy=this.canvas.height/2;
-    return [cx+(x-cx)*this.scale+this.dx,cy+(y-cy)*this.scale+this.dy];
+    const {scale,dx,dy}=this.transform;
+    return [cx+(x-cx)*scale+dx,this.horizontalOnly?y:cy+(y-cy)*scale+dy];
   }
 
   chart(left,right,top,bottom,xmin,xmax,ymin,ymax){
@@ -110,6 +112,12 @@ function drawGrid(ctx,plot,labelX,labelY){
   ctx.textAlign='left';
 }
 
+function drawTimeGrid(ctx,plot,labelY){
+  const interval=(plot.valueX(plot.right)-plot.valueX(plot.left))/4;
+  const decimals=Math.max(1,Math.min(4,Math.ceil(-Math.log10(interval))));
+  drawGrid(ctx,plot,x=>x.toFixed(decimals)+'s',labelY);
+}
+
 function clipPlot(ctx,plot){
   ctx.save();
   ctx.beginPath();
@@ -136,4 +144,93 @@ function mapProjector(view,center,half,rotation=null){
     const factor=distance/Math.max(distance*.25,distance+depth);
     return view.point(w/2+side*scale*factor,h/2-up*scale*factor);
   };
+}
+
+//[4]: 화면에 보이는 주요 격자와 원점 기준 거리 눈금
+function visibleGridLine(from,to,width,height){
+  let start=0,end=1;
+  const delta=to.map((value,axis)=>value-from[axis]);
+  for(const [axis,extent] of [width,height].entries()){
+    if(delta[axis]===0){
+      if(from[axis]<0 || from[axis]>extent)return null;
+      continue;
+    }
+    const low=-from[axis]/delta[axis],high=(extent-from[axis])/delta[axis];
+    start=Math.max(start,Math.min(low,high));
+    end=Math.min(end,Math.max(low,high));
+  }
+  if(start>end)return null;
+  return [start,end].map(t=>from.map((value,axis)=>value+t*delta[axis]));
+}
+
+function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d){
+  const {width,height}=view.canvas;
+  const pixelsPerMeter=Math.min(width,height)/(2*half)*view.transform.scale;
+  const target=85/pixelsPerMeter;
+  if(!(target>0) || !Number.isFinite(target))return;
+  const power=10**Math.floor(Math.log10(target));
+  const step=([1,2,5,10].find(multiplier=>multiplier*power>=target)??10)*power;
+  if(!(step>0) || !Number.isFinite(step))return;
+  const decimals=Math.min(8,Math.max(0,-Math.floor(Math.log10(step))));
+  const [originX,originY]=project(ox,oy);
+  const radius=Math.max(2*half,3*step);
+  const ranges=is3d
+    ? [[center[0]-ox-radius,center[0]-ox+radius],[center[1]-oy-radius,center[1]-oy+radius]]
+    : [[-originX/pixelsPerMeter,(width-originX)/pixelsPerMeter],
+       [(originY-height)/pixelsPerMeter,originY/pixelsPerMeter]];
+  const labels=[];
+  ctx.save();
+  ctx.font='11px system-ui';
+  ctx.strokeStyle='#35352c';
+  ctx.lineWidth=1;
+  ctx.beginPath();
+  for(const [axis,[low,high]] of ranges.entries()){
+    const first=Math.ceil(low/step),count=Math.floor(high/step)-first+1;
+    if(!Number.isFinite(count))continue;
+    for(let offset=0;offset<count;offset++){
+      const mark=(first+offset)*step;
+      let from,to,labelX,labelY;
+      if(is3d){
+        const [near,far]=ranges[1-axis];
+        const at=axis===0?other=>project(ox+mark,oy+other):other=>project(ox+other,oy+mark);
+        const visible=visibleGridLine(at(near),at(far),width,height);
+        if(!visible)continue;
+        [from,to]=visible;
+        [labelX,labelY]=at(0);
+        if(labelX<0 || labelX>width || labelY<0 || labelY>height){
+          const useFarEnd=axis===0?from[1]<to[1]:from[0]>to[0];
+          [labelX,labelY]=useFarEnd?to:from;
+        }
+        labelY+=axis===0?11:-8;
+      }else if(axis===0){
+        const x=originX+mark*pixelsPerMeter;
+        from=[x,0];to=[x,height];
+        labelX=x;labelY=height-9;
+      }else{
+        const y=originY-mark*pixelsPerMeter;
+        from=[0,y];to=[width,y];
+        labelX=5;labelY=Math.min(y,height-24);
+      }
+      ctx.moveTo(...from);
+      ctx.lineTo(...to);
+      if(is3d && axis===1 && mark===0)continue;
+      const text=Number(mark.toFixed(decimals))+' m';
+      const size=ctx.measureText(text).width;
+      const left=Math.max(5,Math.min(width-size-5,labelX-(axis===0 || is3d?size/2:0)));
+      const y=Math.max(8,Math.min(height-8,labelY));
+      if(labels.some(label=>Math.abs(label.y-y)<13 && label.left<left+size+5 && left<label.right+5))continue;
+      labels.push({text,left,right:left+size,y});
+    }
+  }
+  ctx.stroke();
+  ctx.textAlign='left';
+  ctx.textBaseline='middle';
+  ctx.strokeStyle='#1c1c16';
+  ctx.fillStyle='#c9c7bd';
+  ctx.lineWidth=3;
+  for(const {text,left,y} of labels){
+    ctx.strokeText(text,left,y);
+    ctx.fillText(text,left,y);
+  }
+  ctx.restore();
 }

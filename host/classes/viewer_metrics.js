@@ -21,8 +21,14 @@ function metricTable(title,columns,rows,{wide=false,groups=null}={}){
   scrolling.className='metrics-scroll';
   const table=document.createElement('table');
   table.setAttribute('aria-label',title);
-  if(groups)table.className='metrics-traffic';
-  else if(columns===timingHeader)table.className='metrics-timing';
+  if(groups){
+    table.className='metrics-traffic';
+    for(const span of [1,...groups.map(()=>3)]){
+      const columnGroup=document.createElement('colgroup');
+      columnGroup.span=span;
+      table.append(columnGroup);
+    }
+  }else if(columns===timingHeader)table.className='metrics-timing';
   const head=table.createTHead();
 
   function header(row,label,scope){
@@ -113,12 +119,12 @@ function renderRuntime(details,snapshot,anchors){
 //[2]: Pi 수신은 앵커 송신 방향으로 표시
 function renderCommunication(details,data){
   const grid=metricsGrid(details);
-  const speeds=values=>[0,1,2].map(index=>metric(values?.[index],'KB/s',3));
+  const speeds=values=>[1,0,2].map(index=>metric(values?.[index],'KB/s',3));
   const ports=Object.entries(data.ports);
   const values=ports.map(([name,port])=>['UWB '+name,...speeds(port.rx),...speeds(port.tx)]);
   values.unshift(['Raspberry Pi',...speeds(data.pi.tx),...speeds(data.pi.rx)]);
-  grid.append(metricTable('송수신 속도 · 최근 '+data.window_s+'초 평균과 최소·최대',
-    ['장치','최근 평균','최소','최대','최근 평균','최소','최대'],values,{wide:true,groups:['송신','수신']}));
+  grid.append(metricTable('송수신 속도 · '+data.window_s+'초 이동 평균',
+    ['장치','최소','최근 평균','최대','최소','최근 평균','최대'],values,{wide:true,groups:['송신','수신']}));
   grid.append(metricTable('수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','측위 보고','IMU 포함 Blink'],
     ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))])));
   const buffers=metricTable('Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],

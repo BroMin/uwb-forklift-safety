@@ -3,7 +3,6 @@
 
 .venv/
 .idea/
-__pycache__/
 
 !README.md
 !.gitignore
@@ -50,3 +49,7 @@ __pycache__/
 # Raspberry Pi 5 LED Matrix
 !display/README.md
 !display/tests/*.py
+
+# Python bytecode
+__pycache__/
+*.py[co]
