@@ -1,24 +1,25 @@
 """호스트 공용 장치 식별자, 프레임 필드와 측위 단위."""
 
-import os
+from pathlib import Path
 
 
-# USB 연결과 앵커 역할
+#[1]: USB 연결과 앵커 역할
 BAUD = 230400
 J9_USB_VID = 0x1366
 J20_USB_ID = (0x1915, 0x520F)
 PI_GROUPS = {1: "PI5", 2: "PI4"}
 ANCHOR_ROLES = {"RX1", "RX2", "RX3", "RX4"}
-LOG_DIR = os.path.expanduser("~/uwb_logs")
+LOG_DIR = Path(__file__).resolve().parents[2] / 'data' / 'logs'
 
-# UWB 타임스탬프와 시계 모델
+#[2]: UWB 타임스탬프와 시계 모델
 C = 299_792_458.0   # 전파 속도 [m/s]
 U = 15.65e-12       # UWB 카운터 한 틱 [s]
 WRAP = 2 ** 40      # 40비트 시각 카운터의 순환 주기
 CNT_M = U * C       # 카운터 한 틱의 전파 거리 [m]
 CLOCK_WINDOW = 10   # 시계 모델에 사용하는 표본 수
+CLOCK_MAX_AGE_S = 0.3
 
-# UWB 프레임의 8비트 시퀀스와 필드 위치
+#[3]: UWB 프레임의 8비트 시퀀스와 필드 위치
 SEQ_WRAP = 2 ** 8
 SYNC_MAC = 0x0001
 I_SEQ, I_MAC = 2, 7

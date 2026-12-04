@@ -1,0 +1,115 @@
+"""좌표, 센서와 앵커 보고를 실행마다 하나의 바이너리 파일에 기록한다."""
+
+from dataclasses import replace
+from datetime import datetime
+from itertools import count
+import json
+import math
+from pathlib import Path
+import time
+
+from ..common.binlog import CIR_HEADER, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
+from ..common.config import RunConfig
+from ..common.sensors import SensorLog
+
+
+class Logger(SensorLog):
+    """실시간으로 수집한 전체 보고를 버퍼링하고 일정 간격마다 파일에 쓴다."""
+
+    def __init__(self, log_dir, config: RunConfig, *, on_sensor=None, tag_k=None, delta=None, metadata=None,
+                 performance=None):
+        """log_dir에 이 실행의 로그를 만들고 실제 사용한 앵커 배치와 보정값을 기록한다."""
+        super().__init__(on_sensor=on_sensor)
+        self.performance = performance
+        self.record_count = 0
+        directory = Path(log_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        recorded = replace(config, tag_k_m=config.tag_k_m if tag_k is None else tag_k,
+                           ant_delay_m=config.ant_delay_m if delta is None else delta)
+        metadata = dict(metadata or {}, started_wall_s=time.time(), started_mono_ns=time.monotonic_ns())
+
+        #[1]: 같은 시각의 다른 실행과 충돌하면 다음 번호로 파일 생성
+        for index in count():
+            suffix = "" if index == 0 else f"_{index}"
+            self.path = directory / f"uwb_{stamp}{suffix}.binlog"
+            try:
+                self.stream = self.path.open("xb", buffering=256 * 1024)
+            except FileExistsError:
+                continue
+            try:
+                write_header(self.stream, recorded, metadata)
+                self.stream.flush()
+            except BaseException:
+                self.stream.close()
+                self.path.unlink()
+                raise
+            break
+
+    def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *,
+                   comparison: tuple[float, float, float] | None = None):
+        """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
+        payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
+        if comparison is not None:
+            payload += FIX_COMPARISON.pack(*comparison)
+        with self.lock:
+            self.write_entry("fix", "", wall, payload)
+
+    def record_raw(self, role: str, line: str):
+        """role 앵커에서 받은 line을 순서대로 기록한다."""
+        with self.lock:
+            self.write_entry("report", role, time.time(), line.encode('utf-8'))
+
+    def record_ground_truth(self, wall: float, x: float, y: float, z: float | None = None):
+        """외부 장치에서 얻은 참값 좌표 [m]를 같은 좌표계와 호스트 시각 [s]으로 기록한다."""
+        if not all(map(math.isfinite, (wall, x, y))) or (z is not None and not math.isfinite(z)):
+            raise ValueError("참값에는 유한한 시각과 좌표가 필요합니다.")
+        payload = GROUND_TRUTH.pack(x, y, z if z is not None else math.nan)
+        with self.lock:
+            self.write_entry("ground_truth", "", wall, payload)
+
+    def record_device_info(self, role: str, info: dict):
+        """role의 펌웨어가 반환한 상태나 하드웨어 수신 카운터를 기록한다."""
+        payload = json.dumps(info, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode('utf-8')
+        with self.lock:
+            self.write_entry("device", role, time.time(), payload)
+
+    def record_counters(self, counters: dict):
+        """측위기의 누적 카운터 스냅샷을 기록한다."""
+        payload = json.dumps(counters, separators=(",", ":")).encode("utf-8")
+        with self.lock:
+            self.write_entry("counters", "", time.time(), payload)
+
+    def save_sensor(self, row: dict, iq: bytes | None):
+        """CIR은 원본 I/Q로, IMU는 세 축의 부호 있는 정수 [mg]로 기록한다."""
+        seq, ts = row["blink_seq"], row["rx_ts40"]
+        kind = row["kind"]
+        payload = CIR_HEADER.pack(seq, ts) + iq if kind == "cir" else IMU.pack(seq, ts, *row["xyz_mg"])
+        self.write_entry(kind, row["anchor"], row["wall_s"], payload)
+
+    def write_entry(self, kind, anchor, wall, payload):
+        """버퍼에 레코드를 쓰고 전체 64건당 한 건만 시간을 샘플링한다."""
+        if self.performance is None:
+            write_record(self.stream, kind, anchor, wall, payload)
+            return
+        self.record_count += 1
+        if self.record_count % 64 != 1:
+            write_record(self.stream, kind, anchor, wall, payload)
+            return
+        started = time.monotonic_ns()
+        write_record(self.stream, kind, anchor, wall, payload)
+        self.performance.observe('logging.write_sample', started, time.monotonic_ns())
+
+    def flush(self):
+        """버퍼에 모인 레코드를 운영체제에 전달한다."""
+        with self.lock:
+            started = time.monotonic_ns() if self.performance is not None else None
+            self.stream.flush()
+            if self.performance is not None:
+                self.performance.observe('logging.flush', started, time.monotonic_ns())
+
+    def close(self):
+        """센서 처리를 종료하고 파일 버퍼를 비운 뒤 기록을 닫는다."""
+        with self.lock:
+            super().close()
+            self.stream.close()

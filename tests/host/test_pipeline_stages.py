@@ -1,0 +1,65 @@
+from dataclasses import replace
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from host.classes.tracker import Tracker
+from host.common.config import load_run_config
+from host.stages.base import Devices
+from host.stages.defaults import LinearPositioner, ReportLatency
+from host.stages.loading import load_stage, load_stages
+from host.stages.pipeline import start_realtime
+
+
+class PipelineStageTests(unittest.TestCase):
+    def test_loader_supports_alternative_positioner_and_validates_parent(self):
+        config = load_run_config()
+        settings = {'positioning': 'host.stages.defaults:LinearPositioner'}
+        self.assertIsInstance(load_stage(settings, 'positioning'), LinearPositioner)
+        with self.assertRaisesRegex(ValueError, 'Positioner'):
+            load_stage({'positioning': 'host.stages.defaults:ReportLatency'}, 'positioning')
+        with self.assertRaisesRegex(ValueError, '알 수 없는 실행 단계'):
+            load_stages({'pos': 'host.stages.defaults:LinearPositioner'})
+        self.assertNotIn('performance', load_stages(config.stages, analyze_performance=False))
+
+    def test_startup_uses_discovered_devices_and_calls_stages_in_order(self):
+        config = replace(load_run_config(), analyze_performance=False)
+        devices = Devices({'RX1': 'COM1'}, {}, None)
+        args = SimpleNamespace(mode=None, k=None, delta=None)
+        order = []
+        stages = {
+            'mode_setup': SimpleNamespace(configure=lambda *args: order.append('setup')),
+            'mode_check': SimpleNamespace(verify=lambda *args: order.append('verify') or {}),
+            'anchor_layout': SimpleNamespace(resolve=lambda *args: order.append('layout') or config.anchor_positions_m),
+            'positioning': SimpleNamespace(build=lambda cfg: order.append('positioning') or (lambda _: [1.0, 2.0])),
+            'synchronization': Mock(), 'logging': Mock(),
+        }
+        modules = {'serial': SimpleNamespace(), 'serial.tools': SimpleNamespace(list_ports=Mock())}
+        with (patch.dict('sys.modules', modules),
+              patch('host.stages.pipeline.load_stages', return_value=stages),
+              patch('host.stages.pipeline.discover_anchors', side_effect=lambda *args: order.append('discover') or devices),
+              patch('host.stages.pipeline.RealtimeSession') as runtime):
+            runtime.return_value.run.side_effect = lambda *_: order.append('runtime')
+            start_realtime(args, config, 100)
+        self.assertEqual(order, ['discover', 'setup', 'verify', 'layout', 'positioning', 'runtime'])
+        runtime.return_value.run.assert_called_once_with(devices)
+        self.assertIsNone(runtime.call_args.kwargs['performance'])
+
+    def test_full_blink_latency_uses_first_anchor_arrival(self):
+        config = load_run_config()
+        tracker = Tracker(0., 0., config, lambda _: np.array([0.3, 0.4]), performance=ReportLatency())
+        blink = 17
+        for index, name in enumerate(tracker.roles):
+            tracker.arrivals[name][blink] = 100 + index
+        tracker.shift = dict.fromkeys(tracker.slaves, 0)
+        tracker.measure_fix(blink, 160, 170, 200)
+        timing = tracker.performance.snapshot()
+        self.assertEqual(timing['checkpoints_ns']['first_fix'], 200)
+        self.assertEqual(timing['durations']['positioning.solve']['mean_ns'], 30)
+        self.assertEqual(timing['durations']['blink.first_receive_to_fix']['mean_ns'], 100)
+
+
+if __name__ == '__main__':
+    unittest.main()

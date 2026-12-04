@@ -1,25 +1,29 @@
 import base64
+from dataclasses import replace
 from collections import deque
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import io
-import importlib.util
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import numpy as np
-
-from host import realtime
+from host.classes import realtime_session
+from host.classes.logger import Logger
+from host.classes.web_viewer import WebViewer
+from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
+from host.common.config import load_run_config
 from host.common.sensors import (
-    MAX_REPORT_BYTES, SensorLog, parse_cir_report, parse_tag_accel, serial_report_lines,
+    MAX_REPORT_BYTES, parse_cir_report, parse_tag_accel, serial_report_lines,
 )
 
 
 def tag_frame():
+    """가속도를 포함한 태그 Blink 표본을 bytes로 반환한다."""
     return bytes.fromhex(
         "41 88 7F 26 00 FF FF 02 00"
         " 7E 01 02 03 04 05 10 06 07 08 09 0A"
@@ -28,6 +32,7 @@ def tag_frame():
 
 
 def cir_line(samples):
+    """samples (표본 수)에 맞는 CIR 문자열을 만든다."""
     raw = bytes(range(6)) * samples
     return f"CIR: 7F 0102030405 {samples} {base64.b64encode(raw).decode('ascii')}"
 
@@ -83,23 +88,29 @@ class SensorReportTests(unittest.TestCase):
         connection = SimulatedSerial(stop, [b"x" * MAX_REPORT_BYTES, b"overflow\n" + line[:63], line[63:]])
         self.assertEqual(list(serial_report_lines(connection, stop)), [line.decode().strip()])
 
-    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is optional")
-    def test_signed_cir_samples_render_in_four_anchor_panels(self):
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from matplotlib.figure import Figure
+    def test_live_viewer_and_sensor_log_receive_the_same_signed_cir_from_each_anchor(self):
+        config = load_run_config()
+        roles = (config.master, *config.slaves)
+        viewer = WebViewer(config)
+        raw = b"".join(value.to_bytes(3, "little", signed=True) for value in (-3, 4, 5, -12))
+        payload = base64.b64encode(raw * 496).decode("ascii")
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config, on_sensor=viewer.publish_sensor)) as log:
+                for seq, anchor in enumerate(roles):
+                    log.record_cir(anchor, f"CIR: {seq:02X} 0102030405 992 {payload}")
+            with log.path.open("rb") as stream:
+                read_header(stream)
+                rows = [sensor_fields(record) for _, record in read_records(stream)]
 
-        payload = base64.b64encode(b"".join(value.to_bytes(3, "little", signed=True)
-                                           for value in (-3, 4, 5, -12))).decode("ascii")
-        figure = Figure()
-        FigureCanvasAgg(figure)
-        traces = realtime.setup_cir_plot(figure, ("RX2", "RX1", "RX4", "RX3"))
-        realtime.update_cir_plot(traces, {"RX1": (0x7F, payload)})
-        figure.canvas.draw()
-
-        self.assertEqual(list(traces), ["RX1", "RX2", "RX3", "RX4"])
-        np.testing.assert_allclose(traces["RX1"].get_ydata(), [5, 13])
-        self.assertEqual(traces["RX1"].axes.get_title(), "RX1 | Blink 7F")
-        self.assertGreater(traces["RX4"].axes.get_ylim()[1], 13)
+        live = viewer.snapshot()["cir"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(set(live), set(roles))
+        for row in rows:
+            record = live[row["anchor"]]
+            self.assertEqual(record["wall_s"], row["wall_s"])
+            self.assertEqual(record["blink_seq"], row["blink_seq"])
+            self.assertEqual(record["iq48_base64"], row["iq48_base64"])
+            self.assertEqual(base64.b64decode(record["iq48_base64"]), raw * 496)
 
     def test_realtime_passes_all_anchor_reports_to_tracker_and_sensor_log(self):
         frame = tag_frame()
@@ -110,23 +121,88 @@ class SensorReportTests(unittest.TestCase):
         trackers = {name: Mock(master="RX1") for name in ("RX1", "RX2", "RX3", "RX4")}
         serial_api = SimpleNamespace(SerialException=OSError)
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "sensors.jsonl"
-            log = SensorLog(path)
+            roles = tuple(trackers)
+            log = Logger(directory, load_run_config())
             for anchor, tr in trackers.items():
                 stop = Event()
                 connection = SimulatedSerial(stop, [stream[i:i + 251] for i in range(0, len(stream), 251)])
-                with (patch.object(realtime, "open_serial_port", return_value=connection),
+                with (patch.object(realtime_session, "open_serial_port", return_value=connection),
                       redirect_stdout(io.StringIO())):
-                    realtime.reader(serial_api, anchor, anchor, tr, stop, "J20", log, True)
+                    realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
                 tr.on_lstn.assert_called_once_with(name=anchor, raw=0x0102030405, lstn=list(frame), rsl=-75.0)
-                self.assertEqual(connection.commands, [b"CIR 1\r", b"CIR 0\r"])
+                self.assertEqual(connection.commands, [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
                 self.assertTrue(connection.closed)
             counts, _, latest = log.status()
             log.close()
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            with log.path.open("rb") as source:
+                read_header(source)
+                records = [record for _, record in read_records(source)]
 
         self.assertEqual(counts, dict.fromkeys(trackers, 1))
         self.assertEqual(set(latest), set(trackers))
-        self.assertEqual([row["anchor"] for row in rows if row["kind"] == "cir"], list(trackers))
-        imu, = [row for row in rows if row["kind"] == "imu"]
+        expected = [(role, line) for role in roles for line in stream.decode().splitlines()[:2]]
+        self.assertEqual([(row.anchor, row.payload.decode()) for row in records if row.kind == 'report'], expected)
+        cir = [row for row in records if row.kind == 'cir']
+        self.assertEqual([row.anchor for row in cir], list(trackers))
+        self.assertTrue(all(row.payload[CIR_HEADER.size:] == bytes(range(6)) * 1016 for row in cir))
+        imu, = [sensor_fields(row) for row in records if row.kind == 'imu']
         self.assertEqual((imu["anchor"], imu["blink_seq"], imu["xyz_mg"]), ("RX1", 0x7F, [-100, 4, 1000]))
+
+    def test_realtime_without_log_files_keeps_coordinates_and_sensors_on_web(self):
+        config = replace(load_run_config(), save_logs=False)
+        roles = (config.master, *config.slaves)
+        args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
+        tracker = Mock(master=config.master, roles=roles, slaves=config.slaves,
+                       tag_k=config.tag_k_m, delta=config.ant_delay_m)
+        fix = (100.0, 1, 1.0, 2.0, 3.0, [0.0] * 3, [-75.0] * 4)
+        fixes = deque([[(fix, [4.0, 4.5, 4.8, 4.2])]])
+        tracker.drain.side_effect = lambda *, with_comparison: fixes.popleft() if fixes else []
+        session = realtime_session.RealtimeSession(args, config, tracker, comparison_estimator=lambda _: (2.0, 3.0))
+        frame = ",".join(f"{byte:02X}" for byte in tag_frame())
+        stream = (f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
+                  + cir_line(1016) + "\r\n").encode()
+        port = SimulatedSerial(session.stop, [stream])
+        modules = {"serial": SimpleNamespace(SerialException=OSError), "serial.tools": SimpleNamespace(list_ports=None)}
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "uwb_logs"
+            with (patch.dict(sys.modules, modules), patch.object(realtime_session, "LOG_DIR", destination),
+                  patch.object(session, "find_anchors", return_value=({config.master: "COM9"}, {}, None)),
+                  patch.object(realtime_session, "open_serial_port", return_value=port), redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError, "수신 중인 J20"):
+                    session.run()
+            self.assertFalse(destination.exists())
+
+        live = session.viewer.snapshot()
+        self.assertEqual(live["pts"], [(100.0, 1.0, 2.0, 3.0, -75.0)])
+        self.assertNotIn("comparison", live)
+        comparison = session.viewer.snapshot(query={"compare": ["1"]})
+        self.assertEqual(comparison["comparison"], [(100.0, 2.0, 3.0, 4.0, -75.0)])
+        self.assertEqual(live["cir"][config.master]["blink_seq"], 0x7F)
+        self.assertEqual(live["latest_imu"]["xyz_mg"], [-100, 4, 1000])
+        self.assertEqual(port.commands, [b"CIR 1\r", b"CIR 0\r"])
+
+    def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
+        cfg = load_run_config()
+        tr = Mock(master='RX1')
+        stop = Event()
+        status = b'{"Info":{\r\n"Device":"DWM3001CDK","Current App":"LISTENER",\r\n"Version":"1.1.0","Sync Master":true}}'
+        counters = b'{"RX Events":{\r\n"CRCG":51,"CRCB":7}}'
+        tx = b'TXTS: 1A 0x0000001234\r\n'
+        length_prefixed = b'JS%04X' % len(status)
+        lines = status.split(b'\r\n', 1)
+        chunks = [length_prefixed + lines[0] + b'\r\n' + tx + lines[1] + b'\r\n',
+                  b'JS%04X' % len(counters) + counters + b'\r\n']
+        port = SimulatedSerial(stop, chunks)
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, cfg)) as log, (
+                patch.object(realtime_session, "open_serial_port", return_value=port)
+            ), redirect_stdout(io.StringIO()):
+                realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM4", "RX1", tr, stop, log, log)
+            with log.path.open('rb') as stream:
+                read_header(stream)
+                device = [json.loads(entry.payload) for _, entry in read_records(stream, kinds={'device'})
+                          if entry.kind == 'device']
+        self.assertEqual(port.commands, [b'CIR 1\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
+        tr.on_txts.assert_called_once_with(0x1A, 0x1234)
+        self.assertEqual(device[0]['Info']['Version'], '1.1.0')
+        self.assertEqual(device[1]['RX Events'], {'CRCG': 51, 'CRCB': 7})

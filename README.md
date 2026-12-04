@@ -117,9 +117,15 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 
 | 파일 | 용도 |
 |---|---|
-| `realtime.py` | **실시간 측위** |
-| `web.py` | 웹 뷰어 (브라우저로 실시간 확인) |
-| `logger.py` | RX1~RX4의 J20 원시 로그 수집 |
+| `realtime.py` | **실시간 측위**와 웹 표시, 좌표·센서·앵커별 원문의 바이너리 기록 |
+| `classes/realtime_session.py` | 앵커 수신 스레드, 기록 파일과 실시간 웹 화면의 시작·갱신·종료 |
+| `classes/tracker.py` | `Tracker`가 앵커·태그 시계를 동기화하고 Blink 수신 기록으로 좌표 계산 |
+| `view_log.py` | 기록한 좌표·태그 IMU·앵커 CIR을 브라우저에서 시각별로 재생 |
+| `classes/log_library.py` | 로그 폴더를 실행별로 묶고 선택 시각의 좌표·센서 표본 조회 |
+| `classes/web_viewer.py`, `classes/viewer.html` | 실시간·재생 공용 웹 서버와 화면 |
+| `classes/logger.py`, `common/binlog.py` | 한 실행의 좌표·센서·원시 보고를 바이너리 로그 하나에 기록 |
+| `binlog_to_csv.py` | 실행 파일을 선택하고 데이터 종류·앵커·시간 범위를 지정해 CSV로 내보내기 |
+| `analysis/replay.py` | 바이너리 로그, 기존 원시 TXT 및 측위 CSV로 좌표와 산포 재계산 |
 | `analysis/xy.py` | 저장 로그로 좌표 계산 및 캘리브레이션 |
 | `analysis/position.py` | 저장 로그의 동기 품질과 좌표 분석 |
 | `analysis/range.py` | TWR 거리 검증 |
@@ -343,7 +349,7 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 
 ```json
 {
-    "com_port": "J20",
+    "save_logs": true,
     "device_group": "PI4",
     "anchor_positions_m": {
         "RX1": [0.00, 0.00],
@@ -358,91 +364,184 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 }
 ```
 
-`com_port`는 `J9` 또는 `J20`이며, `device_group`은 [보드 시리얼 번호표](data/id/usb_serial_numbers.json)의
-최상위 그룹 키다. 선택한 그룹의 RX1~RX4를 해당 일련번호로 찾아 수신하고, TAG 일련번호와
+실시간 측위는 J20으로 통신한다. `device_group`은 [보드 시리얼 번호표](data/id/usb_serial_numbers.json)의
+최상위 그룹 키다. 선택한 그룹의 RX1~RX4를 J20 일련번호로 찾아 수신하고, TAG 일련번호와
 시리얼 연결 상태를 시작할 때 표시한다. 위치 계산에 필요한 태그 데이터는 앵커가 UWB로 수신한다.
-J9으로 수신하려면 보드 펌웨어에서 J-Link를 통한 UART 데이터 통신이 동작해야 한다.
-PI5의 J20을 사용하려면 해당 그룹의 J20 일련번호를 먼저 등록한다.
+이전 설정에 남은 `com_port`는 무시한다.
+
+`save_logs`가 `true`이거나 키를 생략하면 실행당 `data/logs/uwb_<실행시각>.binlog` 하나를 저장한다.
+`false`이면 실시간 웹 화면과 수신 통계를 갱신하며 로그 저장을 건너뛴다.
 
 `anchor_positions_m`은 RX1~RX4의 미터 단위 `[x, y]` 좌표다. `master`를 뺀 세 앵커를
-`slaves`에 순서대로 지정한다. 실시간 측위와 CSV 재생은 같은 좌표와 역할을 사용하고,
+`slaves`에 순서대로 지정한다. 실시간 측위와 로그 재계산은 같은 좌표와 역할을 사용하고,
 배치 분석과 웹 뷰어도 이 배치를 읽는다. 마스터를 바꾸면 실제 모듈의 동기 마스터 모드와
-번호표의 `MODE`도 그에 맞춰야 한다. CSV 재생에는 기록할 때와 같은 마스터를 지정한다.
+번호표의 `MODE`도 그에 맞춰야 한다. 기존 로그를 재계산할 때는 기록 당시의 마스터를 지정한다.
 
 `ant_delay_m`과 `tag_k_m`은 미검증 기본 보정값이다. `--delta`와 `--k`를 지정하면
 해당 실행에서 각각 우선 사용한다.
 
-`--mode 1`과 `--mode 2`는 실행할 때만 `device_group`을 각각 `PI5`, `PI4`로 바꾼다. `com_port`는
-`run.config`에서 읽는다. 등록되지 않았거나 감지되지 않은 포트는 앵커 이름과 함께 표시된다.
+`--mode 1`과 `--mode 2`는 실행할 때만 `device_group`을 각각 `PI5`, `PI4`로 바꾼다.
+등록되지 않았거나 감지되지 않은 포트는 앵커 이름과 함께 표시된다.
 실행 전에 스캐너나 `screen`에서 열어 둔 포트를 닫는다.
-`host/logger.py`는 J20을 사용하고, `--mode`로 PI4 또는 PI5를 선택한다.
-등록된 RX1~RX4 보고를 `~/uwb_logs/uwb_*.txt` 한 파일에 모아 저장한다.
-각 줄에 앵커 이름이 붙으므로 저장 경로를 분석 도구에 그대로 전달할 수 있다.
+
+#### 실행 단계 교체와 성능 분석
+
+`stages`에는 단계별로 `모듈경로:클래스`를 지정한다. 각 구현은 `host/stages/base.py`의 해당
+부모 클래스를 상속하고 인수 없이 생성할 수 있어야 한다. 구현을 바꾸려면 `host/stages`에
+클래스가 있는 파일을 넣고 지정한 경로를 바꾼다.
+
+| 설정 키 | 부모 클래스 | 기본 역할 |
+|---|---|---|
+| `mode_setup` | `ModeSetup` | 현재 모드로 진행. 설정 단계 생략 |
+| `mode_check` | `ModeCheck` | J20 `STAT`으로 앱과 동기 마스터 확인. 불일치나 무응답은 경고 |
+| `anchor_layout` | `AnchorLayout` | 지정된 앵커 좌표 검증. 별도 구현은 여기서 새 배치를 반환 |
+| `synchronization` | `Synchronizer` | Sync 보고 짝짓기와 시계 오프셋 예측 |
+| `positioning` | `Positioner` | 마스터·슬레이브 순서의 거리 배열로 X·Y 좌표 계산 |
+| `performance` | `Performance` | 단계별 경과 시간과 첫 수신·좌표 체크포인트 집계 |
+| `logging` | `Recording` | 실행별 바이너리 로그 기록 |
+
+예를 들어 `positioning`을 `host.stages.defaults:LinearPositioner`로 바꾸면 선형 위치 계산을
+비교할 수 있다. `replay`에 `--stage-config 비교용.config`를 주면 기록 당시의 배치와 보정값을
+사용하면서 동기화·측위 구현을 비교용 설정에서 가져온다.
+
+`analyze_performance`를 `false`로 지정하면 계측을 끈다. 성능 측정은 켜고 파일 기록을
+끄면 종료 시 터미널에서 결과를 볼 수 있다. 두 옵션이 켜져 있으면 `counters` 레코드에 누적 결과를
+저장한다. `program_start`는 `main()` 진입 시점이며, 같은 Blink의 지연은 네 앵커 중 첫 호스트
+수신부터 좌표 완성까지의 시간이다. 앵커별 보고 처리와 로그 버퍼 쓰기는 각각 16건, 64건 단위로
+시간을 샘플링한다. 버퍼 비우기는 매번 별도 측정한다.
 
 ```bash
 python3 host/realtime.py --k -0.5885 --delta -0.268
 ```
 
-다른 터미널에서 뷰어:
+측위를 시작하면 같은 프로세스에서 웹 서버가 열린다. 브라우저에서
+`http://<라즈베리파이 주소>:8000`에 접속한다. VS Code Remote SSH에서는
+포트 8000을 포워딩한 뒤 `http://localhost:8000`을 연다. 이 화면에는 현재 수신한 좌표와 센서 상태가
+표시된다. 브라우저를 닫아도 측위는 계속된다. 지도 범위, 참값, 웹 포트는 실행할 때 지정한다.
+
+지도 위의 **예측 적용**, **예측 미적용**을 선택해 한 궤적씩 보거나 둘을 겹쳐 볼 수 있다.
+예측 적용은 기존 시계 오프셋 모델을 사용한다. 예측 미적용은 같은 Blink에서 태그와 각 앵커의
+직전 Sync 실측 오프셋을 그대로 쓴다. 유효한 비교 거리를 구할 수 있는 Blink에 비교 좌표가 표시된다.
 
 ```bash
-python3 host/web.py --span 4 --true 1.2,0
+python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
 ```
 
-브라우저에서 `http://<라즈베리파이>:8000`
+### 기록한 실행 재생
 
-### 원시 로그 수집과 분석
-
-저장소 루트에서 로거를 실행하고, 종료 후 화면에 나온 로그 경로를 분석 명령에 넣는다.
+`view_log.py`는 기록 당시의 호스트 시각에 맞춰 좌표·가속도·CIR을 함께 보여준다.
+파일을 생략하면 `data/logs`에서 최근 실행을 연다. 폴더가 비어 있어도 뷰어를 열 수 있다.
+바이너리 로그는 기록 당시의 앵커 배치와 마스터로 표시한다. 기존 좌표 CSV와 센서 JSONL을
+직접 열 때는 `run.config`의 배치를 사용한다.
+새 바이너리 로그에는 계산된 비교 좌표도 저장되어, 재생 화면에서 같은 체크박스로 확인할 수 있다.
+비교 좌표의 CSV 열은 `x_no_prediction`, `y_no_prediction`, `d1_no_prediction`이다.
 
 ```bash
-python3 host/logger.py --mode 2
-python3 -m host.analysis.position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
+python3 host/view_log.py
+python3 host/view_log.py data/logs/uwb_YYYYMMDD_HHMMSS_ffffff.binlog
 ```
+
+`view_log.py`의 로그 목록에서 재생할 실행을 선택한다. 목록을 새로고침하면
+로그 폴더에 추가된 기록이 나타난다. 파일을 지정해 시작한 경우에는 그 파일이 있는 폴더를 검색한다.
+같은 실행에서 만든 좌표 CSV·센서 JSONL·원시 TXT는 한 항목에 표시된다. 좌표 또는 센서 파일이
+있으면 시간 막대로 재생할 수 있다. 원시 TXT만 있는 실행을 선택하면 새 탭에서 원문을 읽을 수 있다.
+좌표나 센서를 재생하는 중에도 같은 실행의 TXT가 있으면 **원시 로그 열기 (새 탭)**을 누른다.
+여러 브라우저 탭에서 서로 다른 실행과 시점을 골라 볼 수 있다.
+
+재생 중 **일시정지**를 누르면 현재 위치에 멈추고, **정지**를 누르면 처음으로 돌아간다.
+속도는 0.25×, 0.5×, 1×, 2×, 4× 중에서 선택한다. 시간 막대를 움직이면 해당 시점의 좌표 궤적과
+태그 가속도, 각 앵커가 그때까지 마지막으로 받은 CIR을 함께 표시한다. 실시간 뷰어와 재생 뷰어를
+동시에 열 때는 한쪽에 `--port 8001`을 준다.
+
+### 바이너리 로그 재계산과 CSV 내보내기
+
+바이너리 로그는 UWB 보고를 기록 순서대로 다시 처리한다. `--delta`, `--k`를 주면 보정값을
+바꿔 좌표와 산포를 비교할 수 있다. 바이너리 로그는 기록 당시의 배치와 보정값을 기본으로 읽고,
+기존 TXT·CSV에는 `run.config`의 값을 적용한다.
+
+```bash
+python3 -m host.analysis.replay data/logs/uwb_YYYYMMDD_HHMMSS_ffffff.binlog --delta -0.268 --k -0.5885
+```
+
+변환기에 인수를 생략하면 `data/logs` 목록에서 번호로 파일을 고른다. `--file`에 파일명이나
+경로를 주면 바로 변환한다. 시간 범위는 **첫 레코드 기준 초 단위**이며 양 끝을 포함한다.
+
+```bash
+python3 host/binlog_to_csv.py
+python3 host/binlog_to_csv.py --file uwb_YYYYMMDD_HHMMSS_ffffff.binlog \
+  --kind cir imu --anchor RX1 RX2 --start 10 --end 20 --output sample.csv
+```
+
+종류는 `fix`(좌표·거리), `imu`(가속도), `cir`(I/Q), `txts`(동기 송신 보고),
+`lstn`(앵커 수신 보고), `raw`(기타 원시 보고), `ground_truth`(참값), `device`(장치 응답),
+`counters`(호스트 누적 통계) 중에서 고른다. CIR은 I/Q 표본당 한 행으로
+내보낸다. 앵커 필터는 수신 앵커가 지정된 레코드에 적용한다. 여러 앵커로 계산한 좌표만 뽑으려면
+`--kind fix`를 주고 앵커 필터를 생략한다. 출력 경로를 생략하면 원본 폴더에 생성한다.
+
+### 실시간 로그에 남는 데이터
+
+아래 표는 `run.config`에서 `"save_logs": true`로 실행한 경우를 기준으로 한다.
+
+| 구분 | 저장 여부 | 데이터 |
+|---|---|---|
+| 원시 | 저장 | 앵커별 `TXTS` 번호·40비트 송신 시각·타임아웃, `LSTN` 프레임·40비트 수신 시각·`O` 오프셋·RSL·FSL, 수신한 기타 보고 |
+| 원시 | 저장 | Blink에 포함된 MAC·패킷 번호·태그의 이전 Blink 송신 시각 `t1`·Sync 수신 시각 `t4`·가속도 바이트 |
+| 원시 | 저장 | RX1~RX4 CIR의 원본 I/Q, Blink 번호, UWB 수신 시각, 앵커. 원시 I/Q는 레코드당 한 번 저장 |
+| 분석·센서 | 저장 | 마스터가 받은 태그 X·Y·Z 가속도 [mg], 수신 앵커와 Blink 번호 |
+| 분석·측위 | 저장 | X·Y 좌표, 기준거리, 슬레이브별 시각차, 앵커별 RSL, 보정값, 기록 시각, Blink 번호. 왕복 측정량은 기준거리와 태그 보정값에서 복원 |
+| 실행 설정 | 저장 | 앵커 좌표·역할, 장치 그룹, 적용한 보정값, J20 일련번호·포트, 호스트 Python 버전과 Git 상태 |
+| 장치 정보 | 저장 | 연결 앵커의 `STAT` 앱·펌웨어 빌드·드라이버·스택 버전과 `LSTAT` 수신 카운터 |
+| 시간·호스트 카운터 | 저장 | 호스트 시각과 단조 시계 [ns], 송신·동기·Blink·측위·실패 유형·앵커별 CIR 누적 건수 |
+| 참값 | 선택 입력 | 외부 입력을 연결하면 동일 좌표계에서 측정한 X·Y·Z [m]와 시각을 기록 |
+| 원시 | 미저장 | USB 패킷 자체와 호스트로 오지 않은 UWB 프레임·CIR, 독립적인 자이로·자력계 데이터 |
+| 분석 | 미저장 | 시계 회귀 모델의 중간값, 정렬 후보 투표 상태와 포트 연결 오류 |
+| 분석 | 미저장 | 앵커별 환산 거리, 방위, 중앙값·산포, 웹의 CIR 진폭과 가속도 그래프. 저장된 표본으로 다시 계산 |
+| 분석 | 미저장 | 속도·자세·위험 판정·LED 상태. 실시간 측위 로그는 좌표 및 현재 수집하는 센서 보고를 기록 |
+| 시험·진단 | 별도 저장 | 대역폭 스윕의 송수신 처리량·누락·손상·중복·큐 대기는 시험 결과 CSV에 기록 |
+
+앵커에서 `STAT`으로 실행 정보를 한 번 읽고, LISTENER가 응답하면 `LSTAT`으로 수신 카운터를
+약 5초마다 조회한다. 태그 버전이나
+채널·프리앰블 등 실험 전에 별도로 확인한 설정은 `--device-metadata`로 첨부한다.
+JSON에는 `RX1`~`RX4`, `TAG` 중 필요한 역할 키 아래에 장치 설정 객체를 둔다.
+참값 입력을 연결할 때는 `Logger.record_ground_truth(wall, x, y, z=None)`을 호출한다.
+`wall`은 호스트와 동기화된 Unix 시각 [s]이고 좌표 단위는 미터다.
+
+```bash
+python3 host/realtime.py --device-metadata ./device_snapshot.json
+python3 host/binlog_to_csv.py --file uwb_실행시각.binlog --metadata
+python3 host/binlog_to_csv.py --file uwb_실행시각.binlog --kind ground_truth device counters
+```
+
+CSV의 `recorded_mono_ns`는 호스트에서 레코드를 기록한 순서를 분석하는 데 쓴다.
+앵커와 태그 사이 시각차의 재계산에는 장치의 40비트 시각과 프레임 번호를 사용한다.
 
 ### 앵커별 CIR 및 태그 가속도 수집
 
 J20으로 연결한 앵커를 `LISTENER`로 실행하고 태그를 `SIMPLETX`로 실행한다.
-태그와 앵커에는 센서 수집을 지원하는 펌웨어가 필요하다. `--cir`를 지정하면
-연결된 RX1~RX4의 CIR 수집을 한 번에 켜고 정상 종료 시 끈다.
+태그와 앵커에는 센서 수집을 지원하는 펌웨어가 필요하다. 실시간 측위를 시작하면
+연결된 RX1~RX4에서 CIR 수집을 켜고 정상 종료 시 끈다.
 
 ```bash
-python3 host/realtime.py --cir --plot
-python3 host/logger.py --cir
+python3 host/realtime.py
 ```
 
-두 명령은 같은 앵커 포트를 사용하므로 필요한 쪽을 하나 실행한다.
-`--plot`을 사용하면 측위 창과 별도로 RX1~RX4의 최신 CIR 크기를 2×2로 표시한다.
-가로축은 CIR 표본 번호이고 세로축은 I/Q로 구한 크기다. 각 패널에는 해당 Blink 번호를 표시한다.
-디스플레이 없이 실행할 때는 `--plot`을 빼면 수집 파일과 터미널 수신 건수를 확인할 수 있다.
-
-SSH 환경에서는 두 터미널에서 다음을 실행한다.
-
-```bash
-python3 host/realtime.py --cir
-python3 host/web.py
-```
-
-브라우저에서 웹 뷰어를 열면 기존 측위 화면 오른쪽에 RX1~RX4의 최신 CIR을
-위에서 아래로 표시한다. 가운데에는 태그의 X/Y/Z 가속도 최신값(mg)과
-최근 5초 파형을 표시한다. 좌표 CSV와 실행 시각이 같은 센서 로그를 사용한다.
-VS Code Remote SSH에서는 포트 8000을 포워딩한 뒤 로컬 브라우저에서 열 수 있다.
-
-실시간 측위는 `~/uwb_logs/sensor_*.jsonl`에 CIR과 태그 가속도를 저장한다.
-CIR 행에는 앵커 이름, Blink 번호, 앵커의 40비트 수신 시각과 Ipatov
-I/Q 원시 데이터(`iq48_base64`)가 들어간다. 표본당 실수부와 허수부가
+웹 화면에는 좌표 궤적, 태그 X/Y/Z 가속도와 최근 5초 파형, RX1~RX4의 최신 CIR이 표시된다.
+CIR은 표본 번호에 따른 I/Q 진폭이며, 각 패널에 해당 Blink 번호가 표시된다.
+`save_logs`가 `true`이면 바이너리 로그에 `LSTN`·`TXTS` 보고와 태그 가속도,
+앵커별 Ipatov CIR I/Q 원본을 저장한다. CIR에는 앵커 이름, Blink 번호와 40비트 수신 시각이 붙는다.
+표본당 실수부와 허수부가
 각 3바이트이고, 64 MHz PRF에서는 1,016개 표본을 읽는다.
-원시 로거에는 기존 `LSTN`/`TXTS` 보고와 함께 `CIR:` 줄을 기록한다.
 
 가속도는 태그의 LIS2DH12에서 읽은 X/Y/Z 값(mg)을 Blink 확장 필드로 보낸다.
 IMU 로그에는 같은 값을 중복 저장하지 않도록 마스터에서 수신한 보고를 사용한다.
-`--cir` 없이 실시간 측위를 실행해도 태그 가속도는 수신한다.
 CIR은 USB 송신 큐가 밀리면 해당 표본을 건너뛸 수 있으므로 앵커별 수신 건수를 확인한다.
 
 ### 테스트 메뉴와 시리얼 대역폭
 
-저장소 루트에서 `python3 tests/run_tests.py`를 실행한다. 번호 하나, 여러 번호 (`1, 2`),
-또는 `all`을 입력한다. 터미널에서 바로 실행하려면 `python3 tests/run_tests.py 1,2`를 사용한다.
+저장소 루트에서 `python3 tests/run_tests.py`를 실행한다. Windows에서는 `tests\run_tests.bat`,
+Linux에서는 `sh tests/run_tests.sh`로 같은 메뉴를 연다. 번호 하나, 여러 번호(`1, 2`), 또는 `all`을 입력한다.
+장비 없이 단위 테스트를 실행하려면 `python3 tests/run_tests.py 1,2`를 사용한다.
+대역폭 시험 하나를 골랐을 때는 `--` 뒤에 시험 옵션을 넘긴다.
 
 | 번호 | 테스트 |
 |---|---|
@@ -450,6 +549,8 @@ CIR은 USB 송신 큐가 밀리면 해당 표본을 건너뛸 수 있으므로 �
 | `2` | 펌웨어 업데이트 도구 단위 테스트 |
 | `3` | J20 USB CDC 대역폭 실장비 테스트 |
 | `4` | J9 J-Link 가상 시리얼의 UART 대역폭 실장비 테스트 |
+| `5` | Pi 5 LED 매트릭스 6구역 고정 표시 (10초) |
+| `6` | Pi 5 LED 매트릭스 6구역 무작위 표시 (10초) |
 
 대역폭 테스트는 `USBTEST`가 포함된 펌웨어가 필요하다. J20을 Pi에 연결하고 해당 포트를
 쓰는 다른 프로그램을 닫는다. 테스트 3번을 실행하면 연결된 J20 목록에서 `1, 3`처럼
@@ -460,8 +561,8 @@ CIR은 USB 송신 큐가 밀리면 해당 표본을 건너뛸 수 있으므로 �
 
 ```bash
 python3 tests/run_tests.py 3
-python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --port /dev/ttyACM2 --seconds 20
-python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --seconds 20 --rate 100
+python3 tests/run_tests.py 3 -- --port /dev/ttyACM1 --port /dev/ttyACM2 --seconds 20
+python3 tests/run_tests.py 3 -- --port /dev/ttyACM1 --seconds 20 --rate 100
 ```
 
 `--rate`는 포트당 송신 제한을 KB/s(1 KB = 1,000 B)로 지정한다. `--rate 100`이면
@@ -481,7 +582,7 @@ J9 시험에는 `UARTTEST` 지원 펌웨어가 필요하다. 선택한 J9에서 
 
 ```bash
 python3 tests/run_tests.py 4
-python3 tests/usb_bandwidth.py --transport J9 --port /dev/ttyACM0 --seconds 20
+python3 tests/run_tests.py 4 -- --port /dev/ttyACM0 --seconds 20
 ```
 
 J9 시험은 230400 baud, 8N1 UART에서 J-Link 가상 시리얼을 거쳐 Pi에 도착하는
@@ -495,7 +596,7 @@ baud 스윕을 지원하는 펌웨어를 먼저 기록하고 J9에서 기본 230
 기록하고 PNG 오른쪽 아래에 baud rate별 실측 송신 속도와 8N1의 명목 상한을 표시한다.
 
 ```bash
-python3 tests/usb_bandwidth.py --transport J9 \
+python3 tests/run_tests.py 4 -- \
   --baud-sweep 28800 31250 38400 56000 57600 76800 115200 230400 250000 460800 921600 --seconds 5
 ```
 
@@ -504,7 +605,7 @@ J9과 J20 모두 `--rate-sweep 시작 끝 간격`으로 여러 속도를 자동 
 시작값에서 간격을 더해 끝값 이하인 속도까지만 실행한다. 속도 간격은 0.512 KB/s 이상이다.
 
 ```bash
-python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --rate-sweep 10 100 10 --seconds 5
+python3 tests/run_tests.py 3 -- --port /dev/ttyACM1 --rate-sweep 10 100 10 --seconds 5
 ```
 
 `data/usb_bandwidth/`에 UTC 타임스탬프가 붙은 CSV를 만든다. 각 속도·포트의 요청값과
@@ -527,7 +628,7 @@ Matplotlib이 있으면 같은 이름의 2×2 PNG를 CSV 옆에 저장한다. �
 없으면 포트명을 표시한다. 저장된 CSV는 장비 연결 없이 다시 그릴 수 있다.
 
 ```bash
-python3 tests/usb_bandwidth.py --plot-csv data/usb_bandwidth/j20_YYYYMMDDTHHMMSS_ffffffZ.csv
+python3 tests/run_tests.py 3 -- --plot-csv data/usb_bandwidth/j20_YYYYMMDDTHHMMSS_ffffffZ.csv
 ```
 
 IMU·CIR·위치 레코드의 크기를 지정하면, 누락 없이 수신한 Pi 속도에서 단독 전송과
@@ -535,7 +636,7 @@ IMU·CIR·위치 레코드의 크기를 지정하면, 누락 없이 수신한 Pi
 예시다. 실제 전송 시에는 헤더와 타임스탬프 등을 포함해 한 건이 차지하는 바이트 수를 넣는다.
 
 ```bash
-python3 tests/usb_bandwidth.py --port /dev/ttyACM1 --seconds 20 \
+python3 tests/run_tests.py 3 -- --port /dev/ttyACM1 --seconds 20 \
   --imu-bytes 24 --cir-bytes 2048 --position-bytes 160
 ```
 

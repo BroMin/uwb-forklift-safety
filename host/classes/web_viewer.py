@@ -1,0 +1,348 @@
+"""실시간 측위와 로그 재생에서 사용하는 좌표·CIR·IMU 웹 뷰어."""
+
+import argparse
+from collections import deque
+import csv
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+import sys
+from pathlib import Path
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from ..common.sensors import valid_cir_payload
+
+
+CIR_ROLES      = ('RX1', 'RX2', 'RX3', 'RX4')
+IMU_WINDOW_S   = 5
+IMU_MAX_POINTS = 160
+LIMIT_M        = 30.0
+
+
+def add_viewer_options(parser):
+    """웹 서버 포트와 화면 옵션을 등록한다.
+
+    parser (argparse.ArgumentParser) — 실시간 또는 로그 재생 실행기의 인수 파서
+    """
+    def port_number(value):
+        """value (str)를 0~65535 범위의 포트 번호로 변환한다."""
+        port = int(value)
+        if not 0 <= port <= 65535:
+            raise argparse.ArgumentTypeError('포트 번호는 0~65535입니다.')
+        return port
+
+    def map_span(value):
+        """value (str)를 양수인 화면 한 변의 길이 [m]로 변환한다."""
+        span = float(value)
+        if not math.isfinite(span) or span <= 0:
+            raise argparse.ArgumentTypeError('화면 폭은 유한한 양수여야 합니다.')
+        return span
+
+    def trail_length(value):
+        """value (str)를 화면에 표시할 좌표 개수로 변환한다."""
+        trail = int(value)
+        if trail < 1:
+            raise argparse.ArgumentTypeError('궤적 길이는 1 이상이어야 합니다.')
+        return trail
+
+    def true_position(value):
+        """value (str)를 표시용 참값 (x, y) [m]로 변환한다."""
+        try:
+            x, y = map(float, value.split(','))
+        except ValueError:
+            raise argparse.ArgumentTypeError('참값은 x,y 형식입니다.') from None
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise argparse.ArgumentTypeError('참값 좌표는 유한한 수여야 합니다.')
+        return x, y
+
+    parser.add_argument('--port', type=port_number, default=8000, help='웹 서버 포트 (기본 8000)')
+    parser.add_argument('--span', type=map_span, help='화면 한 변의 길이 [m] (기본 자동)')
+    parser.add_argument('--trail', type=trail_length, default=400, help='화면에 남길 최근 좌표 개수 (기본 400)')
+    parser.add_argument('--true', dest='true_xy', metavar='X,Y', type=true_position, help='표시용 참값 좌표 [m]')
+
+
+def sensor_record(row):
+    """센서 행에서 화면에 사용할 (종류, 앵커, 표본)을 추출한다.
+
+    row (dict) — Logger 또는 JSONL에서 얻은 센서 기록
+    """
+    if not isinstance(row, dict):
+        return None
+    kind, anchor = row.get('kind'), row.get('anchor')
+    stamp, seq   = row.get('wall_s'), row.get('blink_seq')
+    if (anchor not in CIR_ROLES or type(stamp) not in (int, float) or not -sys.float_info.max <= stamp <= sys.float_info.max
+            or type(seq) is not int or not 0 <= seq < 256):
+        return None
+
+    record = {'wall_s': stamp, 'blink_seq': seq}
+    if kind == 'cir':
+        ts, payload = row.get('rx_ts40'), row.get('iq48_base64')
+        if type(ts) is not int or not 0 <= ts < 1 << 40 or not valid_cir_payload(row.get('samples'), payload):
+            return None
+        record.update(rx_ts40=ts, iq48_base64=payload)
+    elif kind == 'imu':
+        axes = row.get('xyz_mg')
+        if (not isinstance(axes, (list, tuple)) or len(axes) != 3
+                or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
+            return None
+        record['xyz_mg'] = list(axes)
+    else:
+        return None
+    return kind, anchor, record
+
+
+def sensor_log_record(line):
+    """line (bytes | str)에서 센서 JSONL 한 행을 해석한다. 손상된 행은 None을 반환한다."""
+    try:
+        row = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    return sensor_record(row)
+
+
+class WebViewer:
+    """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
+
+    def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
+                 filename='', library=None, recording_id=None, live=None):
+        """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
+
+        입력
+            config (RunConfig)          — 앵커 좌표와 마스터 설정
+            port (int)                  — HTTP 포트. 0이면 빈 포트를 배정한다.
+            span (float | None)         — 화면 폭 [m]. None이면 자동 조절한다.
+            trail (int)                 — 화면에 남길 좌표 개수
+            true_xy (tuple | None)      — 표시용 참값 (x, y) [m]
+            playback (LogPlayback | None) — 처음 열었을 때 재생할 기록
+            filename (str)              — 화면에 표시할 좌표 로그 이름
+            library (LogLibrary | None) — 브라우저에서 선택할 수 있는 로그 폴더
+            recording_id (str | None)   — 기본으로 선택한 로그의 목록 ID
+            live (bool | None)          — 실시간 수신기가 연결된 실행인지 여부
+        """
+        #[1]: 화면에 표시할 좌표와 센서 기록
+        self.port     = port
+        self.filename = filename
+        self.playback = playback
+        self.library  = library
+        self.recording_id = recording_id
+        self.live = playback is None if live is None else live
+        self.config = config
+        self._span    = span
+        self._trail   = trail
+        self._points  = deque(maxlen=max(400, trail))
+        self._comparison = deque(maxlen=self._points.maxlen)
+        self._imu     = deque(maxlen=IMU_MAX_POINTS)
+        self._cir     = {}
+        self._rows    = 0
+        self._bad     = 0
+        self._comparison_rows = 0
+        self._comparison_bad  = 0
+        self._lock    = threading.Lock()
+        self._server  = None
+        self._thread  = None
+
+        #[2]: 앵커 배치와 재생 모드에 맞는 HTML
+        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S}
+        html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
+        for name, value in settings.items():
+            html = html.replace(name, json.dumps(value, allow_nan=False).replace('<', '\\u003c'))
+        self._html = html
+
+    def publish_fix(self, wall, x, y, d1, rsls, *, comparison: tuple[float, float, float] | None = None):
+        """새 좌표를 실시간 궤적에 추가한다.
+
+        입력
+            wall (float) — 호스트 기록 시각 [s]
+            x, y (float) — 태그 좌표 [m]
+            d1 (float)   — 마스터 기준거리 [m]
+            rsls (list)  — 앵커별 신호 세기 [dBm]
+            comparison (tuple | None) — 예측 미적용 x, y, 마스터 거리 [m]
+        """
+        with self._lock:
+            if not math.isfinite(wall):
+                self._bad += 1
+                return
+            rsl = min(rsls, default=0)
+            rsl = rsl if math.isfinite(rsl) else None
+            if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
+                self._points.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                self._rows += 1
+            else:
+                self._bad += 1
+            if comparison is not None:
+                x, y, d1 = comparison
+                if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
+                    self._comparison.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                    self._comparison_rows += 1
+                else:
+                    self._comparison_bad += 1
+
+    def publish_sensor(self, row):
+        """row (dict)의 CIR 또는 IMU 기록을 실시간 화면에 반영한다."""
+        parsed = sensor_record(row)
+        if parsed is None:
+            return
+        kind, anchor, record = parsed
+        with self._lock:
+            if kind == 'cir':
+                self._cir[anchor] = record
+            else:
+                self._imu.append(record)
+
+    def selected_recording(self, query, *, refresh=False):
+        """브라우저의 query (dict)에서 선택한 기록을 찾는다. refresh (bool)는 파일 변경을 확인한다."""
+        if 'log' in query:
+            if len(query['log']) != 1 or 'live' in query:
+                raise ValueError('로그 하나를 선택하세요.')
+            if self.live or self.library is None:
+                raise FileNotFoundError
+            return self.library.load(query['log'][0], refresh=refresh)
+        if 'live' in query:
+            if query['live'] != ['1'] or not self.live:
+                raise FileNotFoundError
+            return None
+        return self.playback
+
+    def page(self, query):
+        """query (dict)로 선택한 실행의 재생 길이를 화면에 넣는다. 실시간 화면은 현재 시각을 따른다."""
+        playback = self.selected_recording(query, refresh=True)
+        duration = playback.duration if playback is not None else (None if self.live else 0)
+        config = getattr(playback, 'config', None) or self.config
+        return (self._html.replace('ANCHORS_JSON', json.dumps(config.anchor_positions_m, allow_nan=False))
+                .replace('MASTER_JSON', json.dumps(config.master))
+                .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False)).encode('utf-8'))
+
+    def snapshot(self, seconds=0, *, query=None):
+        """query (dict)의 기록에서 seconds (float)초의 상태를 반환한다. 실시간 화면은 최신 표본을 쓴다."""
+        query = query or {}
+        playback = self.selected_recording(query)
+        include_comparison = query.get('compare') == ['1']
+        if playback is not None:
+            state = (playback.snapshot(seconds, include_comparison=True) if include_comparison
+                     else playback.snapshot(seconds))
+        else:
+            with self._lock:
+                now = time.time() if self.live else 0
+                imu = [sample for sample in self._imu if now - IMU_WINDOW_S <= sample['wall_s'] <= now]
+                state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
+                             cir=self._cir.copy(), imu=imu, latest_imu=self._imu[-1] if self._imu else None,
+                             server_time=now)
+                if include_comparison:
+                    state.update(comparison=list(self._comparison), comparison_rows=self._comparison_rows,
+                                 comparison_bad=self._comparison_bad)
+        return dict(state, span=self._span, trail=self._trail)
+
+    def start(self):
+        """HTTP 서버를 열고 백그라운드에서 요청을 받는다."""
+        if self._server is not None:
+            return
+        server = ThreadingHTTPServer(('0.0.0.0', self.port), _ViewerHandler)
+        server.viewer = self
+        thread = threading.Thread(target=server.serve_forever, name='UWB-WebViewer', daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
+        self.port    = server.server_port
+        self._server = server
+        self._thread = thread
+
+    def wait(self):
+        """로그 재생 실행기에서 서버가 종료되거나 Ctrl+C가 입력될 때까지 기다린다."""
+        thread = self._thread
+        if thread is not None:
+            while thread.is_alive():
+                thread.join(0.5)
+
+    def close(self):
+        """HTTP 요청 접수를 종료하고 포트와 서버 스레드를 정리한다."""
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._thread.join()
+            self._server = self._thread = None
+
+
+class _ViewerHandler(BaseHTTPRequestHandler):
+    """실시간 화면, 재생 데이터와 원시 로그 요청을 처리한다."""
+    def log_message(self, format, *args):
+        """화면을 주기적으로 갱신하는 HTTP 요청 로그를 생략한다.
+
+        format (str), args (tuple) — 기본 HTTP 로그 포맷과 값
+        """
+
+    def send_raw(self, key):
+        """key (str)에 해당하는 원시 수신 로그를 요청 시점의 크기만큼 텍스트로 보낸다."""
+        viewer = self.server.viewer
+        if viewer.live or viewer.library is None:
+            raise FileNotFoundError
+        with viewer.library.open_raw(key) as stream:
+            remaining = os.fstat(stream.fileno()).st_size
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Content-Length', str(remaining))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            try:
+                while remaining:
+                    chunk = stream.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def do_GET(self):
+        """화면 또는 브라우저가 요청한 시각의 표시 데이터를 반환한다."""
+        viewer = self.server.viewer
+        url = urlsplit(self.path)
+        query = parse_qs(url.query, keep_blank_values=True)
+        try:
+            if url.path == '/raw':
+                ids = query.get('log', [])
+                if len(ids) != 1:
+                    raise ValueError
+                self.send_raw(ids[0])
+                return
+            if url.path == '/':
+                body, content_type = viewer.page(query), 'text/html; charset=utf-8'
+            else:
+                if url.path == '/logs':
+                    if viewer.live:
+                        raise FileNotFoundError
+                    records = viewer.library.list_recordings() if viewer.library is not None else []
+                    result = dict(recordings=records, current=viewer.recording_id, live=viewer.live)
+                elif url.path == '/data':
+                    seconds = float(query.get('t', ['0'])[0])
+                    if not math.isfinite(seconds):
+                        raise ValueError
+                    result = viewer.snapshot(seconds, query=query)
+                else:
+                    raise FileNotFoundError
+                body = json.dumps(result, allow_nan=False, separators=(',', ':')).encode('utf-8')
+                content_type = 'application/json; charset=utf-8'
+        except (FileNotFoundError, KeyError):
+            self.send_error(404)
+            return
+        except (ValueError, csv.Error):
+            self.send_error(400, 'Invalid recording or playback request')
+            return
+        except OSError:
+            self.send_error(503, 'Cannot read recording')
+            return
+
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass

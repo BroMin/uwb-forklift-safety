@@ -1,6 +1,49 @@
 """UWB 보고의 장치 시각과 패킷 번호를 해석한다."""
 
+import re
+
 from .constants import SEQ_WRAP, WRAP
+
+
+#[1]: LSTN 수신 보고와 TXTS 송신 시각 형식
+LINE_RE = re.compile(r'JS[0-9A-Fa-f]{4}\{"LSTN":\[(?P<lstn>[^\]]+)\].*?'
+                     r'"TS40":"0x(?P<ts>[0-9A-Fa-f]+)".*?'
+                     r'"O":(?P<o>-?\d+),"rsl":(?P<rsl>-?[\d.]+),"fsl":(?P<fsl>-?[\d.]+)')
+TXTS_RE = re.compile(r'TXTS:\s+(?P<seq>[0-9A-Fa-f]{2})\s+0x(?P<ts>[0-9A-Fa-f]{10})')
+
+
+def process_position_report(name, line, tracker, *, received_ns=None):
+    """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 (수신 시각, 프레임)을 반환한다.
+
+    입력
+        name (str)        — 보고를 받은 앵커 이름
+        line (str)        — 줄바꿈과 원시 로그의 시각·앵커 표시를 제거한 보고
+        tracker (Tracker) — 이 실행의 앵커들이 공유하는 측위기
+        received_ns (int | None) — 호스트 수신 단조 시각 [ns]
+    """
+    #[1]: 마스터의 Sync 송신 시각
+    match = TXTS_RE.search(line)
+    if match:
+        if name == tracker.master:
+            tracker.on_txts(int(match['seq'], 16), int(match['ts'], 16))
+        return None
+
+    #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
+    match = LINE_RE.search(line)
+    if not match:
+        return None
+    try:
+        frame = [int(byte, 16) for byte in match['lstn'].split(',')]
+    except ValueError:
+        return None
+    if len(frame) < 11:
+        return None
+    ts = int(match['ts'], 16)
+    observation = dict(name=name, raw=ts, lstn=frame, rsl=float(match['rsl']))
+    if received_ns is not None:
+        observation['received_ns'] = received_ns
+    tracker.on_lstn(**observation)
+    return ts, frame
 
 
 def read_timestamp(data):
@@ -16,6 +59,7 @@ def unwrapper():
     st = {'prev': None, 'acc': 0}
 
     def f(value):
+        """value (int)에 받은 40비트 시각 [count]을 연속 카운터로 바꾼다."""
         if st['prev'] is None:
             st['acc'] = value
         else:

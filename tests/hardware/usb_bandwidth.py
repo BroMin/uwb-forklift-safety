@@ -17,8 +17,10 @@ import sys
 from threading import Event
 from time import monotonic, sleep, thread_time
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[2]
+
+if not __package__:
+    sys.path.insert(0, str(ROOT))
 
 from host.common.constants import BAUD
 from host.common.serial import (
@@ -41,7 +43,7 @@ J9_BAUDRATES = (28800, 31250, 38400, 56000, 57600, 76800, 115200, BAUD, 250000, 
 DEFAULT_SECONDS = 10
 COMMAND_TIMEOUT = 2.0
 COMMANDS = {"J9": "UARTTEST", "J20": "USBTEST"}
-RESULT_DIR = Path(__file__).resolve().parents[1] / "data" / "usb_bandwidth"
+RESULT_DIR = ROOT / "data" / "usb_bandwidth"
 SWEEP_COLUMNS = (
     "transport", "port", "requested_kb_s", "applied_kb_s", "seconds",
     "sent_blocks", "received_blocks", "lost_blocks", "lost_bytes", "loss_pct",
@@ -54,6 +56,7 @@ class Capture:
     """CDC 청크에서 같은 세션의 프레임을 모으고 시퀀스를 검사한다."""
 
     def __init__(self, session, clock=monotonic, *, track_baudrate=False):
+        """session (정수)에 맞는 프레임만 모은다. clock은 경과 시간 [s]을 제공하는 함수다."""
         self.session = session
         self.clock = clock
         self.buffer = bytearray()
@@ -66,12 +69,13 @@ class Capture:
         self.ready_baudrate = self.restored_baudrate = None
 
     def feed(self, chunk):
+        """chunk (bytes)에서 이번 시험의 프레임을 찾아 누락·손상·순서 상태를 갱신한다."""
         self.buffer.extend(chunk)
         kinds = (START, DATA, END, BAUD_READY, BAUD_RESTORED) if self.track_baudrate else (START, DATA, END)
         while self.result is None or (self.track_baudrate and self.restored_baudrate is None):
             start = self.buffer.find(MAGIC)
             if start < 0:
-                # 다음 read에 이어질 수 있는 헤더 조각을 남긴다.
+                #[1]: 다음 read에 이어질 수 있는 헤더 조각을 남긴다.
                 del self.buffer[:max(0, len(self.buffer) - len(MAGIC) + 1)]
                 return
             del self.buffer[:start]
@@ -107,25 +111,30 @@ class Capture:
 
     @property
     def missing(self):
+        """펌웨어가 보냈다고 보고한 블록 수에서 정상 수신 개수를 뺀다."""
         return self.result[0] - self.received
 
     @property
     def valid_counts(self):
+        """수신 블록 수와 마지막 번호가 펌웨어 종료 보고 범위에 있는지 확인한다."""
         return self.missing >= 0 and self.next_sequence <= self.result[0]
 
     @property
     def loss_pct(self):
+        """누락 블록 비율 [%]을 구한다. 유효한 종료 보고를 얻은 뒤 호출한다."""
         sent = self.result[0]
         return self.missing * 100 / sent if self.valid_counts and sent > 0 else None
 
     @property
     def successful(self):
+        """손실·손상·순서 오류 없이 측정을 완료했는지 확인한다."""
         sent, elapsed_ms, _ = self.result
         return (sent > 0 and elapsed_ms > 0 and self.next_sequence == sent
                 and self.missing == self.corrupt == self.reordered == 0)
 
 
 def registered_device_names(ports, transport, serial_map=None):
+    """ports (시리얼 포트 목록)를 transport (J9 또는 J20)의 등록 코드로 표시한다."""
     matches, normalize, index = (is_j9, j9_serial_number, 0) if transport == "J9" else (is_j20, j20_serial_number, 1)
     if serial_map is None:
         serial_map, _ = load_serial_map(SERIAL_MAP, [])
@@ -160,6 +169,7 @@ def registered_j20_ports(ports, serial_map):
 
 
 def select_ports(ports, devices, *, transport="J20", non_interactive=False, device_names=None):
+    """ports (포트 목록)에서 devices에 지정했거나 사용자가 선택한 측정 포트를 반환한다."""
     matches = is_j9 if transport == "J9" else is_j20
     available_ports = sorted((port for port in ports if matches(port)), key=lambda port: port.device)
     if not available_ports:
@@ -192,6 +202,7 @@ def select_ports(ports, devices, *, transport="J20", non_interactive=False, devi
 
 
 def read_status(connection, *, allow_no_response=False):
+    """connection (열린 시리얼 연결)의 STAT 응답을 읽는다."""
     reader = SerialReader(connection)
     connection.reset_input_buffer()
     if not query_with_retry(reader, b"STAT", "info", COMMAND_TIMEOUT):
@@ -204,6 +215,7 @@ def read_status(connection, *, allow_no_response=False):
 
 
 def read_original_status(serial, stack, connection, j20_port, *, try_j20):
+    """connection에서 원래 모드를 읽고 필요하면 j20_port (장치 경로)를 제어에 사용한다."""
     reader = read_status(connection, allow_no_response=try_j20)
     if reader is not None:
         return reader
@@ -217,6 +229,7 @@ def read_original_status(serial, stack, connection, j20_port, *, try_j20):
 
 
 def saved_mode(reader):
+    """reader (SerialReader)의 현재 앱과 동기 마스터 설정을 복원할 명령으로 바꾼다."""
     app = reader.app
     if app in IDLE_APPS:
         return "NONE", None
@@ -234,7 +247,8 @@ def saved_mode(reader):
 
 @contextmanager
 def finish_without_interrupt():
-    # 시험 송신과 보드 복원이 끝날 때까지 추가 Ctrl+C를 무시한다.
+    #[1]: 시험 송신과 보드 복원이 끝날 때까지 추가 Ctrl+C를 무시한다.
+    """측정 종료와 모드 복원 중 추가 SIGINT 처리를 잠시 멈춘다."""
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         yield
@@ -243,18 +257,20 @@ def finish_without_interrupt():
 
 
 def send_uart_route(connection, enabled):
+    """connection (제어용 시리얼)에 enabled (bool)에 따른 UART 명령을 보낸다."""
     command = b"UART 1\r" if enabled else b"UART 0\r"
     if connection.write(command) != len(command):
         raise OSError("UART 전환 명령을 모두 보내지 못했습니다.")
 
 
 def restore_modes(prepared, switched):
+    """prepared (준비된 포트들)에서 switched로 표시된 모드를 되돌린다."""
     failed = False
     for port, (connection, mode) in prepared.items():
         for _ in range(2):
             try:
                 if port in switched:
-                    # J20은 출력이 J9으로 향할 때도 명령을 받는다.
+                    #[1]: J20은 출력이 J9으로 향할 때도 명령을 받는다.
                     connection = switched[port]
                     send_uart_route(connection, False)
                 apply_mode(read_status(connection), mode, COMMAND_TIMEOUT)
@@ -271,6 +287,7 @@ def restore_modes(prepared, switched):
 
 
 def measure(connection, seconds, rate, *, transport="J20", baudrate=None):
+    """connection (테스트 포트)에서 seconds초 동안 rate (블록/s) 조건의 수신을 측정한다."""
     session = secrets.randbits(32)
     switch_baud = baudrate is not None and baudrate != BAUD
     capture = Capture(session, track_baudrate=switch_baud)
@@ -279,7 +296,7 @@ def measure(connection, seconds, rate, *, transport="J20", baudrate=None):
     baud_arg = f" {baudrate}" if switch_baud else ""
     command = f"{name} {seconds} {rate} {session}{baud_arg}\r".encode("ascii")
     sent_at = monotonic()
-    # Allow for all firmware queue timeouts, including the temporary baud handshake.
+    #[1]: Allow for all firmware queue timeouts, including the temporary baud handshake.
     deadline = sent_at + seconds + (18 if switch_baud else 10 if transport == "J9" else 8)
     cpu_start = thread_time()
     cpu_elapsed = None
@@ -306,7 +323,7 @@ def measure(connection, seconds, rate, *, transport="J20", baudrate=None):
                 start_time = capture.started if baudrate is not None else sent_at
                 return capture, capture.finished - start_time, cpu_elapsed
     except (OSError, ValueError) as error:
-        # The device may still be transmitting before it restores the baseline baud.
+        #[1]: The device may still be transmitting before it restores the baseline baud.
         if switch_baud or isinstance(error, OSError):
             sleep(max(0, deadline - monotonic()))
         raise
@@ -324,12 +341,14 @@ def measure(connection, seconds, rate, *, transport="J20", baudrate=None):
 
 
 def units(size, elapsed):
+    """size (바이트)와 elapsed (초)를 받아 MB/s와 Mbit/s를 계산한다."""
     if elapsed <= 0:
         return "측정 불가"
     return f"{size / elapsed / 1_000_000:.6f} MB/s ({size * 8 / elapsed / 1_000_000:.3f} Mbit/s)"
 
 
 def print_result(capture, host_time, cpu_seconds, record_sizes, *, transport="J20"):
+    """capture (측정 결과), 경과 시간 [s], CPU 시간 [s]과 데이터 크기 [B]를 출력한다."""
     sent, elapsed_ms, busy = capture.result
     fw_time = elapsed_ms / 1000
     loss_pct = capture.loss_pct
@@ -357,12 +376,14 @@ def print_result(capture, host_time, cpu_seconds, record_sizes, *, transport="J2
 
 
 def measure_together(prepared, seconds, rate, *, transport="J20", baudrate=None):
+    """prepared (테스트 준비가 끝난 포트들)에서 같은 전송 조건으로 동시에 측정한다."""
     started = Event()
     cancelled = Event()
     results, failures = {}, {}
     baud_option = {} if baudrate is None else {"baudrate": baudrate}
 
     def worker(connection):
+        """connection (시리얼 포트)이 동시 시작 지점에 도착하면 측정을 시작한다."""
         started.wait()
         if not cancelled.is_set():
             return measure(connection, seconds, rate, transport=transport, **baud_option)
@@ -393,6 +414,7 @@ def measure_together(prepared, seconds, rate, *, transport="J20", baudrate=None)
 
 
 def combined_receive(results, successful):
+    """results (포트별 측정 결과)에서 전체 수신 속도 [MB/s]를 구한다."""
     if not successful or len(results) < 2:
         return None
     first_request = min(capture.finished - elapsed for capture, elapsed, _ in results.values())
@@ -402,6 +424,7 @@ def combined_receive(results, successful):
 
 
 def report_trial(ports, results, failures, record_sizes, transport, *, aggregate):
+    """ports의 결과와 실패 사유를 출력하고, 선택 시 합산 결과를 표시한다."""
     for port in ports:
         if port in results:
             print(f"\n[{port}]")
@@ -415,6 +438,7 @@ def report_trial(ports, results, failures, record_sizes, transport, *, aggregate
 
 def write_trial(writer, ports, results, failures, transport, seconds, requested, rate, successful,
                 *, device_names, aggregate, baudrate=None):
+    """writer (CSV 기록기)에 각 포트의 요청값·실측값·실패 사유를 쓴다."""
     for index, port in enumerate(ports):
         row = {
             "transport": transport, "port": port, "requested_kb_s": "" if requested is None else f"{requested:f}",
@@ -509,7 +533,7 @@ def save_sweep_plot(path):
     if not (tx_loss or requested_tx or combined_loss):
         raise ValueError("그래프로 그릴 유효한 측정 행이 없습니다.")
 
-    # FigureCanvasAgg renders to a file on a Pi without a desktop session.
+    #[1]: FigureCanvasAgg renders to a file on a Pi without a desktop session.
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
@@ -551,7 +575,7 @@ def save_sweep_plot(path):
         axis.set_ylim(0, min(105, max(1, axis.get_ylim()[1])))
     for axis in (tx_axis, rx_axis):
         axis.legend(handles=device_handles, title="Port", loc="best", fontsize="small")
-    # The combined curve uses all listed devices together.
+    #[2]: The combined curve uses all listed devices together.
     participants = [Line2D([], [], linestyle="none", label=label) for label in labels.values()]
     combined_axis.legend(handles=participants, title="Port", loc="best", fontsize="small",
                          handlelength=0, handletextpad=0)
@@ -581,6 +605,7 @@ def save_sweep_plot(path):
 
 def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sweep=(), baud_sweep=(),
               device_names=None, j20_ports=None):
+    """serial 모듈과 ports를 사용해 측정 조건별 시험을 실행하고 장치 모드를 복원한다."""
     device_names = device_names or {}
     j20_ports = j20_ports or {}
     is_sweep = bool(sweep or baud_sweep)
@@ -615,7 +640,7 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
         switched = {}
         try:
             for port, (connection, reader, mode) in original.items():
-                # STOP이 실행됐어도 확인 응답을 놓칠 수 있으므로 먼저 복원 대상으로 남긴다.
+                #[1]: STOP이 실행됐어도 확인 응답을 놓칠 수 있으므로 먼저 복원 대상으로 남긴다.
                 prepared[port] = reader.connection, mode
                 try:
                     apply_mode(reader, ("NONE", None), COMMAND_TIMEOUT)
@@ -693,6 +718,7 @@ def benchmark(serial, ports, seconds, rate, record_sizes, *, transport="J20", sw
 
 
 def parse_rate(value):
+    """value (str)를 펌웨어가 표현할 수 있는 속도 [KB/s]로 읽는다."""
     try:
         rate = Decimal(value)
     except InvalidOperation:
@@ -707,11 +733,13 @@ def parse_rate(value):
 
 
 def blocks_per_second(value):
-    # 펌웨어 단위인 블록/s로 내림해 요청한 속도를 넘지 않는다.
+    #[1]: 펌웨어 단위인 블록/s로 내림해 요청한 속도를 넘지 않는다.
+    """value (str)에 입력한 KB/s를 넘지 않는 정수 블록/s를 반환한다."""
     return int(parse_rate(value) // KB_PER_BLOCK)
 
 
 def sweep_rates(start, end, step):
+    """start·end·step (Decimal, 단위 KB/s)을 검사해 첫 속도, 간격과 횟수를 반환한다."""
     if not 0 < start <= end:
         raise ValueError("속도 범위는 0 < 시작 <= 끝이어야 합니다.")
     if step < KB_PER_BLOCK:
@@ -720,13 +748,15 @@ def sweep_rates(start, end, step):
 
 
 def sweep_trials(sweep):
+    """sweep (시작 속도, 간격, 횟수)을 요청 KB/s와 실제 블록/s 쌍으로 순회한다."""
     start, step, count = sweep
     for index in range(count):
         requested = start + index * step
         yield requested, int(requested // KB_PER_BLOCK)
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
+    """전송 포트, 측정 속도와 결과 그래프에 필요한 명령줄 옵션을 정의한다."""
     parser = argparse.ArgumentParser(description="DWM3001CDK J9 UART 또는 J20 USB CDC 대역폭을 측정합니다.")
     parser.add_argument("--transport", choices=tuple(COMMANDS), default="J20", help="측정 경로 (기본 J20)")
     parser.add_argument("--port", action="append", help="시리얼 포트 (여러 대는 --port 반복)")
@@ -744,18 +774,25 @@ def main(argv=None):
     parser.add_argument("--imu-bytes", type=int, metavar="B", help="전송 형식 기준 IMU 1개 크기")
     parser.add_argument("--cir-bytes", type=int, metavar="B", help="전송 형식 기준 CIR 1개 크기")
     parser.add_argument("--position-bytes", type=int, metavar="B", help="전송 형식 기준 위치 레코드 1개 크기")
-    args = parser.parse_args(argv)
-    if args.plot_csv:
-        try:
-            image = save_sweep_plot(args.plot_csv)
-        except ImportError:
-            print("그래프 생성에는 matplotlib이 필요합니다.", file=sys.stderr)
-            return 1
-        except (OSError, ValueError) as error:
-            print(f"그래프 생성 실패 · {error}", file=sys.stderr)
-            return 1
-        print(f"그래프 저장 · {image}")
-        return 0
+    return parser
+
+
+def plot_saved_sweep(path: Path) -> int:
+    """path에서 측정 CSV를 읽어 PNG로 저장하고 종료 코드를 반환한다."""
+    try:
+        image = save_sweep_plot(path)
+    except ImportError:
+        print("그래프 생성에는 matplotlib이 필요합니다.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(f"그래프 생성 실패 · {error}", file=sys.stderr)
+        return 1
+    print(f"그래프 저장 · {image}")
+    return 0
+
+
+def measurement_settings(args: argparse.Namespace, parser: argparse.ArgumentParser):
+    """args의 시험 시간 [s], 속도 범위 [KB/s]와 레코드 크기 [B]를 검증한다."""
     if args.baud_sweep and args.transport != "J9":
         parser.error("--baud-sweep은 --transport J9에서만 사용할 수 있습니다.")
     if not 1 <= args.seconds <= 30:
@@ -769,7 +806,12 @@ def main(argv=None):
     ) if size is not None}
     if any(size <= 0 for size in record_sizes.values()):
         parser.error("레코드 크기는 양의 바이트 수여야 합니다.")
+    return sweep, record_sizes
 
+
+def measure_selected_ports(args: argparse.Namespace, sweep: tuple, record_sizes: dict[str, int]) -> int:
+    """args로 지정한 포트를 찾아 sweep 속도로 측정하고 결과에 따라 종료 코드를 반환한다."""
+    #[1]: 시리얼 환경 확인
     try:
         import serial
         from serial.tools import list_ports
@@ -777,6 +819,7 @@ def main(argv=None):
         print("시리얼 대역폭 테스트에는 pyserial이 필요합니다.", file=sys.stderr)
         return 2
 
+    #[2]: 선택한 포트의 대역폭 측정
     try:
         detected = list_ports.comports()
         serial_map, _ = load_serial_map(SERIAL_MAP, [])
@@ -796,6 +839,16 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\n측정을 중단했습니다.")
         return 130
+
+
+def main(argv: list[str] | None = None) -> int:
+    """argv로 시험 옵션을 받고 저장 결과를 그리거나 새 측정을 시작한다."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.plot_csv:
+        return plot_saved_sweep(args.plot_csv)
+    sweep, record_sizes = measurement_settings(args, parser)
+    return measure_selected_ports(args, sweep, record_sizes)
 
 
 if __name__ == "__main__":

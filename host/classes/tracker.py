@@ -1,0 +1,377 @@
+"""앵커와 태그의 시계를 동기화하고 Blink 수신 기록으로 태그 좌표를 계산한다."""
+
+import threading
+import time
+from collections import defaultdict, deque
+
+import numpy as np
+
+from ..common.constants import (
+    CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
+)
+from ..common.positioning import latest_sync_offset, tof_cnt
+from ..common.protocol import read_timestamp, unwrapper
+from ..stages.defaults import WindowSynchronizer
+
+
+#[1]: 실시간 추적 설정
+BUFLEN        = 1500 # 앵커별 태그 버퍼
+ALIGN_VOTE    = 5    # 바퀴 보정 확정에 필요한 동일 후보 수
+REALIGN_AFTER = 300  # 연속 조회 실패 시 재정렬
+
+
+class Tracker:
+    """앵커 네 대의 수신 보고와 태그의 송신 시각으로 같은 Blink의 좌표를 계산한다.
+
+    수신 스레드나 로그 재계산기가 TXTS와 LSTN을 전달하고 drain()으로 완성된 좌표를 가져간다.
+    """
+    CYCLE = SEQ_WRAP * 10.19e-3 / U
+
+    def __init__(self, tag_k, delta, config, estimate_xy, *, synchronizer=None, performance=None,
+                 compare_prediction: bool = False):
+        """
+        앵커 배치와 보정값을 설정하고 시계 모델과 Blink 수신 버퍼를 준비한다.
+
+        입력
+            tag_k (float)          — 마스터와 태그 사이의 왕복 측정량 보정값 [m]
+            delta (float)          — 슬레이브 거리차에 더할 보정값 [m]
+            config (RunConfig)     — 마스터, 슬레이브 순서, 앵커 좌표 [m]
+            estimate_xy (callable) — 마스터·슬레이브 순서의 거리 배열 [m]을 (x, y) [m]로 변환하는 함수
+            synchronizer (Synchronizer | None) — 시계 보정 구현
+            performance (Performance | None) — 시간 체크포인트 수집기
+            compare_prediction (bool) — 직전 Sync 오프셋으로 비교용 거리도 계산할지 여부
+        """
+        #[1]: 앵커 배치와 거리 보정값
+        self.master = config.master
+        self.slaves = config.slaves
+        self.roles  = (self.master, *self.slaves)
+        master_xy   = np.asarray(config.anchor_positions_m[self.master], dtype=np.float64)
+        self.tau    = {name: tof_cnt(master_xy, np.asarray(config.anchor_positions_m[name], dtype=np.float64))
+                       for name in self.roles}  # 마스터에서 각 앵커까지의 전파 시간 [count]
+        self.estimate_xy = estimate_xy
+        self.synchronizer = synchronizer if synchronizer is not None else WindowSynchronizer()
+        self.performance = performance
+        self.compare_prediction = compare_prediction
+        self.arrivals = {name: {} for name in self.roles} if performance is not None else None
+        self.tag_k = tag_k
+        self.delta = delta
+        self.lock  = threading.Lock()
+
+        #[2]: 마스터 TXTS와 슬레이브·태그의 Sync 시계 모델
+        self.tx     = deque(maxlen=512)                            # (마스터 송신 시각, Sync 번호)
+        self.uw     = defaultdict(unwrapper)
+        self.model  = {name: [] for name in self.slaves}           # (수신 시각, 수신 시각 - 송신 시각)
+        self.psync  = {name: deque(maxlen=400) for name in self.slaves}
+        self.uw_tag = unwrapper()                                  # 태그의 t1과 t4가 공유하는 카운터
+        self.tmodel = []
+        self.tsync  = deque(maxlen=400)
+
+        #[3]: 앵커별 Blink 수신 기록과 8비트 번호의 순환
+        self.tag   = {name: {} for name in self.roles}             # 확장 번호 → (수신 시각, 신호 세기)
+        self.order = {name: deque(maxlen=BUFLEN) for name in self.roles}
+        self.gc    = {name: 0 for name in self.roles}              # 번호가 순환할 때마다 256씩 조정
+        self.pseq  = {name: None for name in self.roles}
+
+        #[4]: 슬레이브와 마스터의 Blink 번호 정렬
+        self.shift = {name: None for name in self.slaves}          # 마스터 번호 = 슬레이브 번호 - shift
+        self.vote  = {name: defaultdict(int) for name in self.slaves}
+        self.miss  = {name: 0 for name in self.slaves}
+        #---[4-1]: 기존 태그 정렬 상태
+        self.tshift = None
+        self.tvote  = defaultdict(int)
+        self.tgc    = 0
+        self.tps    = None
+
+        #[5]: 같은 Blink의 앵커 수신, 지연 보고, 측위 결과
+        self.ready = defaultdict(set)  # 마스터 기준 Blink 번호 → 수신한 앵커 집합
+        self.rep   = {}                # 마스터 기준 Blink 번호 → 태그 송신 시각 t1
+        self.fixes = []
+        self.stat  = defaultdict(int)
+
+    def on_txts(self, seq, raw):
+        """
+        마스터 TXTS를 저장하고, 먼저 도착한 슬레이브의 Sync 수신 보고를 다시 확인한다.
+
+        입력
+            seq (int) — 8비트 Sync 번호
+            raw (int) — 마스터의 40비트 송신 시각 [count]
+        """
+        with self.lock:
+            self.tx.append((self.uw[self.master](raw), seq))
+            self.stat['txts'] += 1
+
+            for name in self.slaves:
+                if self.psync[name]:
+                    self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
+
+    def _update_sync_model(self, pending, model):
+        """TXTS와 수신 보고를 설정된 동기화 모듈에 전달한다."""
+        if self.performance is None:
+            return self.synchronizer.match(self.tx, pending, model)
+        started = time.monotonic_ns()
+        unmatched = self.synchronizer.match(self.tx, pending, model)
+        self.performance.observe('synchronization.match', started, time.monotonic_ns())
+        return unmatched
+
+    def on_lstn(self, name, raw, lstn, rsl, *, received_ns=None):
+        """
+        앵커의 Sync 수신 시각을 모델에 반영하거나, 태그 Blink를 수신 기록에 추가한다.
+
+        입력
+            name (str)       — 수신 앵커 이름
+            raw (int)        — 앵커의 40비트 수신 시각 [count]
+            lstn (list[int]) — 수신 프레임의 바이트 목록
+            rsl (float)      — 수신 신호 세기 [dBm]
+            received_ns (int | None) — 호스트에서 보고를 읽은 단조 시각 [ns]
+        """
+        with self.lock:
+            #[1]: Sync 수신 보고
+            rx_time = self.uw[name](raw)
+            mac     = lstn[I_MAC] | (lstn[I_MAC + 1] << 8)
+            seq     = lstn[I_SEQ]
+            if mac == SYNC_MAC:
+                if name == self.master:
+                    return
+                self.stat['sync'] += 1
+                self.psync[name].append((rx_time, seq))
+                self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
+                return
+
+            #[2]: 앵커별 Blink 번호 확장과 수신 시각 저장
+            self.stat['tag'] += 1
+            prev_seq = self.pseq[name]
+            if prev_seq is not None:
+                if seq < prev_seq - SEQ_WRAP // 2:
+                    self.gc[name] += SEQ_WRAP
+                elif seq > prev_seq + SEQ_WRAP // 2:
+                    self.gc[name] -= SEQ_WRAP
+            self.pseq[name] = seq
+            blink = self.gc[name] + seq
+
+            if len(self.order[name]) == self.order[name].maxlen:
+                self.tag[name].pop(self.order[name][0], None)
+                if self.arrivals is not None:
+                    self.arrivals[name].pop(self.order[name][0], None)
+            self.tag[name][blink] = (rx_time, rsl)
+            self.order[name].append(blink)
+            if self.arrivals is not None and received_ns is not None:
+                self.arrivals[name].setdefault(blink, received_ns)
+
+            #[3]: 마스터 기준 Blink 번호 정렬
+            if name == self.master:
+                master_blink = blink
+                self._on_report(blink, lstn)
+            else:
+                if self.shift[name] is None and not self._align(name, blink):
+                    return
+                master_blink = blink - self.shift[name]
+
+            #[4]: 같은 Blink를 받은 앵커 기록과 좌표 계산
+            self.ready[master_blink].add(name)
+            self._maybe_fix(master_blink)
+            if len(self.ready) > 6000:
+                for old_blink in sorted(self.ready)[:3000]:
+                    self.ready.pop(old_blink, None)
+
+    def _maybe_fix(self, g):
+        """
+        모든 앵커의 수신 기록과 태그 송신 시각이 모이면 좌표 계산을 시도한다.
+
+        입력
+            g (int) — 마스터 기준 Blink 확장 번호
+        """
+        if len(self.ready.get(g, ())) != len(self.roles) or g not in self.rep:
+            return
+        self._fix_one(g)
+        self.ready.pop(g, None)
+        self.rep.pop(g, None)
+
+    def _on_report(self, gb, lstn):
+        """
+        태그가 후속 Blink에 실어 보낸 직전 Blink 송신 시각(t1)과 Sync 수신 시각(t4)을 처리한다.
+
+        입력
+            gb (int)         — 현재 Blink의 마스터 기준 확장 번호
+            lstn (list[int]) — 태그 보고가 포함된 수신 프레임 바이트
+        """
+        #[1]: 같은 태그 카운터를 사용하는 t1, t4 복원
+        t1 = read_timestamp(lstn[I_T1:I_T1 + 5])
+        t4 = read_timestamp(lstn[I_T4:I_T4 + 5])
+        if t1 == 0 or t4 == 0:
+            self.stat['tag_nodata'] += 1
+            return
+        t1 = self.uw_tag(t1)
+        t4 = self.uw_tag(t4)
+
+        #[2]: 직전 Blink의 송신 시각 반영
+        prev_blink = gb - ((gb - lstn[I_PSEQ]) % SEQ_WRAP)
+        self.rep[prev_blink] = t1
+        self._maybe_fix(prev_blink)
+        if len(self.rep) > 800:
+            for old_blink in sorted(self.rep)[:400]:
+                self.rep.pop(old_blink, None)
+
+        #[3]: 태그의 Sync 수신 시각 반영
+        self.tsync.append((t4, lstn[I_SSEQ]))
+        self.tsync = self._update_sync_model(self.tsync, self.tmodel)
+
+    def _tpredict(self, r):
+        """
+        태그의 Sync 시각차(t4 - T)를 예측한다 [count].
+
+        입력
+            r (int) — 순환을 해제한 태그 시각 [count]
+        """
+        return self.synchronizer.predict(self.tmodel, r)
+
+    def _predict(self, name, r):
+        """
+        슬레이브와 마스터의 Sync 시각차를 예측한다 [count].
+
+        입력
+            name (str) — 슬레이브 이름
+            r (int)    — 순환을 해제한 슬레이브 시각 [count]
+        """
+        return self.synchronizer.predict(self.model[name], r)
+
+
+    def _align(self, n, g):
+        """
+        수신 시각이 가장 가까운 마스터 Blink를 찾아 번호 차이를 확정하면 True를 반환한다.
+
+        입력
+            n (str) — 슬레이브 이름
+            g (int) — 해당 슬레이브의 Blink 확장 번호
+        """
+        #[1]: 슬레이브 수신 시각 보정
+        rx_time, _ = self.tag[n][g]
+        offset = self._predict(n, rx_time)
+        if not np.isfinite(offset):
+            return False
+
+        #[2]: 앞뒤 8바퀴에서 같은 8비트 번호의 마스터 Blink 검색
+        best = None
+        for cycle in range(-8, 9):
+            hit = self.tag[self.master].get(g + cycle * SEQ_WRAP)
+            if hit is None:
+                continue
+            dt = (rx_time - offset) - hit[0] + self.tau[n]
+            if best is None or abs(dt) < abs(best[1]):
+                best = (cycle, dt)
+        if best is None:
+            return False
+
+        #[3]: 같은 번호 차이를 반복 관측하면 정렬 확정
+        shift = -best[0] * SEQ_WRAP
+        self.vote[n][shift] += 1
+        if self.vote[n][shift] < ALIGN_VOTE:
+            return False
+        self.shift[n] = shift
+        self.stat['align_' + n] = shift
+        return True
+
+    def _fix_one(self, gm):
+        """
+        같은 Blink의 마스터 기준거리와 슬레이브 시각차로 태그 좌표를 계산해 저장한다.
+
+        입력
+            gm (int) — 마스터 기준 Blink 확장 번호
+        """
+        prepare_started = time.monotonic_ns() if self.performance is not None else None
+        #[1]: 마스터 수신 시각과 태그 송신 시각
+        hit = self.tag[self.master].get(gm)
+        if hit is None:
+            return
+        master_rx, master_rsl = hit
+        t1 = self.rep.get(gm)
+        if t1 is None:
+            self.stat['no_t1'] += 1
+            return
+        tag_offset = self._tpredict(t1)
+        if not np.isfinite(tag_offset):
+            self.stat['no_tmodel'] += 1
+            return
+
+        #[2]: 왕복 측정량에서 태그 지연을 뺀 마스터 기준거리 [m]
+        tof1 = (master_rx - (t1 - tag_offset)) * CNT_M
+        d1   = (tof1 - self.tag_k) / 2.0
+        if not (0.05 < d1 < 60.0):
+            self.stat['bad_d1'] += 1
+            return
+
+        #[3]: 마스터 기준 슬레이브 수신 시각차 [count]
+        dts, rsls = [], [master_rsl]
+        for name in self.slaves:
+            hit = self.tag[name].get(gm + self.shift[name])
+            if hit is None:
+                self.stat['no_pair'] += 1
+                self.miss[name] += 1
+                #[3-1]: 연속 조회 실패 시 해당 슬레이브 재정렬
+                if self.miss[name] > REALIGN_AFTER:
+                    self.shift[name] = None
+                    self.vote[name].clear()
+                    self.miss[name] = 0
+                    self.stat['realign'] += 1
+                return
+            slave_rx, slave_rsl = hit
+            slave_offset = self._predict(name, slave_rx)
+            if not np.isfinite(slave_offset):
+                self.stat['no_model'] += 1
+                return
+            self.miss[name] = 0
+            dts.append((slave_rx - slave_offset) - master_rx + self.tau[name])
+            rsls.append(slave_rsl)
+
+        #[4]: 앵커별 거리로 좌표 계산 및 결과 저장
+        ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
+        solve_started = time.monotonic_ns() if self.performance is not None else None
+        point  = self.estimate_xy(ranges)
+        if self.performance is not None:
+            self.measure_fix(gm, prepare_started, solve_started, time.monotonic_ns())
+        fix = (time.time(), gm & 0xFF, point[0], point[1], d1, dts, rsls)
+        comparison = self._comparison_ranges(gm, master_rx, t1) if self.compare_prediction else None
+        self.fixes.append((fix, comparison))
+        self.stat['fix'] += 1
+
+    def _comparison_ranges(self, blink: int, master_rx: int, t1: int) -> np.ndarray | None:
+        """같은 Blink에서 직전 실측 오프셋만 사용한 앵커별 거리 [m]를 구한다."""
+        #[1]: 태그 송신 시각에 가장 가까운 이전 Sync로 마스터 거리 계산
+        tag_offset = latest_sync_offset(self.tmodel, t1)
+        if tag_offset is None:
+            return None
+        d1 = ((master_rx - (t1 - tag_offset)) * CNT_M - self.tag_k) / 2.0
+        if not 0.05 < d1 < 60.0:
+            return None
+
+        #[2]: 같은 Blink의 슬레이브 거리차 계산
+        ranges = [d1]
+        for name in self.slaves:
+            rx_time, _ = self.tag[name][blink + self.shift[name]]
+            offset = latest_sync_offset(self.model[name], rx_time)
+            if offset is None:
+                return None
+            dt = (rx_time - offset) - master_rx + self.tau[name]
+            ranges.append(d1 + dt * CNT_M + self.delta)
+        return np.asarray(ranges)
+
+    def measure_fix(self, blink, prepare_started, solve_started, finished):
+        """해당 Blink의 거리 준비, 좌표 계산과 첫 수신부터의 지연 [ns]을 기록한다."""
+        self.performance.checkpoint('first_fix', finished)
+        self.performance.observe('positioning.prepare', prepare_started, solve_started)
+        self.performance.observe('positioning.solve', solve_started, finished)
+        arrivals = [self.arrivals[name].get(blink - (self.shift[name] if name != self.master else 0))
+                    for name in self.roles]
+        if all(stamp is not None for stamp in arrivals):
+            self.performance.observe('blink.first_receive_to_fix', min(arrivals), finished)
+
+    def drain(self, *, with_comparison: bool = False):
+        """
+        완료된 측위 결과를 모두 꺼낸다.
+
+        각 결과는 (호스트 시각 [s], 8비트 Blink 번호, x [m], y [m], 기준거리 [m],
+        슬레이브 시각차 [count], 앵커별 신호 세기 [dBm]) 순서다.
+        with_comparison이 참이면 각 결과와 직전 Sync 기준 거리 배열을 쌍으로 반환한다.
+        """
+        with self.lock:
+            out, self.fixes = self.fixes, []
+        return out if with_comparison else [fix for fix, _ in out]

@@ -7,6 +7,7 @@ __pycache__/
 
 !README.md
 !.gitignore
+!/.gitattributes
 !/scan_update_modules.py
 !/run.config
 
@@ -18,6 +19,9 @@ __pycache__/
 !/data/calib/**
 !/data/id/
 !/data/id/**
+!/data/logs/
+/data/logs/*
+!/data/logs/.gitkeep
 
 !docs
 !docs/*.png
@@ -28,12 +32,15 @@ __pycache__/
 
 !host/*.py
 !host/analysis/*.py
+!host/classes/*.py
+!host/classes/viewer.html
 !host/common/*.py
+!host/stages/*.py
 
 !tests/run_tests.sh
 !tests/run_tests.bat
 !tests/run_tests.py
-!tests/usb_bandwidth.py
+!tests/hardware/usb_bandwidth.py
 !tests/firmware/.gitkeep
 !tests/firmware/*.py
 !tests/host/.gitkeep

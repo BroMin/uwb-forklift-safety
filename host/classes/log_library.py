@@ -1,0 +1,385 @@
+"""기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·IMU·CIR을 복원한다."""
+
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
+import csv
+import math
+from operator import itemgetter
+import os
+from pathlib import Path
+import re
+from threading import Lock
+
+from ..common.binlog import fix_fields, read_header, read_records, sensor_fields
+from .web_viewer import CIR_ROLES, IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, sensor_log_record
+
+
+def matching_sensor_log(csv_path):
+    """좌표 CSV와 같은 실행에서 만든 센서 JSONL의 경로를 반환한다.
+
+    입력
+        csv_path (Path | None) — fix_<실행 시각>.csv 경로
+    """
+    if csv_path is not None and csv_path.name.startswith('fix_') and csv_path.suffix == '.csv':
+        return csv_path.with_name(f'sensor_{csv_path.stem[4:]}.jsonl')
+    return None
+
+
+class LogPlayback:
+    """기록 시각으로 좌표와 센서 표본을 찾아 웹 재생 화면에 전달한다."""
+
+    def __init__(self, path, trail=400):
+        """바이너리 로그 또는 기존 실행의 파일을 읽고 시각순 탐색 인덱스를 만든다.
+
+        입력
+            path (Path | str) — 바이너리 로그 또는 기존 좌표 CSV·센서 JSONL
+            trail (int)       — 지도에 남길 최근 좌표 개수
+        """
+        #[1]: 선택한 실행의 파일 확인
+        path = Path(path).expanduser()
+        if path.is_symlink() or not path.is_file():
+            raise FileNotFoundError(f'로그 파일을 찾을 수 없습니다: {path}')
+        self.binary = path.suffix.lower() == '.binlog'
+        fix_path = sensor_path = None
+        if self.binary:
+            sensor_path = path
+        elif path.suffix == '.csv':
+            fix_path = path
+            sensor_path = matching_sensor_log(path)
+        elif path.suffix == '.jsonl' and path.name.startswith('sensor_'):
+            sensor_path = path
+            fix_path = path.with_name(f'fix_{path.stem[7:]}.csv')
+        else:
+            raise ValueError('바이너리 로그, 좌표 CSV 또는 센서 JSONL을 선택하세요.')
+
+        self.filename = path.name
+        self.point_limit = max(400, trail)
+        self.sensor_path = sensor_path
+        self.points = []
+        self.bad_times = []
+        self.comparison = []
+        self.comparison_bad_times = []
+        self.imu = []
+        self.cir = {name: [] for name in CIR_ROLES}
+        self.config = None
+
+        #[2]: 좌표·IMU는 표본을, CIR은 파일 안의 줄 위치를 저장
+        if self.binary:
+            self.start_time, self.end_time = self._index_binary(path)
+            self.duration = self.end_time - self.start_time
+            return
+        if fix_path is not None and not fix_path.is_symlink() and fix_path.is_file():
+            self.filename = fix_path.name
+            self._read_fixes(fix_path)
+        if sensor_path is not None and not sensor_path.is_symlink() and sensor_path.is_file():
+            self._index_sensors(sensor_path)
+
+        #[3]: 첫 보고와 마지막 보고로 전체 재생 시간 결정
+        bounds = []
+        if self.points:
+            bounds.extend((self.points[0][0], self.points[-1][0]))
+        if self.bad_times:
+            bounds.extend((self.bad_times[0], self.bad_times[-1]))
+        if self.imu:
+            bounds.extend((self.imu[0]['wall_s'], self.imu[-1]['wall_s']))
+        for records in self.cir.values():
+            if records:
+                bounds.extend((records[0][0], records[-1][0]))
+        self.start_time = min(bounds, default=0.0)
+        self.end_time   = max(bounds, default=0.0)
+        self.duration   = self.end_time - self.start_time
+
+    def _index_binary(self, path: Path):
+        """바이너리 로그에서 배치와 시간 범위를 읽고 좌표·센서 탐색 위치를 만든다."""
+        start = end = None
+        with path.open('rb') as stream:
+            self.config = read_header(stream)
+            for offset, record in read_records(stream, kinds={'fix', 'imu'}):
+                if start is None:
+                    start = end = record.wall
+                end = max(end, record.wall)
+                if record.kind == 'fix':
+                    row = fix_fields(record, self.config)
+                    rsls = [row[f'rsl_{anchor}'] for anchor in (self.config.master, *self.config.slaves)]
+                    self._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
+                    if 'x_no_prediction' in row:
+                        self._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
+                                      row['d1_no_prediction'], rsls, comparison=True)
+                elif record.kind == 'imu':
+                    self.imu.append(sensor_fields(record))
+                elif record.kind == 'cir':
+                    self.cir[record.anchor].append((record.wall, offset))
+        self.points.sort(key=itemgetter(0))
+        self.bad_times.sort()
+        self.comparison.sort(key=itemgetter(0))
+        self.comparison_bad_times.sort()
+        self.imu.sort(key=itemgetter('wall_s'))
+        for records in self.cir.values():
+            records.sort(key=itemgetter(0))
+        return start if start is not None else 0.0, end if end is not None else 0.0
+
+    def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
+        """공통 지도 범위와 신호 세기 표시 규칙을 적용해 좌표를 보관한다."""
+        if not math.isfinite(wall):
+            return
+        if not (abs(x) < LIMIT_M and abs(y) < LIMIT_M):
+            (self.comparison_bad_times if comparison else self.bad_times).append(wall)
+            return
+        if d1 is not None and not math.isfinite(d1):
+            d1 = None
+        rsl = min((value for value in rsls if math.isfinite(value)), default=None)
+        (self.comparison if comparison else self.points).append((wall, x, y, d1, rsl))
+
+    def _read_fixes(self, path):
+        """CSV에서 유효한 좌표와 표시 범위를 벗어난 시각을 읽는다.
+
+        입력
+            path (Path) — 좌표 CSV 경로
+        """
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            rows = csv.DictReader(stream)
+            if not rows.fieldnames:
+                return
+            if not {'wall', 'x', 'y'}.issubset(rows.fieldnames):
+                raise ValueError(f'{path.name}에 wall, x, y 열이 필요합니다.')
+            rsl_fields = [name for name in rows.fieldnames if name.startswith('rsl_')]
+            for row in rows:
+                try:
+                    wall = float(row['wall'])
+                    x, y = float(row['x']), float(row['y'])
+                    d1   = float(row['d1']) if row.get('d1') else None
+                    rsls = [float(row[name]) for name in rsl_fields if row.get(name)]
+                except (ValueError, TypeError):
+                    continue
+                self._add_fix(wall, x, y, d1, rsls)
+        self.points.sort(key=itemgetter(0))
+        self.bad_times.sort()
+
+    def _index_sensors(self, path):
+        """IMU 표본과 앵커별 CIR의 파일 오프셋을 기록 시각순으로 정렬한다.
+
+        입력
+            path (Path) — 좌표 CSV와 같은 실행의 센서 JSONL 경로
+        """
+        with path.open('rb') as stream:
+            offset = 0
+            for line in stream:
+                parsed = sensor_log_record(line)
+                if parsed is not None:
+                    kind, anchor, sample = parsed
+                    if kind == 'imu':
+                        self.imu.append(sample)
+                    else:
+                        self.cir[anchor].append((sample['wall_s'], offset))
+                offset += len(line)
+        self.imu.sort(key=itemgetter('wall_s'))
+        for records in self.cir.values():
+            records.sort(key=itemgetter(0))
+
+    def snapshot(self, seconds, *, include_comparison: bool = False):
+        """지정한 재생 시각까지의 궤적, 최근 가속도, 앵커별 마지막 CIR을 반환한다.
+
+        입력
+            seconds (float) — 첫 보고로부터의 경과 시간 [s]
+            include_comparison (bool) — 예측 미적용 좌표도 포함할지 여부
+        """
+        #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
+        if not math.isfinite(seconds):
+            raise ValueError('재생 시각은 유한한 수여야 합니다.')
+        wall = min(self.end_time, self.start_time + max(0.0, seconds))
+        if seconds >= self.duration:
+            wall = self.end_time
+        n_points  = bisect_right(self.points, wall, key=itemgetter(0))
+        imu_end   = bisect_right(self.imu, wall, key=itemgetter('wall_s'))
+        imu_begin = bisect_left(self.imu, wall - IMU_WINDOW_S, hi=imu_end, key=itemgetter('wall_s'))
+
+        #[2]: 각 앵커의 마지막 CIR 한 줄만 파일에서 복원
+        latest = {}
+        offsets = []
+        for anchor, records in self.cir.items():
+            end = bisect_right(records, wall, key=itemgetter(0))
+            if end:
+                offsets.append((anchor, *records[end - 1]))
+        if offsets and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
+            with self.sensor_path.open('rb') as stream:
+                for anchor, stamp, offset in offsets:
+                    stream.seek(offset)
+                    if self.binary:
+                        entry = next(read_records(stream), None)
+                        if entry and (entry[1].kind, entry[1].anchor, entry[1].wall) == ('cir', anchor, stamp):
+                            latest[anchor] = sensor_fields(entry[1])
+                        continue
+                    parsed = sensor_log_record(stream.readline())
+                    if parsed is not None and parsed[:2] == ('cir', anchor) and parsed[2]['wall_s'] == stamp:
+                        latest[anchor] = parsed[2]
+
+        state = {
+            'file':        self.filename,
+            'server_time': wall,
+            'duration':    self.duration,
+            'pts':         self.points[max(0, n_points - self.point_limit):n_points],
+            'rows':        n_points,
+            'bad':         bisect_right(self.bad_times, wall),
+            'imu':         self.imu[max(imu_begin, imu_end - IMU_MAX_POINTS):imu_end],
+            'latest_imu':  self.imu[imu_end - 1] if imu_end else None,
+            'cir':         latest,
+        }
+        if include_comparison:
+            end = bisect_right(self.comparison, wall, key=itemgetter(0))
+            state.update(comparison=self.comparison[max(0, end - self.point_limit):end],
+                         comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
+        return state
+
+
+class LogLibrary:
+    """기록 폴더 바로 아래의 좌표·센서·원시 파일을 실행별로 묶는다."""
+
+    def __init__(self, directory, trail=400, selected_path=None):
+        """기록 폴더와 재생할 때 유지할 좌표 개수를 설정한다.
+
+        입력
+            directory (Path | str)          — 스캔할 기록 폴더
+            trail (int)                     — 지도에 표시할 최근 좌표 개수
+            selected_path (Path | str | None) — 직접 지정한 CSV도 목록에 포함
+        """
+        self.directory = Path(directory).expanduser().resolve()
+        self.trail = trail
+        self.selected_name = None
+        if selected_path is not None:
+            path = Path(selected_path).expanduser()
+            if path.parent == Path('.'):
+                path = self.directory / path
+            if path.parent.resolve() != self.directory:
+                raise ValueError('선택한 파일이 기록 폴더 밖에 있습니다.')
+            self.selected_name = path.name
+        self._cache = OrderedDict()
+        self._lock  = Lock()
+
+    def _identify(self, name):
+        """파일명에서 실행 ID와 파일 종류를 찾는다.
+
+        입력
+            name (str) — 디렉토리 경로가 없는 파일명
+        """
+        if Path(name).suffix.lower() == '.binlog':
+            return name, '바이너리'
+        for prefix, suffix, kind in (('fix_', '.csv', '좌표'), ('sensor_', '.jsonl', '센서'), ('uwb_', '.txt', '원시')):
+            if name.startswith(prefix) and name.endswith(suffix):
+                session = name[len(prefix):-len(suffix)]
+                if session:
+                    return f'fix_{session}.csv', kind
+        if name == self.selected_name and name.endswith('.csv'):
+            return name, '좌표'
+        return None
+
+    def _scan(self):
+        """현재 폴더에서 확인한 일반 파일의 경로와 수정 시각·크기를 실행별로 수집한다."""
+        sessions = {}
+        if not self.directory.is_dir():
+            return sessions
+        for path in self.directory.iterdir():
+            entry = self._identify(path.name)
+            if entry is None or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            key, kind = entry
+            sessions.setdefault(key, {})[kind] = (path, info.st_mtime_ns, info.st_size)
+        return sessions
+
+    def id_for(self, path):
+        """직접 고른 파일의 실행 ID를 반환한다.
+
+        입력
+            path (Path | str) — 선택한 로그 파일 경로
+        """
+        path = Path(path).expanduser()
+        if path.parent == Path('.'):
+            path = self.directory / path
+        if path.parent.resolve() != self.directory or path.is_symlink() or not path.is_file():
+            raise FileNotFoundError(f'기록 폴더에서 파일을 찾을 수 없습니다: {path}')
+        entry = self._identify(path.name)
+        if entry is None:
+            raise ValueError(f'지원하지 않는 기록 파일입니다: {path.name}')
+        return entry[0]
+
+    def list_recordings(self):
+        """실행 ID, 표시 이름, 파일 종류와 재생 가능 여부를 최근 수정 순으로 반환한다."""
+        sessions = self._scan()
+        newest = sorted(sessions, key=lambda key: (max(row[1] for row in sessions[key].values()), key), reverse=True)
+        return [
+            {'id': key, 'label': self._label(key),
+             'files': [kind for kind in ('바이너리', '좌표', '센서', '원시') if kind in sessions[key]],
+             'playable': any(kind in sessions[key] for kind in ('바이너리', '좌표', '센서'))}
+            for key in newest
+        ]
+
+    @staticmethod
+    def _label(key):
+        """실행 ID(str)에 기록된 날짜와 시각을 드롭다운에 표시할 형식으로 바꾼다."""
+        session = key[4:-4] if key.startswith('fix_') else key
+        if key.startswith('uwb_') and key.endswith('.binlog'):
+            session = Path(key).stem[4:]
+        match = re.fullmatch(r'(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{6}))?(_\d+)?', session)
+        if not match:
+            return session
+        year, month, day, hour, minute, second, micros, suffix = match.groups()
+        fraction = f'.{micros}' if micros else ''
+        return f'{year}-{month}-{day} {hour}:{minute}:{second}{fraction}{suffix or ""}'
+
+    @staticmethod
+    def _validate_key(key):
+        """목록 항목을 가리키는 단일 파일명(str)인지 검사한다."""
+        if not isinstance(key, str) or not key or Path(key).name != key or '/' in key or '\\' in key:
+            raise ValueError('잘못된 기록 ID입니다.')
+
+    def open_raw(self, key):
+        """선택한 실행 ID(str)에 등록된 원시 로그를 바이너리 읽기용으로 연다."""
+        self._validate_key(key)
+        entry = self._scan().get(key, {}).get('원시')
+        if entry is None:
+            raise FileNotFoundError('선택한 실행에 원시 로그가 없습니다.')
+        path = entry[0]
+        stream = path.open('rb')
+        try:
+            if not os.path.samestat(path.lstat(), os.fstat(stream.fileno())):
+                raise FileNotFoundError('원시 로그 파일이 변경됐습니다.')
+        except OSError:
+            stream.close()
+            raise
+        return stream
+
+    def load(self, key, *, refresh=False):
+        """선택한 실행의 재생 인덱스를 연다. 캐시에는 최근 실행 4개를 보관한다.
+
+        입력
+            key (str)      — 목록이 반환한 실행 ID
+            refresh (bool) — 파일을 새로 선택했을 때 수정 시각과 크기 재확인
+        """
+        #[1]: 재생 중인 요청은 기존 인덱스 사용
+        self._validate_key(key)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached and not refresh:
+                self._cache.move_to_end(key)
+                return cached[1]
+
+        #[2]: 현재 스캔으로 확인한 파일에서만 좌표·센서 인덱스 생성
+        session = self._scan().get(key)
+        if not session:
+            raise FileNotFoundError('선택한 기록을 찾을 수 없습니다.')
+        data = [session[kind] for kind in ('바이너리', '좌표', '센서') if kind in session]
+        if not data:
+            raise ValueError('원시 로그만 있는 실행은 좌표·센서 재생을 지원하지 않습니다.')
+        stamp = tuple(data)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        playback = LogPlayback(data[0][0], trail=self.trail)
+        with self._lock:
+            self._cache[key] = (stamp, playback)
+            self._cache.move_to_end(key)
+            if len(self._cache) > 4:
+                self._cache.popitem(last=False)
+        return playback

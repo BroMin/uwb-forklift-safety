@@ -40,18 +40,18 @@ from ..common.positioning import solve_xy as solve_ranges_xy, tof_cnt
 from ..common.config import load_run_config
 from ..common.protocol import unwrapper
 
-# 앵커 배치와 보고 형식
+#[1]: 앵커 배치와 보고 형식
 
 CONFIG = load_run_config()
 ANCHORS = CONFIG.anchor_positions_m
 MASTER = CONFIG.master
 SLAVES = CONFIG.slaves
 
-# ⚠️ 안테나 지연 상수 (m). 삼각부등식으로 −64.8 ~ −19.9 cm 범위 확인됨.
+#[2]: ⚠️ 안테나 지연 상수 (m). 삼각부등식으로 −64.8 ~ −19.9 cm 범위 확인됨.
 #    참값 역산치 −29.6 cm 를 사용하나 여전히 미검증.
 DELTA = -0.296
 
-# 태그 안테나 지연 (m). 방식 B 의 왕복 측정에 들어간다.
+#[3]: 태그 안테나 지연 (m). 방식 B 의 왕복 측정에 들어간다.
 #    A 지점 역산 −46.4 cm. 두 지점 검증 미완료.
 K_TAG = -0.464
 
@@ -65,7 +65,7 @@ TXTS_RE = re.compile(
 )
 
 
-# 패킷 번호 확장과 같은 번호의 시각 보고 짝짓기
+#[4]: 패킷 번호 확장과 같은 번호의 시각 보고 짝짓기
 
 
 def unwrap_seq(lst):
@@ -110,7 +110,7 @@ def match_by_seq(spine, other, look=12):
     return out
 
 
-# 앵커 이름이 붙은 원시 로그 읽기
+#[5]: 앵커 이름이 붙은 원시 로그 읽기
 
 
 def parse(path):
@@ -168,24 +168,26 @@ def parse(path):
     return tx, sync, tag
 
 
-# 마스터를 기준으로 슬레이브 시계 보정
+#[6]: 마스터를 기준으로 슬레이브 시계 보정
 
 
 class ClockModel:
     """offset_i(R_i) 를 인과적 구간 선형으로 유지."""
 
     def __init__(self, rx, off, win=10):
+        """rx (수신 시각 배열)와 off (오프셋 배열)를 정렬한다. win은 회귀 창 크기다."""
         o = np.argsort(rx)
         self.rx = np.asarray(rx, dtype=np.float64)[o]
         self.off = np.asarray(off, dtype=np.float64)[o]
         self.win = win
 
     def predict(self, r):
+        """r (UWB 시각 [count])에서 이 앵커의 시계 오프셋을 반환한다."""
         k = np.searchsorted(self.rx, r)
         a = max(0, k - self.win)
         if k - a < 3:
             return np.nan
-        # 카운트값이 1e12 규모라 중심화하지 않으면 소거오차가 커진다
+        #[1]: 카운트값이 1e12 규모라 중심화하지 않으면 소거오차가 커진다
         x0 = self.rx[a]
         x = self.rx[a:k] - x0
         y0 = self.off[a]
@@ -203,10 +205,12 @@ class ZeroModel:
     """마스터 자신의 시계 — 보정 불필요."""
 
     def predict(self, r):
+        """r (UWB 시각 [count])에서 이 앵커의 시계 오프셋을 반환한다."""
         return 0.0
 
 
 def build_models(tx, sync, win):
+    """tx·sync의 (시각 [count], 번호) 보고를 맞춰 앵커별 회귀 모델과 품질을 구한다. win은 회귀 표본 수다."""
     models = {MASTER: ZeroModel()}
     quality = {}
     for name, lst in sync.items():
@@ -218,7 +222,7 @@ def build_models(tx, sync, win):
         t = np.array([p[1] for p in pairs], dtype=np.float64)
         models[name] = ClockModel(r, r - t, win)
 
-        # 품질: 실제 사용하는 슬라이딩 창 예측의 잔차
+        #[1]: 품질: 실제 사용하는 슬라이딩 창 예측의 잔차
         off = r - t
         res = []
         for k in range(win, len(off)):
@@ -233,7 +237,7 @@ def build_models(tx, sync, win):
     return models, quality
 
 
-# 거리차와 지정한 기준거리로 좌표 계산
+#[7]: 거리차와 지정한 기준거리로 좌표 계산
 
 
 def solve_xy(names, ranges):
@@ -242,6 +246,7 @@ def solve_xy(names, ranges):
 
 
 def locate(tag_rx, models, r_master, verbose=True):
+    """tag_rx의 앵커별 Blink와 models의 시계 보정으로 좌표를 구한다. r_master는 기준거리 [m]다."""
     names = [MASTER] + [n for n in SLAVES if n in tag_rx and n in models]
     if MASTER not in tag_rx:
         print(f'마스터 {MASTER} 의 태그 수신 없음')
@@ -255,6 +260,7 @@ def locate(tag_rx, models, r_master, verbose=True):
     g0 = G[MASTER]
 
     def dts(n, shift):
+        """n (앵커 이름)의 번호에 shift (정수)를 적용해 동기 보정한 거리차를 구한다."""
         out = []
         for g, r1 in g0.items():
             ri = G[n].get(g + shift)
@@ -265,7 +271,7 @@ def locate(tag_rx, models, r_master, verbose=True):
                 out.append((g, (ri - off) - r1 + tau[n]))
         return out
 
-    # 앵커 간 바퀴 어긋남(256의 배수)을 동기 모델 기준으로 자동 보정
+    #[1]: 앵커 간 바퀴 어긋남(256의 배수)을 동기 모델 기준으로 자동 보정
     shift = {}
     for n in names[1:]:
         d = dts(n, 0)
@@ -273,7 +279,7 @@ def locate(tag_rx, models, r_master, verbose=True):
             print(f'  [{n}] 짝 부족')
             return None, None
         med = np.median([x[1] for x in d])
-        # 태그 송신 주기(카운트) 추정
+        #[1]: 태그 송신 주기(카운트) 추정
         gs = sorted(g0)
         per = (g0[gs[-1]] - g0[gs[0]]) / (gs[-1] - gs[0])
         c = int(round(med / (float(SEQ_WRAP) * per)))
@@ -297,10 +303,11 @@ def locate(tag_rx, models, r_master, verbose=True):
     return np.array(ts), np.array(pts)
 
 
-# 명령행 실행
+#[8]: 명령행 실행
 
 
 def main():
+    """배치 분석 옵션을 읽고 동기 품질 또는 태그 좌표를 출력한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument('log')
     ap.add_argument('--range', type=float, default=None,

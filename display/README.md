@@ -122,7 +122,7 @@ Y_EDGE = [0, 16, 32]
 ```bash
 cd ~/uwb-forklift-safety
 source ~/venvs/blinka_venv/bin/activate
-python display/tests/01_six_zone.py
+python tests/run_tests.py 5
 ```
 
 ### 02_random_zone.py — 랜덤 색상 테스트
@@ -138,12 +138,12 @@ python display/tests/01_six_zone.py
 ```bash
 cd ~/uwb-forklift-safety
 source ~/venvs/blinka_venv/bin/activate
-python display/tests/02_random_zone.py
+python tests/run_tests.py 6
 ```
 
 두 테스트는 동시에 실행하지 않습니다.
 
-종료는 `Ctrl+C`를 사용하며, 종료 시 전체 LED를 OFF 처리합니다.
+각 테스트는 10초 후 전체 LED를 끕니다. 중간에 끝내려면 `Ctrl+C`를 누릅니다.
 
 ## 6. 현재 구현 상태 및 알려진 문제
 

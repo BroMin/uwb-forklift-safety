@@ -47,13 +47,7 @@ from ..common.positioning import fit_predict
 from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 from .position import MASTER
 
-# 로그 정규식
-#
-# 예:
-# [RX1] TXTS: 17 0x60F6725A15
-#
-# [RX1] JS....{"LSTN":[...],"TS40":"0x..."}
-
+#[1]: 앵커 이름을 포함한 TXTS·LSTN 보고 형식
 TXR = re.compile(
     r"\[(RX\d)\]\s+TXTS:\s+"
     r"([0-9A-Fa-f]{2})\s+"
@@ -68,23 +62,24 @@ LSR = re.compile(
     r'"TS40":"0x([0-9A-Fa-f]+)"'
 )
 
-# 로그에서 ToF1 시계열 추출
-
 def tof_series(path):
     """
     패킷마다의 ToF1 (m) 배열을 돌려준다.
 
-    반환:
-        t       : ToF1 배열 (m)
-        w       : 시간 배열 (s)
-        n_drop  : 시계 불연속으로 제거된 개수
-        n_rep   : TWR 보고 패킷 수
+    입력
+        path (str | Path) — 앵커별 원시 로그 경로
+
+    반환
+        t (ndarray)  — ToF1 [m]
+        w (ndarray)  — 경과 시간 [s]
+        n_drop (int) — 시계 불연속으로 제외한 표본 수
+        n_rep (int)  — TWR 보고 패킷 수
     """
 
-    # RX별 local timestamp unwrap
+    #[1]: RX별 local timestamp unwrap
     uw = defaultdict(unwrapper)
 
-    # 태그 timestamp unwrap
+    #[2]: 태그 timestamp unwrap
     uw_tag = unwrapper()
 
     txr = []
@@ -92,7 +87,7 @@ def tof_series(path):
     rpr = []
 
     seen = set()
-    # 로그 읽기
+    #[3]: 로그 읽기
 
     try:
         f = open(path, errors="ignore")
@@ -105,7 +100,7 @@ def tof_series(path):
     with f:
 
         for line in f:
-            # TXTS
+            #[1]: TXTS
 
             m = TXR.search(line)
 
@@ -123,7 +118,7 @@ def tof_series(path):
                     )
 
                 continue
-            # LSTN
+            #[2]: LSTN
 
             m = LSR.search(line)
 
@@ -131,7 +126,7 @@ def tof_series(path):
                 continue
 
             name = m.group(1)
-            # LSTN byte 배열
+            #[3]: LSTN byte 배열
 
             try:
 
@@ -142,7 +137,7 @@ def tof_series(path):
 
             except ValueError:
                 continue
-            # RX timestamp
+            #[4]: RX timestamp
 
             ts = uw[name](
                 int(m.group(3), 16)
@@ -150,7 +145,7 @@ def tof_series(path):
 
             if len(a) < 11:
                 continue
-            # SYNC packet 제거
+            #[5]: SYNC packet 제거
             # MASTER가 아닌 RX도 제거
 
             if (
@@ -158,11 +153,11 @@ def tof_series(path):
                 or name != MASTER
             ):
                 continue
-            # TWR 관련 필드가 없는 패킷 제거
+            #[6]: TWR 관련 필드가 없는 패킷 제거
 
             if len(a) < 21:
                 continue
-            # Blink sequence
+            #[7]: Blink sequence
 
             blr.append(
                 (
@@ -170,7 +165,7 @@ def tof_series(path):
                     a[I_SEQ]
                 )
             )
-            # T1 / T4
+            #[8]: T1 / T4
 
             t1 = read_timestamp(
                 a[I_T1:I_T1 + 5]
@@ -179,7 +174,7 @@ def tof_series(path):
             t4 = read_timestamp(
                 a[I_T4:I_T4 + 5]
             )
-            # 잘못된 TWR / 중복 패킷 제거
+            #[9]: 잘못된 TWR / 중복 패킷 제거
 
             if (
                 t1 == 0
@@ -206,11 +201,11 @@ def tof_series(path):
                     a[I_PSEQ]
                 )
             )
-    # 기본 데이터 확인
+    #[4]: 기본 데이터 확인
 
     if not txr or not blr:
         return None
-# 마스터 TXTS 번호의 순환 해제
+#[1]: 마스터 TXTS 번호의 순환 해제
 
     g_tx = unwrap_packet_sequence(
         [
@@ -223,7 +218,7 @@ def tof_series(path):
         g: t
         for g, (t, _) in zip(g_tx, txr)
     }
-    # BLINK sequence unwrap
+    #[5]: BLINK sequence unwrap
 
     g_bl = unwrap_packet_sequence(
         [
@@ -236,7 +231,7 @@ def tof_series(path):
         g: t
         for g, (t, _) in zip(g_bl, blr)
     }
-    # Tag SSEQ unwrap
+    #[6]: Tag SSEQ unwrap
 
     ss = [
         r[1]
@@ -248,7 +243,7 @@ def tof_series(path):
         return None
 
     g_ss = unwrap_packet_sequence(ss)
-    # 각 TWR report 구성
+    #[7]: 각 TWR report 구성
 
     rep = []
     k = 0
@@ -269,9 +264,9 @@ def tof_series(path):
         )
 
         k += 1
-    # 태그 시계 모델
+    #[8]: 태그 시계 모델
     #
-    # T4 - Master TX
+    #[9]: T4 - Master TX
     # 를 이용하여 태그 시계 offset을 추정
 
     best = None
@@ -310,7 +305,7 @@ def tof_series(path):
             float
         )
 
-        # 태그 clock drift
+        #[1]: 태그 clock drift
         b = np.polyfit(
             x,
             y,
@@ -333,7 +328,7 @@ def tof_series(path):
 
     if best is None:
         return None
-    # 가장 연속적인 구간 선택
+    #[10]: 가장 연속적인 구간 선택
 
     pts = sorted(
         best[1]
@@ -400,7 +395,7 @@ def tof_series(path):
         p[1]
         for p in pts
     ]
-    # ToF 계산
+    #[11]: ToF 계산
 
     tofs = []
     when = []
@@ -413,7 +408,7 @@ def tof_series(path):
         pseq
     ) in rep:
 
-        # BLINK sequence와 PSEQ를 맞춘다.
+        #[2]: BLINK sequence와 PSEQ를 맞춘다.
         gp = (
             gb
             - ((gb - pseq) % SEQ_WRAP)
@@ -431,7 +426,7 @@ def tof_series(path):
         ):
             continue
 
-        # t1까지의 최근 표본만 사용
+        #[3]: t1까지의 최근 표본만 사용
         kk = np.searchsorted(
             mt,
             t1
@@ -445,7 +440,7 @@ def tof_series(path):
         if kk - a0 < 3:
             continue
 
-        # 태그 clock offset
+        #[4]: 태그 clock offset
         off = fit_predict(
             mt[a0:kk],
             mo[a0:kk],
@@ -454,7 +449,7 @@ def tof_series(path):
         )
 
         if np.isfinite(off):
-            # ToF1
+            #[10]: ToF1
             tof = (
                 S1
                 - (t1 - off)
@@ -462,9 +457,9 @@ def tof_series(path):
 
             tofs.append(tof)
 
-            # 마스터 시계 기준 시간
+            #[11]: 마스터 시계 기준 시간
             when.append(S1)
-    # 최소 샘플 수
+    #[12]: 최소 샘플 수
 
     if len(tofs) < 20:
         return None
@@ -481,7 +476,7 @@ def tof_series(path):
         )
         - min(when)
     ) * U
-    # MAD 기반 outlier 제거
+    #[13]: MAD 기반 outlier 제거
 
     med = np.median(t)
 
@@ -505,7 +500,7 @@ def tof_series(path):
 
     else:
 
-        # 모든 값이 동일한 경우
+        #[5]: 모든 값이 동일한 경우
         keep = np.ones(
             len(t),
             dtype=bool
@@ -517,10 +512,11 @@ def tof_series(path):
         n_drop,
         len(rep)
     )
-# 텍스트 히스토그램
+#[5]: 텍스트 히스토그램
 
 def hist(v, lo, hi, w=52):
 
+    """v (표본 배열)를 lo~hi 범위, 너비 w (문자 수)의 텍스트 히스토그램으로 출력한다."""
     e = np.linspace(
         lo,
         hi,
@@ -550,10 +546,8 @@ def hist(v, lo, hi, w=52):
             f"  {c[i]:>5}  "
             f"{bar}"
         )
-# main
-
 def main():
-
+    """원시 로그의 왕복 측정값을 계산해 산포와 참값 비교 결과를 출력한다."""
     ap = argparse.ArgumentParser()
 
     ap.add_argument(
@@ -576,10 +570,10 @@ def main():
     args = ap.parse_args()
 
     rows = []
-    # 각 로그 분석
+    #[1]: 각 로그 분석
 
     for sp in args.specs:
-        # 파일명:참값거리
+        #[1]: 파일명:참값거리
 
         if ":" in os.path.splitdrive(sp)[1]:
 
@@ -600,7 +594,7 @@ def main():
 
             path = sp
             true = None
-        # ToF 추출
+        #[2]: ToF 추출
 
         r = tof_series(path)
 
@@ -648,7 +642,7 @@ def main():
             f"   산포 "
             f"{t.std() * 100:.2f} cm"
         )
-        # --k가 있으면 거리로 변환
+        #[3]: --k가 있으면 거리로 변환
 
         if args.k is not None:
 
@@ -700,7 +694,7 @@ def main():
                 w
             )
         )
-    # 데이터가 없으면 종료
+    #[2]: 데이터가 없으면 종료
 
     if not rows:
 
@@ -709,13 +703,13 @@ def main():
         )
 
         return
-    # 그래프용 K
+    #[3]: 그래프용 K
     #
-    # 참값이 2개 이상:
+    #[4]: 참값이 2개 이상:
     #
-    #     K = mean(ToF1 - 2d)
+    #[5]: K = mean(ToF1 - 2d)
     #
-    # 그 외:
+    #[6]: 그 외:
     #     --k
     #     또는 0
 
@@ -754,7 +748,7 @@ def main():
             if args.k is not None
             else 0.0
         )
-    # 그래프
+    #[7]: 그래프
 
     if args.plot:
 
@@ -799,7 +793,7 @@ def main():
             axes[:, 0],
             rows
         ):
-            # ToF1 → 거리
+            #[1]: ToF1 → 거리
 
             d1 = (
                 t - k2
@@ -813,7 +807,7 @@ def main():
                 alpha=0.5,
                 color="tab:blue"
             )
-            # 측정 중앙값
+            #[2]: 측정 중앙값
 
             ax.axhline(
                 np.median(d1),
@@ -824,7 +818,7 @@ def main():
                     f"{np.median(d1):.3f} m"
                 )
             )
-            # 참값
+            #[3]: 참값
 
             if true is not None:
 
@@ -876,11 +870,11 @@ def main():
             "twr_time.png"
             f"   (K = {k2:.3f} m 적용)"
         )
-    # 참값 2개 미만이면 calibration 분석 종료
+    #[8]: 참값 2개 미만이면 calibration 분석 종료
 
     if len(have) < 2:
         return
-    # 참값별 중앙 ToF / 산포
+    #[9]: 참값별 중앙 ToF / 산포
 
     d = np.array(
         [
@@ -902,18 +896,18 @@ def main():
             for r in have
         ]
     )
-    # ① 기울기 자유
+    #[10]: ① 기울기 자유
     #
-    #     ToF1 = a*d + b
+    #[11]: ToF1 = a*d + b
 
     a, b = np.polyfit(
         d,
         m,
         1
     )
-    # ② 기울기 2 고정
+    #[12]: ② 기울기 2 고정
     #
-    #     K = mean(ToF1 - 2d)
+    #[13]: K = mean(ToF1 - 2d)
 
     k2 = float(
         np.mean(
@@ -964,7 +958,7 @@ def main():
             f"{e1 * 100:>13.2f}cm"
             f"{e2 * 100:>17.2f}cm"
         )
-    # ① 결과
+    #[14]: ① 결과
 
     print(
         f"\n① 기울기 자유"
@@ -984,7 +978,7 @@ def main():
         f"   → K = "
         f"{b * 100:+.1f} cm"
     )
-    # ② 결과
+    #[15]: ② 결과
 
     print(
         f"\n② 기울기 2 고정"
@@ -1009,9 +1003,9 @@ def main():
             f"  →  추정 {est:.3f} m"
             f"  ({(est - dd) * 100:+.1f} cm)"
         )
-    # ③ 이동량 검증
+    #[16]: ③ 이동량 검증
     #
-    # K와 무관
+    #[17]: K와 무관
 
     print(
         "\n③ 이동량 검증  (K 와 무관)"

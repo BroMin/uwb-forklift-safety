@@ -4,10 +4,9 @@ import base64
 import binascii
 from collections import Counter
 from contextlib import contextmanager
-import json
 import re
 from struct import Struct
-from threading import Lock
+from threading import RLock
 import time
 
 
@@ -35,25 +34,38 @@ def parse_tag_accel(frame):
 
 def parse_cir_report(line):
     """길이를 검사하고 Blink 번호, 수신 시각, 표본 수, 원시 Base64를 반환한다."""
+    parsed = decode_cir_report(line)
+    return parsed[:4] if parsed is not None else None
+
+
+def decode_cir_report(line: str):
+    """CIR 보고에서 Blink 번호, 시각, 표본 수, Base64와 원본 I/Q 바이트를 반환한다."""
     if len(line) > MAX_REPORT_BYTES or not (match := CIR_LINE.fullmatch(line)):
         return None
     seq, ts, count, payload = match.groups()
     samples = int(count)
-    if not valid_cir_payload(samples, payload):
-        return None
-    return int(seq, 16), int(ts, 16), samples, payload
+    iq = decode_cir_payload(samples, payload)
+    if iq is not None:
+        return int(seq, 16), int(ts, 16), samples, payload, iq
+    return None
 
 
 def valid_cir_payload(samples, payload):
     """I/Q 원시 데이터의 표본 수와 Base64 길이를 확인한다."""
+    return decode_cir_payload(samples, payload) is not None
+
+
+def decode_cir_payload(samples: int, payload: str) -> bytes | None:
+    """표본 수와 데이터 길이가 맞는 Base64를 원본 I/Q 바이트로 변환한다."""
     if samples not in (992, 1016) or not isinstance(payload, str):
-        return False
+        return None
     if len(payload) != samples * CIR_SAMPLE_BYTES * 4 // 3:
-        return False
+        return None
     try:
-        return len(base64.b64decode(payload, validate=True)) == samples * CIR_SAMPLE_BYTES
+        result = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
-        return False
+        return None
+    return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
 def serial_report_lines(connection, stop):
@@ -75,57 +87,101 @@ def serial_report_lines(connection, stop):
 
 
 @contextmanager
-def cir_output(connection, enabled):
+def cir_output(connection):
+    """connection (시리얼 연결)의 CIR 출력을 켜고 수신이 끝나면 끈다."""
     try:
-        if enabled and connection.write(b"CIR 1\r") != len(b"CIR 1\r"):
+        if connection.write(b"CIR 1\r") != len(b"CIR 1\r"):
             raise OSError("CIR 켜기 명령을 모두 보내지 못했습니다.")
         yield
     finally:
-        if enabled:
-            try:
-                connection.write(b"CIR 0\r")
-            except OSError:
-                pass
+        try:
+            connection.write(b"CIR 0\r")
+        except OSError:
+            pass
 
 
 class SensorLog:
-    """앵커 수신 스레드가 공유하는 JSONL 로그와 화면용 통계."""
+    """앵커 수신 스레드가 공유하는 센서 통계와 웹 표시용 센서 처리기."""
 
-    def __init__(self, path):
-        self.path = path
-        self.lock = Lock()
-        self.stream = None
-        self.cir_counts = Counter()
-        self.latest_cir = {}
+    def __init__(self, *, on_sensor=None):
+        """
+        수신 통계와 웹 표시 콜백을 준비한다.
+
+        입력
+            on_sensor (callable | None)  — 센서 행을 웹 화면에 전달하는 함수
+        """
+        self.on_sensor = on_sensor
+        self.lock      = RLock()
+        self._closed   = False
+
+        self.cir_counts   = Counter()
+        self.latest_cir   = {}
         self.latest_accel = None
 
     def record_cir(self, anchor, report):
-        if (cir := parse_cir_report(report)) is None:
-            return
-        seq, ts, samples, payload = cir
+        """
+        유효한 CIR 보고를 기록하고 앵커별 최근 파형을 갱신한다.
+
+        입력
+            anchor (str) — 수신 앵커 이름
+            report (str) — 펌웨어의 CIR 보고 한 줄
+        """
+        parsed = decode_cir_report(report)
+        if parsed is None:
+            return False
+        seq, ts, samples, payload, iq = parsed
         with self.lock:
-            self.write("cir", anchor, seq, ts, samples=samples, iq48_base64=payload)
+            self.publish("cir", anchor, seq, ts, iq=iq, samples=samples, iq48_base64=payload)
             self.cir_counts[anchor] += 1
             self.latest_cir[anchor] = seq, payload
+        return True
 
     def record_accel(self, anchor, ts, frame):
-        if (axes := parse_tag_accel(frame)) is None:
+        """
+        태그 Blink에서 X/Y/Z 가속도를 읽어 기록한다.
+
+        입력
+            anchor (str)       — 보고를 전달한 앵커 이름
+            ts (int)           — 앵커의 40비트 수신 시각 [count]
+            frame (list[int])  — 수신 프레임의 바이트 목록
+        """
+        axes = parse_tag_accel(frame)
+        if axes is None:
             return
         with self.lock:
-            self.write("imu", anchor, frame[2], ts, xyz_mg=axes)
+            self.publish("imu", anchor, frame[2], ts, xyz_mg=list(axes))
             self.latest_accel = time.monotonic(), frame[2], axes
 
-    def write(self, kind, anchor, seq, ts, **data):
-        if self.stream is None:
-            self.stream = open(self.path, "x", encoding="utf-8", buffering=1)
-        row = dict(kind=kind, wall_s=time.time(), anchor=anchor, tag_mac=TAG_MAC, blink_seq=seq, rx_ts40=ts, **data)
-        self.stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+    def publish(self, kind, anchor, seq, ts, *, iq=None, **data):
+        """
+        센서 행을 만들고 저장기와 웹 화면에 같은 시각의 표본을 전달한다.
+
+        입력
+            kind (str)   — 센서 종류 (cir 또는 imu)
+            anchor (str) — 앵커 이름
+            seq (int)    — Blink 번호
+            ts (int)     — 수신 시각 [count]
+            iq (bytes | None) — 디코딩한 CIR 원본 I/Q
+            data (dict)  — CIR 표본 또는 가속도 [mg]
+        """
+        with self.lock:
+            if self._closed:
+                raise ValueError("닫힌 센서 로그입니다.")
+            row = dict(kind=kind, wall_s=time.time(), anchor=anchor, tag_mac=TAG_MAC,
+                       blink_seq=seq, rx_ts40=ts, **data)
+            self.save_sensor(row, iq)
+            if self.on_sensor is not None:
+                self.on_sensor(row)
+
+    def save_sensor(self, row: dict, iq: bytes | None):
+        """파일 저장을 쓰는 Logger가 센서 행과 원본 I/Q를 기록한다."""
 
     def status(self):
+        """앵커별 CIR 수신 횟수, 마지막 태그 가속도와 최근 CIR을 반환한다."""
         with self.lock:
             return dict(self.cir_counts), self.latest_accel, dict(self.latest_cir)
 
     def close(self):
+        """진행 중인 센서 행의 처리가 끝나면 수집을 닫는다."""
         with self.lock:
-            if self.stream is not None:
-                self.stream.close()
+            self._closed = True

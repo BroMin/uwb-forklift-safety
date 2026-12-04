@@ -27,14 +27,17 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
 | `/data/*` | `data` 바로 아래의 파일과 폴더를 제외한다. 원본 SDK 캐시(`data/sdk-cache/`)와 임시 빌드 폴더(`data/firmware-update-*/`)도 이 규칙으로 제외한다. |
 | `!/data/calib/`, `!/data/calib/**` | `data/calib` 폴더와 그 안의 파일을 다시 허용한다. |
+| `!/data/logs/`, `/data/logs/*`, `!/data/logs/.gitkeep` | 로그 폴더는 유지하고 실제 바이너리 로그와 내보낸 파일은 제외한다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
 | `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
+| `!host/classes/viewer.html` | 실시간·재생 웹 뷰어 화면 |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
-| `!host/analysis/*.py`, `!host/common/*.py` | 분석 도구와 공용 모듈 디렉토리 바로 아래의 Python 파일 |
+| `!host/analysis/*.py`, `!host/classes/*.py`, `!host/common/*.py` | 분석 도구, 실시간 측위 클래스, 공용 모듈 디렉토리 바로 아래의 Python 파일 |
+| `!host/stages/*.py` | 실행 단계 계약과 교체 가능한 구현 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |
-| `!tests/usb_bandwidth.py` | J20 USB 대역폭 실장비 테스트 실행 파일 |
+| `!tests/hardware/usb_bandwidth.py` | J20 USB와 J9 UART 대역폭 실장비 테스트 |
 | `!tests/host/.gitkeep`, `!tests/host/*.py` | `tests/host` 바로 아래의 `.gitkeep`와 Python 파일 |
 
 현재 `!docs`는 폴더 접근을 허용하는 규칙이다. 내부 파일 전체를 허용하는 규칙은 아니다. 폴더 접근은 앞의 `!*/`로도 허용되어 있다.

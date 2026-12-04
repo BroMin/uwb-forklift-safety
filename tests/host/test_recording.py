@@ -1,0 +1,198 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+import csv
+from dataclasses import asdict
+from datetime import datetime
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+from urllib.request import urlopen
+import json
+from zlib import crc32
+
+import numpy as np
+
+from host import binlog_to_csv
+from host.analysis import replay
+from host.classes.log_library import LogLibrary
+from host.classes.logger import Logger
+from host.classes.web_viewer import WebViewer
+from host.common.binlog import (
+    CIR_HEADER, FIX, HEADER_V1, OLD_MAGIC, SIZE, fix_fields, ground_truth_fields,
+    read_header, read_log_header, read_records, sensor_fields, write_record,
+)
+from host.common.config import load_run_config
+from host.common.positioning import prepare_positioning
+
+
+class SessionLoggerTests(unittest.TestCase):
+    def test_comparison_is_saved_for_the_same_blink_and_optional_in_playback_and_csv(self):
+        config = load_run_config()
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                log.record_fix(100., 1, 1., 2., 3., [0.] * 3, [-70.] * 4, 0., 0.)
+                log.record_fix(102., 2, 2., 2., 3., [0.] * 3, [-70.] * 4, 0., 0.,
+                               comparison=(1.5, 2.5, 2.75))
+
+            playback = LogLibrary(directory).load(log.path.name)
+            self.assertEqual(playback.snapshot(1., include_comparison=True)['comparison'], [])
+            self.assertNotIn('comparison', playback.snapshot(2.))
+            state = playback.snapshot(2., include_comparison=True)
+            self.assertEqual(state['pts'][-1], (102., 2., 2., 3., -70.))
+            self.assertEqual(state['comparison'], [(102., 1.5, 2.5, 2.75, -70.)])
+
+            output, count = binlog_to_csv.convert(log.path, None, {'fix'}, set(), 0, 2)
+            self.assertEqual(count, 2)
+            with output.open(encoding='utf-8', newline='') as stream:
+                old, new = csv.DictReader(stream)
+            self.assertEqual((old['x_no_prediction'], new['x_no_prediction'], new['d1_no_prediction']),
+                             ('', '1.5', '2.75'))
+
+    def test_optional_truth_and_device_counters_share_recording_and_export(self):
+        config = load_run_config()
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config, metadata={'transport': 'J20'})) as log:
+                log.record_ground_truth(100.0, 1.2, -0.3)
+                with self.assertRaises(ValueError):
+                    log.record_ground_truth(101, float('nan'), 0)
+                log.record_device_info('RX1', {'RX Events': {'CRCG': 12}})
+                log.record_counters({'tracker': {'fix': 2}, 'cir': {'RX1': 3}})
+            with log.path.open('rb') as stream:
+                _, session = read_log_header(stream)
+                truth, device, counters = [record for _, record in read_records(stream)]
+            self.assertEqual(ground_truth_fields(truth), {'wall': 100, 'x': 1.2, 'y': -0.3, 'z': None})
+            self.assertEqual(session['transport'], 'J20')
+            self.assertLessEqual(session['started_mono_ns'], truth.recorded_mono_ns)
+            self.assertLessEqual(truth.recorded_mono_ns, device.recorded_mono_ns)
+            self.assertLessEqual(device.recorded_mono_ns, counters.recorded_mono_ns)
+            self.assertEqual(json.loads(counters.payload)['tracker'], {'fix': 2})
+            self.assertEqual(binlog_to_csv.inspect_metadata(log.path)['device_responses']['RX1'],
+                             {'RX Events': {'CRCG': 12}})
+            output, count = binlog_to_csv.convert(log.path, None, {'ground_truth'}, set(), 0, 0)
+            self.assertEqual(count, 1)
+            with output.open(encoding='utf-8', newline='') as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row['x'], row['y'], row['z'], row['recorded_mono_ns']),
+                             ('1.2', '-0.3', '', str(truth.recorded_mono_ns)))
+
+    def test_previous_log_version_opens_without_timing_or_session_metadata(self):
+        settings = json.dumps(asdict(load_run_config())).encode('utf-8')
+        payload = b'TXTS: 01 0x0000000020'
+        record = HEADER_V1.pack(4, 1, 100.0, len(payload), crc32(payload)) + payload
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'legacy.binlog')
+            path.write_bytes(OLD_MAGIC + SIZE.pack(len(settings)) + settings + record)
+            output, count = binlog_to_csv.convert(path, None, {'txts'}, set(), 0, 1)
+            self.assertEqual(count, 1)
+            with output.open(encoding='utf-8', newline='') as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row['tx_ts40'], row['recorded_mono_ns']), ('32', ''))
+            self.assertEqual(binlog_to_csv.inspect_metadata(path)['metadata'], {})
+
+    def test_one_file_keeps_coordinates_and_sensor_sample_times(self):
+        received = []
+        config = load_run_config()
+        frame = list(bytes.fromhex("41 88 7f 26 00 ff ff 02 00") + bytes(12) +
+                     bytes.fromhex("a5 01 ff 9c 00 04 03 e8") + bytes(2))
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config, tag_k=0.1, on_sensor=received.append)) as log:
+                log.record_fix(100.5, 12, 0.12, -0.5, 2.2, [-12.5, 0, 1], [-65.2, -72, -70, -71], 0.1, 0.05)
+                log.record_raw("RX1", "TXTS: 0A 0x0000001234")
+                log.record_accel("RX1", 500, frame)
+                log.flush()
+                self.assertEqual(list(Path(directory).iterdir()), [log.path])
+                with log.path.open('rb') as stream:
+                    settings = read_header(stream)
+                    records = [record for _, record in read_records(stream)]
+            self.assertAlmostEqual(settings.tag_k_m, 0.1)
+            fix, report, imu = records
+            self.assertEqual(report.payload, b'TXTS: 0A 0x0000001234')
+            self.assertEqual(received, [sensor_fields(imu)])
+            self.assertEqual(received[0]["xyz_mg"], [-100, 4, 1000])
+            row = fix_fields(fix, settings)
+            self.assertEqual((row['dt_RX2'], row['seq'], row['rsl_RX1']), (-12.5, 12, -65.2))
+            self.assertEqual((row['x'], row['y'], row['d1']), (0.12, -0.5, 2.2))
+            self.assertAlmostEqual(row['tof1'], 4.5)
+            log.close()
+            with self.assertRaises(ValueError):
+                log.record_accel("RX1", 501, frame)
+
+    def test_concurrent_starts_never_overwrite_a_session(self):
+        fixed = datetime(2026, 11, 1, 2, 3, 4, 5)
+        config = load_run_config()
+        with TemporaryDirectory() as directory, patch("host.classes.logger.datetime") as clock:
+            clock.now.return_value = fixed
+            stamp = fixed.strftime("%Y%m%d_%H%M%S_%f")
+            existing = Path(directory, f"uwb_{stamp}.binlog")
+            existing.write_bytes(b"old")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                logs = list(pool.map(lambda _: Logger(directory, config), range(3)))
+            try:
+                self.assertEqual(len({log.path for log in logs}), 3)
+                self.assertEqual(len(list(Path(directory).iterdir())), 4)
+            finally:
+                for log in logs:
+                    log.close()
+            self.assertEqual(existing.read_bytes(), b"old")
+
+    def test_filter_expands_cir_samples_and_ignores_truncated_final_record(self):
+        config = load_run_config()
+        iq = b"".join(value.to_bytes(3, "little", signed=True) for value in (-3, 4)) * 992
+        cir = CIR_HEADER.pack(4, 1234) + iq
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                write_record(log.stream, 'report', 'RX1', 100.0, b'TXTS: 01 0x0000000001')
+                write_record(log.stream, 'cir', 'RX2', 101.0, cir)
+                write_record(log.stream, 'cir', 'RX1', 102.0, cir)
+                write_record(log.stream, 'cir', 'RX2', 103.0, cir)
+                write_record(log.stream, 'cir', 'RX2', 104.0, cir)
+            with log.path.open('r+b') as stream:
+                stream.truncate(log.path.stat().st_size - 20)
+            output, count = binlog_to_csv.convert(log.path, None, {'cir'}, {'RX2'}, 1.0, 2.0)
+            with output.open(encoding='utf-8', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(count, 992)
+            self.assertEqual({(r['elapsed_s'], r['anchor'], r['i'], r['q']) for r in rows}, {('1.0', 'RX2', '-3', '4')})
+            self.assertEqual(rows[-1]['sample'], '991')
+            with self.assertRaises(FileExistsError):
+                binlog_to_csv.convert(log.path, output, {'cir'}, set(), 0, 5)
+            self.assertEqual(LogLibrary(Path(directory)).load(log.path.name).duration, 3.0)
+
+    def test_viewer_serves_saved_fix_and_cir_at_requested_time(self):
+        config = load_run_config()
+        iq = bytes(range(6)) * 992
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                write_record(log.stream, 'fix', '', 100.0, FIX.pack(1, 0.12, -0.5, 2.2, 0.1, 0.05, *[0.0] * 3,
+                                                                    *[-75.0] * 4))
+                write_record(log.stream, 'cir', 'RX2', 102.0, CIR_HEADER.pack(4, 1234) + iq)
+            library = LogLibrary(directory)
+            self.assertEqual(library.list_recordings()[0]['files'], ['바이너리'])
+            with closing(WebViewer(config, port=0, library=library, live=False)) as viewer:
+                viewer.start()
+                for t in (2, 0, 2):
+                    query = urlencode(dict(log=log.path.name, t=t))
+                    with urlopen(f'http://127.0.0.1:{viewer.port}/data?{query}', timeout=3) as response:
+                        frame = json.load(response)
+                    self.assertEqual(frame['pts'][0][1:3], [0.12, -0.5])
+                    if t == 0:
+                        self.assertFalse(frame['cir'])
+                    else:
+                        self.assertEqual(base64.b64decode(frame['cir']['RX2']['iq48_base64']), iq)
+
+    def test_binary_replay_matches_original_capture(self):
+        config = load_run_config()
+        k, delta, solver = prepare_positioning(config, None, None)
+        source = Path(__file__).resolve().parents[2] / 'data' / 'calib' / 'A.txt'
+        with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            with closing(Logger(directory, config)) as log:
+                for anchor, line in replay.position_reports(source):
+                    log.record_raw(anchor, line)
+            old = replay.replay_raw(source, delta, k, config, solver)
+            new = replay.replay_raw(log.path, delta, k, config, solver)
+        self.assertEqual(len(new), 461)
+        np.testing.assert_array_equal(old, new)

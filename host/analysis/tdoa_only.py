@@ -29,7 +29,7 @@ NAMES = [MASTER, *SLAVES]
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
 
 
-# 태그 패킷별 거리차 추출
+#[1]: 태그 패킷별 거리차 추출
 
 def median_tdoa(path):
     """슬레이브별로 마스터 기준 거리차 [m]의 중앙값을 구한다."""
@@ -42,7 +42,7 @@ def median_tdoa(path):
         return None
     g0 = G[MASTER]
 
-    # 앵커 간 SeqNum 바퀴 보정 (position.py 와 동일 원리)
+    #[1]: 앵커 간 SeqNum 바퀴 보정 (position.py 와 동일 원리)
     shift = {}
     for n in NAMES[1:]:
         if n not in G:
@@ -71,7 +71,7 @@ def median_tdoa(path):
     return out
 
 
-# 기준거리를 바꿔가며 좌표와 잔차를 비교한다.
+#[2]: 기준거리를 바꿔가며 좌표와 잔차를 비교한다.
 
 def resid(p, d):
     """세 쌍곡선 식의 RMS 잔차 (m)."""
@@ -86,6 +86,7 @@ def solve_fixed_r1(d, r1):
 
 
 def main():
+    """로그에서 구한 거리차에 기준거리 [m]를 바꿔 적용하면서 좌표 오차를 비교한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument('log')
     ap.add_argument('--true-x', type=float, required=True)
@@ -138,7 +139,7 @@ def main():
     else:
         print('\n>>> 잔차가 r1 에 반응합니다. 거리 정보가 있을 수 있습니다.')
 
-    # 자기일관 해
+    #[1]: 자기일관 해
     print('\n' + '=' * 72)
     print('  자기일관 해 — r1 도 미지수로 두고 풀기')
     print('=' * 72)
@@ -155,7 +156,7 @@ def main():
     if r1 > 15:
         print('  ⚠️ 탐색 상한까지 발산 — 해가 정해지지 않습니다.')
 
-    # 방위는 어떤가
+    #[2]: 방위는 어떤가
     print('\n' + '=' * 72)
     print('  방위는 정해지는가')
     print('=' * 72)

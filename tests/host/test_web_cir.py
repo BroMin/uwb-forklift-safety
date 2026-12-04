@@ -1,86 +1,94 @@
+import argparse
 import base64
-from io import BytesIO
 import json
-from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
-from host import web
+from host.classes.web_viewer import IMU_MAX_POINTS, WebViewer, add_viewer_options, sensor_log_record
 
 
 PAYLOAD = base64.b64encode(b"\x03\0\0\x04\0\0" * 1016).decode("ascii")
+CONFIG = SimpleNamespace(anchor_positions_m={"RX1": [0, 0]}, master="RX1")
 
 
 def sensor_row(anchor, seq, **changes):
+    """anchor (앵커 이름), seq (Blink 번호)와 선택 변경값으로 센서 행을 만든다."""
     row = dict(kind="cir", wall_s=100.0, anchor=anchor, blink_seq=seq,
                rx_ts40=0x1000 + seq, samples=1016, iq48_base64=PAYLOAD)
     row.update(changes)
-    return json.dumps(row).encode() + b"\n"
+    return row
 
 
-class WebSensorTests(unittest.TestCase):
-    def test_pairs_sensor_log_with_selected_coordinate_file(self):
-        root = Path("uwb_logs")
-        self.assertEqual(web.matching_sensor_log(root / "fix_current.csv"), root / "sensor_current.jsonl")
-        self.assertIsNone(web.matching_sensor_log(root / "other.csv"))
-        self.assertIsNone(web.matching_sensor_log(None))
+class WebViewerTests(unittest.TestCase):
+    def test_live_keeps_recent_trail_latest_cir_and_imu(self):
+        viewer = WebViewer(CONFIG, filename="fix_test.csv", trail=2)
+        for i in range(401):
+            viewer.publish_fix(100 + i, 1, 2, 2.5, [-70, -65])
+        viewer.publish_fix(501, -30, 0, 31, [-75])
+        for anchor, seq in (("RX1", 12), ("RX4", 13), ("RX1", 20)):
+            viewer.publish_sensor(sensor_row(anchor, seq))
+        for i in range(IMU_MAX_POINTS + 1):
+            viewer.publish_sensor(sensor_row("RX1", i, kind="imu", xyz_mg=(-100, i, 1000), wall_s=100 + i/50))
+        with patch("host.classes.web_viewer.time.time", return_value=104):
+            data = viewer.snapshot()
+        self.assertEqual((data["rows"], data["bad"], data["file"], data["server_time"]), (401, 1, "fix_test.csv", 104))
+        self.assertEqual((len(data["pts"]), data["pts"][-1]), (400, (500, 1, 2, 2.5, -70)))
+        self.assertEqual({name: r["blink_seq"] for name, r in data["cir"].items()}, {"RX1": 20, "RX4": 13})
+        self.assertEqual(len(data["imu"]), IMU_MAX_POINTS)
+        self.assertEqual(data["imu"][0]["blink_seq"], 1)
+        self.assertEqual(data["imu"][-1]["xyz_mg"], [-100, IMU_MAX_POINTS, 1000])
+        with patch("host.classes.web_viewer.time.time", return_value=110):
+            stale = viewer.snapshot()
+        self.assertEqual(stale["imu"], [])
+        self.assertEqual(stale["latest_imu"], data["imu"][-1])
 
-    def test_seed_returns_latest_per_anchor_across_file_blocks(self):
-        raw = (sensor_row("RX4", 4) + sensor_row("RX3", 3) + sensor_row("RX2", 2)
-               + sensor_row("RX1", 10) + sensor_row("RX1", 11)
-               + sensor_row("RX2", 33, kind="imu") + sensor_row("RX3", 34, iq48_base64="bad")
-               + sensor_row("RX1", 12).rstrip(b"\n"))
-        stream = BytesIO(raw)
-        with patch.object(web, "SENSOR_SCAN_BLOCK", 460):
-            latest, imu = web.seed_sensor_log(stream)
-        self.assertFalse(imu)
-        self.assertEqual({name: data["blink_seq"] for name, data in latest.items()},
-                         {"RX1": 11, "RX2": 2, "RX3": 3, "RX4": 4})
-        cursor = stream.tell()
-        self.assertEqual(stream.read(), sensor_row("RX1", 12).rstrip(b"\n"))
-        stream.seek(cursor)
-        cir, imu = web.read_sensor_updates(stream)
-        self.assertEqual(cir, {})
-        self.assertFalse(imu)
-        self.assertEqual(stream.tell(), cursor)
-        stream.seek(0, 2)
-        stream.write(b"\n" + sensor_row("RX4", 44))
-        stream.seek(cursor)
-        updates, imu = web.read_sensor_updates(stream)
-        self.assertFalse(imu)
-        self.assertEqual({name: data["blink_seq"] for name, data in updates.items()},
-                         {"RX1": 12, "RX4": 44})
-
-    def test_empty_log_and_invalid_sensor_rows_do_not_produce_traces(self):
-        stream = BytesIO()
-        self.assertEqual(web.seed_sensor_log(stream), ({}, []))
-        for invalid in (b"null\n", b"{\n", sensor_row("RX5", 3), sensor_row("RX1", 9, samples=999),
-                        sensor_row("RX1", 9, wall_s=float("inf")), sensor_row("RX1", 256)):
-            with self.subTest(invalid=invalid[:100]):
-                self.assertIsNone(web.sensor_log_record(invalid))
-
-    def test_seeds_recent_imu_in_time_order_alongside_cir(self):
-        raw = sensor_row("RX4", 4, wall_s=90)
-        raw += b"".join(sensor_row("RX1", seq, kind="imu", wall_s=stamp, xyz_mg=[-100, seq, 1000])
-                        for stamp, seq in ((94, 1), (96, 2), (99, 3)))
-        raw += sensor_row("RX2", 5, wall_s=100)
-        raw += sensor_row("RX1", 7, kind="imu", wall_s=101, xyz_mg=[-104, 4, 996]).rstrip(b"\n")
-        stream = BytesIO(raw)
-        with patch.object(web, "SENSOR_SCAN_BLOCK", 500):
-            cir, imu = web.seed_sensor_log(stream)
-        self.assertEqual(set(cir), {"RX2", "RX4"})
-        self.assertEqual([(row["wall_s"], row["blink_seq"]) for row in imu], [(96, 2), (99, 3)])
-        self.assertEqual(imu[-1]["xyz_mg"], [-100, 3, 1000])
-
-        cursor = stream.tell()
-        stream.seek(0, 2)
-        stream.write(b"\n")
-        stream.seek(cursor)
-        cir, imu = web.read_sensor_updates(stream)
-        self.assertEqual(cir, {})
-        self.assertEqual(list(imu), [{"wall_s": 101, "blink_seq": 7, "xyz_mg": [-104, 4, 996]}])
-
-    def test_rejects_acceleration_with_invalid_axes(self):
+    def test_rejects_invalid_sensor_rows_and_axes(self):
+        for row in (sensor_row("RX5", 3), sensor_row("RX1", 9, samples=999), sensor_row("RX1", 9, iq48_base64="bad"),
+                    sensor_row("RX1", 9, wall_s=float("inf")), sensor_row("RX1", 9, wall_s=10**400),
+                    sensor_row("RX1", 256), None):
+            with self.subTest(row_type=type(row)):
+                self.assertIsNone(sensor_log_record(json.dumps(row)))
+        self.assertIsNone(sensor_log_record(b"{\n"))
         for axes in ([1, 2], [1, False, 3], [1, 2.5, 3], [1, 2, 32768]):
             with self.subTest(axes=axes):
-                self.assertIsNone(web.sensor_log_record(sensor_row("RX1", 3, kind="imu", xyz_mg=axes)))
+                row = sensor_row("RX1", 1, kind="imu", xyz_mg=axes)
+                self.assertIsNone(sensor_log_record(json.dumps(row)))
+        row = sensor_row("RX2", 1, kind="imu", xyz_mg=[1, 2, 3])
+        self.assertEqual(sensor_log_record(json.dumps(row)), ("imu", "RX2", {"wall_s": 100., "blink_seq": 1, "xyz_mg": [1, 2, 3]}))
+
+    def test_live_http_lifecycle_and_replay_requests_are_stateless(self):
+        timeline = SimpleNamespace(duration=10., snapshot=lambda t: dict(pts=[], file="fix.csv", rows=0, bad=0,
+                                                                          cir={}, imu=[], server_time=1000+t))
+        for data in (None, timeline):
+            with self.subTest(live=data is None):
+                viewer = WebViewer(CONFIG, port=0, playback=data)
+                viewer.start()
+                self.addCleanup(viewer.close)
+                url = f"http://127.0.0.1:{viewer.port}"
+                with urlopen(url + "/", timeout=2) as response:
+                    page = response.read().decode()
+                self.assertNotIn("PLAYBACK_DURATION_JSON", page)
+                self.assertIn("const duration=" + ("null" if data is None else "10.0") + ";", page)
+                for t in (9, 2):
+                    with urlopen(url + f"/data?t={t}", timeout=2) as response:
+                        state = json.load(response)
+                    if data is not None:
+                        self.assertEqual(state["server_time"], 1000+t)
+                    self.assertEqual(state["pts"], [])
+                with self.assertRaises(HTTPError) as invalid:
+                    urlopen(url + "/data?t=nan", timeout=2)
+                self.assertEqual(invalid.exception.code, 400)
+                invalid.exception.close()
+                viewer.close()
+
+    def test_viewer_options(self):
+        parser = argparse.ArgumentParser(exit_on_error=False)
+        add_viewer_options(parser)
+        options = parser.parse_args(["--port", "0", "--span", "4.5", "--trail", "20", "--true", "1.2,-0.5"])
+        self.assertEqual((options.port, options.span, options.trail, options.true_xy), (0, 4.5, 20, (1.2, -0.5)))
+        for args in (["--port", "65536"], ["--span", "nan"], ["--trail", "0"], ["--true", "0,inf"]):
+            with self.subTest(args=args), self.assertRaises(argparse.ArgumentError):
+                parser.parse_args(args)

@@ -2,7 +2,9 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import ntpath
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
@@ -10,14 +12,21 @@ from unittest.mock import Mock, mock_open, patch
 
 import numpy as np
 
-from host import logger, realtime
-from host.analysis import position, twr_test
+from host import realtime
+from host.analysis import replay, twr_test
+from host.classes import realtime_session
+from host.classes.tracker import Tracker
 from host.common import serial as serial_ports
+from host.common.binlog import read_log_header
+from host.common.config import load_run_config
+from host.common.constants import CNT_M
 from host.common.positioning import make_xy_solver
+from host.stages.defaults import StatModeCheck
 
 
 def run_config(**overrides):
-    data = {"com_port": "J20", "device_group": "PI4",
+    """overrides에 지정한 값만 바꾼 run.config JSON 시험 입력을 만든다."""
+    data = {"device_group": "PI4",
             "anchor_positions_m": {"RX1": [0.0, 0.0], "RX2": [0.0, -0.45],
                                    "RX3": [-0.50, -0.45], "RX4": [-0.50, 0.0]},
             "master": "RX1", "slaves": ["RX2", "RX3", "RX4"],
@@ -59,13 +68,14 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(selected, {})
         self.assertIn("[PI5-RX1] J20 일련번호 미등록", warnings)
 
-    def test_realtime_uses_configured_group_and_j9_for_anchors_and_identifies_tag(self):
+    def test_realtime_uses_configured_group_and_j20_even_with_legacy_j9_setting(self):
         config = run_config(com_port="J9", device_group="LAB", master="RX3", slaves=["RX4", "RX1", "RX2"])
         registry = {("LAB", "RX1"): ("760197764", "C9271905EE87"),
                     ("LAB", "TAG"): ("760145556", "C3C960C24C28"),
                     ("PI4", "RX1"): ("760144486", "EE6079B561E6")}
         ports = SimpleNamespace(comports=lambda: [
             SimpleNamespace(device="COM4", vid=0x1915, pid=0x520F, serial_number="C9271905EE87"),
+            SimpleNamespace(device="COM7", vid=0x1915, pid=0x520F, serial_number="C3C960C24C28"),
             SimpleNamespace(device="COM9", vid=0x1366, pid=0x0105, serial_number="000760197764"),
             SimpleNamespace(device="COM8", vid=0x1366, pid=0x0105, serial_number="000760145556"),
             SimpleNamespace(device="COM5", vid=0x1366, pid=0x0105, serial_number="000760144486"),
@@ -73,72 +83,87 @@ class J20HostTests(unittest.TestCase):
         serial = SimpleNamespace()
         modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
         output = io.StringIO()
-        with (patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+        with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
               patch.object(realtime, "RUN_CONFIG", config),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
-              patch.object(realtime.threading, "Thread") as thread,
-              patch.object(realtime.os, "makedirs"), patch.object(realtime.time, "sleep"),
-              patch("builtins.open", mock_open()) as csv_file, redirect_stdout(output), redirect_stderr(io.StringIO())):
+              patch.object(realtime_session, "host_metadata", return_value={"git_commit": "test"}),
+              patch.object(StatModeCheck, "verify", return_value={}),
+              patch.object(realtime_session.threading, "Thread") as thread,
+              patch.object(realtime_session, "WebViewer") as web_viewer, patch.object(realtime_session.time, "sleep"),
+              redirect_stdout(output), redirect_stderr(io.StringIO())):
             thread.return_value.is_alive.return_value = False
             with self.assertRaises(SystemExit) as result:
                 realtime.main()
+            path, = Path(directory).iterdir()
+            self.assertEqual(path.suffix, ".binlog")
+            with path.open("rb") as stream:
+                recorded, metadata = read_log_header(stream)
+            self.assertEqual(web_viewer.return_value.filename, path.name)
 
+        web_viewer.return_value.start.assert_called_once_with()
+        web_viewer.return_value.close.assert_called_once_with()
         self.assertEqual(result.exception.code, 1)
         thread.assert_called_once()
         thread_args = thread.call_args.kwargs["args"]
-        self.assertEqual(thread_args[:3], (serial, "COM9", "RX1"))
-        self.assertEqual(thread_args[-1], "J9")
+        self.assertEqual(thread_args[:3], (serial, "COM4", "RX1"))
         self.assertEqual(thread_args[3].master, "RX3")
-        self.assertIn("dt_RX4,dt_RX1,dt_RX2,rsl_RX3,rsl_RX4,rsl_RX1,rsl_RX2",
-                      csv_file().write.call_args.args[0])
-        self.assertIn("[LAB-TAG] J9 S/N 760145556 | COM8", output.getvalue())
+        self.assertTrue(thread_args[4].is_set())
+        thread.return_value.join.assert_called_once()
+        self.assertEqual((recorded.master, recorded.slaves), ("RX3", ("RX4", "RX1", "RX2")))
+        self.assertEqual(metadata["devices"]["RX1"]["j20_serial"], "C9271905EE87")
+        self.assertEqual(metadata["devices"]["TAG"]["port"], "COM7")
+        self.assertIn("[LAB-TAG] J20 S/N C3C960C24C28 | COM7", output.getvalue())
 
     def test_run_config_rejects_invalid_settings(self):
-        for data in ('{"com_port":"UART","device_group":"PI4"}', '{"com_port":"J20","device_group":" "}',
-                     '{"com_port":"J9","com_port":"J20","device_group":"PI4"}'):
+        for data in ('{"device_group":" "}', '{"save_logs":true,"save_logs":false,"device_group":"PI4"}'):
             with self.subTest(data=data):
                 config = SimpleNamespace(read_text=lambda **kwargs: data)
                 with self.assertRaises(ValueError):
-                    realtime.load_run_config(config)
+                    load_run_config(config)
+        for invalid_save_logs in ("false", 0, None):
+            with self.subTest(save_logs=invalid_save_logs), self.assertRaisesRegex(ValueError, "save_logs"):
+                load_run_config(run_config(save_logs=invalid_save_logs))
 
         for config in (run_config(master="RX2"), run_config(slaves=["RX2", "RX2", "RX4"]),
                        run_config(anchor_positions_m={"RX1": [0, 0]}), run_config(ant_delay_m=float("nan"))):
             with self.assertRaises(ValueError):
-                realtime.load_run_config(config)
+                    load_run_config(config)
 
     def test_replay_uses_configured_geometry_and_requires_matching_slaves(self):
-        config = realtime.load_run_config(run_config(master="RX3", slaves=["RX4", "RX1", "RX2"]))
+        config = load_run_config(run_config(master="RX3", slaves=["RX4", "RX1", "RX2"]))
         positions = np.array([config.anchor_positions_m[n] for n in ("RX3", "RX4", "RX1", "RX2")])
         estimate_xy = make_xy_solver(positions)
         points = np.array([[0.71, 0.4], [0.72, 0.42], [0.74, 0.43]])
         data = ["tof1,dt_RX2,dt_RX4,dt_RX1"]
         for point in points:
             ranges = np.linalg.norm(point - positions, axis=1)
-            offsets = (ranges[1:] - ranges[0]) / realtime.CNT_M
+            offsets = (ranges[1:] - ranges[0]) / CNT_M
             data.append(",".join(str(value) for value in (2 * ranges[0], offsets[2], offsets[0], offsets[1])))
         with patch("builtins.open", mock_open(read_data="\n".join(data))), redirect_stdout(io.StringIO()):
-            np.testing.assert_allclose(realtime.replay("fix.csv", 0, 0, config.slaves, estimate_xy), points)
+            np.testing.assert_allclose(replay.replay("fix.csv", 0, 0, config.slaves, estimate_xy), points)
         with patch("builtins.open", mock_open(read_data="tof1,dt_RX2,dt_RX3,dt_RX4\n")):
             with self.assertRaisesRegex(ValueError, "앵커 열"):
-                realtime.replay("other_master.csv", 0, 0, config.slaves, estimate_xy)
+                replay.replay("other_master.csv", 0, 0, config.slaves, estimate_xy)
 
     def test_replay_cli_overrides_calibration_and_uses_configured_delta_default(self):
-        args = ["realtime.py", "--replay", "fix.csv", "--k", "0"]
-        with (patch.object(sys, "argv", args), patch.object(realtime, "RUN_CONFIG", run_config()),
-              patch.object(realtime, "replay") as replay):
-            realtime.main()
-        self.assertEqual(replay.call_args.args[:3], ("fix.csv", -0.296, 0.0))
+        args = ["replay.py", "fix.csv", "--k", "0"]
+        config = load_run_config(run_config())
+        with (patch.object(sys, "argv", args), patch.object(replay, "load_run_config", return_value=config),
+              patch.object(replay, "replay") as replay_call):
+            replay.main()
+        self.assertEqual(replay_call.call_args.args[:3], (Path("fix.csv"), -0.296, 0.0))
 
     def test_tracker_computes_a_fix_with_a_different_master_and_slave_order(self):
-        config = realtime.load_run_config(run_config(master="RX3", slaves=["RX4", "RX1", "RX2"]))
+        config = load_run_config(run_config(master="RX3", slaves=["RX4", "RX1", "RX2"]))
         positions = np.array([config.anchor_positions_m[n] for n in ("RX3", "RX4", "RX1", "RX2")])
-        tracker = realtime.Tracker(0.0, 0.0, config, make_xy_solver(positions))
+        tracker = Tracker(0.0, 0.0, config, make_xy_solver(positions))
         point = np.array([0.71, 0.4])
         ranges = np.linalg.norm(point - positions, axis=1)
-        dts = (ranges[1:] - ranges[0]) / realtime.CNT_M
+        dts = (ranges[1:] - ranges[0]) / CNT_M
         seq, master_rx = 20, 100_000
         tracker.tag[config.master][seq] = (master_rx, -60)
-        tracker.rep[seq] = master_rx - 2 * ranges[0] / realtime.CNT_M
+        tracker.rep[seq] = master_rx - 2 * ranges[0] / CNT_M
         tracker.ready[seq] = set((config.master, *config.slaves))
         for role, dt, rsl in zip(config.slaves, dts, (-61, -62, -63)):
             tracker.shift[role] = 0
@@ -153,6 +178,33 @@ class J20HostTests(unittest.TestCase):
         self.assertAlmostEqual(distance, ranges[0])
         self.assertEqual(rsls, [-60, -61, -62, -63])
         np.testing.assert_allclose([x, y], point)
+
+    def test_comparison_uses_latest_measured_offset_before_the_same_blink(self):
+        config = load_run_config(run_config())
+        tracker = Tracker(0., 0., config, lambda ranges: ranges[:2], compare_prediction=True)
+        blink, master_rx, tag_tx = 20, 100_000, 99_600
+
+        def samples(timestamp):
+            return [(timestamp - 3000, -9), (timestamp - 2000, -6), (timestamp - 1000, -3),
+                    (timestamp + 200, 900)]
+
+        tracker.tag[tracker.master][blink] = (master_rx, -60.)
+        tracker.rep[blink] = tag_tx
+        tracker.tmodel = samples(tag_tx)
+        for role in tracker.slaves:
+            tracker.shift[role] = 0
+            tracker.tag[role][blink] = (master_rx, -61.)
+            tracker.model[role] = samples(master_rx)
+        tracker._fix_one(blink)
+
+        (fix, comparison), = tracker.drain(with_comparison=True)
+        self.assertAlmostEqual(fix[4], 200 * CNT_M)
+        self.assertAlmostEqual(comparison[0], 198.5 * CNT_M)
+        for index, role in enumerate(tracker.slaves, 1):
+            self.assertAlmostEqual(comparison[index], (201.5 + tracker.tau[role]) * CNT_M)
+
+        tracker.model[tracker.slaves[0]] = [(master_rx + 1, 1)]
+        self.assertIsNone(tracker._comparison_ranges(blink, master_rx, tag_tx))
 
     def test_realtime_receives_reports_on_the_resolved_j20_port(self):
         listener = (b'{"LSTN":[41,88,01,26,00,FF,FF,02,00,00,00],'
@@ -174,69 +226,61 @@ class J20HostTests(unittest.TestCase):
             self.assertIs(port.rts, False)
 
         port.open.side_effect = open_port
+        port.write.side_effect = len
         port.read.side_effect = read
+        log = Mock(lock=threading.RLock())
         with redirect_stdout(io.StringIO()):
-            realtime.reader(serial, "COM9", "RX3", tracker, stop)
+            realtime_session.reader(serial, "COM9", "RX3", tracker, stop, log, log)
 
         self.assertEqual(serial.Serial.call_args.kwargs["baudrate"], 230400)
+        self.assertEqual([call.args for call in log.record_raw.call_args_list],
+                         [("RX3", line) for line in stream.decode().splitlines()])
         tracker.on_txts.assert_called_once_with(0x1A, 0x1234)
         tracker.on_lstn.assert_called_once()
         self.assertEqual(tracker.on_lstn.call_args.kwargs["raw"], 0x1235)
         port.close.assert_called_once()
+        self.assertEqual([call.args[0] for call in port.write.call_args_list], [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
 
-    def test_logger_combines_complete_labeled_lines_that_the_analysis_parser_reads(self):
-        log = io.StringIO()
-        log_lock = threading.Lock()
-        streams = {
-            "RX1": [b"TXTS: 1A ", b"0x0000001234\r\n"],
-            "RX2": [b'JS0064{"LSTN":[41,88,1A,26,00,FF,FF,01,00,EE,77],'
-                    b'"TS40":"0x0000001235","O":0,"rsl":-64.51,"fsl":-65.22}\r\n'],
-        }
-        for index, (role, chunks) in enumerate(streams.items(), 1):
-            stop = threading.Event()
-            port = Mock(in_waiting=0)
-            serial = SimpleNamespace(Serial=Mock(return_value=port), SerialException=OSError)
+    def test_realtime_records_four_fragmented_j20_reports_for_analysis_by_default(self):
+        reports = {"COM1": b"TXTS: 1A 0x0000001234\r\n"}
+        for i in range(2, 5):
+            payload = (b'{"LSTN":[41,88,1A,26,00,FF,FF,01,00,EE,77],'
+                       b'"TS40":"0x%010X","O":0,"rsl":-64.51,"fsl":-65.22}' % (0x1233 + i))
+            reports[f"COM{i}"] = b"JS%04X" % len(payload) + payload + b"\r\n"
 
-            def read(_):
-                chunk = chunks.pop(0)
-                if not chunks:
-                    stop.set()
-                return chunk
+        def make_port(**kwargs):
+            port = Mock(in_waiting=1024)
+            port.write.side_effect = len
 
-            port.read.side_effect = read
-            with redirect_stdout(io.StringIO()):
-                logger.log_port(serial, f"COM{index}", role, stop, log, log_lock)
-            self.assertEqual(port.port, f"COM{index}")
-            self.assertIs(port.dtr, True)
-            port.close.assert_called_once()
+            def open_port():
+                data = reports[port.port]
+                port.read.side_effect = [data[:8], data[8:], OSError("test port closed")]
 
-        lines = log.getvalue().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].endswith("[RX1] TXTS: 1A 0x0000001234"))
-        self.assertIn("[RX2] JS0064", lines[1])
-        with (patch("builtins.open", mock_open(read_data=log.getvalue())),
-              patch.object(position, "MASTER", "RX1"), redirect_stdout(io.StringIO())):
-            tx, sync, _ = position.parse("uwb_log.txt")
-        self.assertEqual(tx, [(0x1234, 0x1A)])
-        self.assertEqual(sync["RX2"], [(0x1235, 0x1A)])
+            port.open.side_effect = open_port
+            return port
 
-    def test_logger_starts_all_four_j20_anchors_with_one_log_file(self):
         registry = {("PI4", f"RX{i}"): ("", f"C0000000000{i}") for i in range(1, 5)}
         ports = SimpleNamespace(comports=lambda: [
             SimpleNamespace(device=f"COM{i}", vid=0x1915, pid=0x520F, serial_number=f"C0000000000{i}")
             for i in range(1, 5)
         ])
-        modules = {"serial": SimpleNamespace(), "serial.tools": SimpleNamespace(list_ports=ports)}
-        with (patch.dict(sys.modules, modules), patch.object(sys, "argv", ["logger.py"]),
+        serial = SimpleNamespace(Serial=make_port, SerialException=OSError)
+        modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
+        with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+              patch.object(realtime, "RUN_CONFIG", run_config()),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
-              patch.object(logger.os, "makedirs"), patch.object(logger.threading, "Thread") as thread,
-              patch("builtins.open", mock_open()) as open_log, redirect_stdout(io.StringIO())):
-            logger.main()
-        open_log.assert_called_once()
-        self.assertIn("uwb_", open_log.call_args.args[0])
-        plans = [entry.kwargs["args"] for entry in thread.call_args_list]
-        self.assertEqual([plan[1:3] for plan in plans], [(f"COM{i}", f"RX{i}") for i in range(1, 5)])
-        self.assertTrue(all(plan[4] is open_log() for plan in plans))
+              patch.object(realtime_session, "WebViewer"),
+              patch.object(StatModeCheck, "verify", return_value={}),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            with self.assertRaises(SystemExit) as stopped:
+                realtime.main()
+            self.assertEqual(stopped.exception.code, 1)
+            raw_path, = Path(directory).iterdir()
+            self.assertEqual(raw_path.suffix, ".binlog")
+            actual = list(replay.position_reports(raw_path))
+            expected = [(f"RX{i}", reports[f"COM{i}"].decode().rstrip()) for i in range(1, 5)]
+            self.assertCountEqual(actual, expected)
 
     def test_twr_accepts_windows_log_paths_with_or_without_a_reference_distance(self):
         path = r"C:\uwb_logs\uwb_input.txt"

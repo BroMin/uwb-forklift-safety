@@ -15,19 +15,21 @@ from unittest.mock import Mock, patch
 import scan_update_modules as scan
 
 
-def load_test_tool(name):
-    path = Path(__file__).resolve().parents[1] / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
+def load_test_tool(path: str):
+    """tests 폴더 아래 path에 있는 테스트 도구를 모듈로 불러온다."""
+    path = Path(__file__).resolve().parents[1] / path
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-bench = load_test_tool("usb_bandwidth")
-runner = load_test_tool("run_tests")
+bench = load_test_tool("hardware/usb_bandwidth.py")
+runner = load_test_tool("run_tests.py")
 
 
 def frame(session, kind, count, detail=0, busy=0):
+    """시험 번호와 프레임 종류·블록 집계 값으로 모의 전송 프레임을 만든다."""
     return bench.HEADER.pack(bench.MAGIC, session, kind, count, detail, busy) + bench.PAYLOAD
 
 
@@ -641,9 +643,21 @@ class UsbBandwidthTests(unittest.TestCase):
     def test_menu_supports_single_multiple_and_all(self):
         self.assertEqual(runner.selection("2"), ["2"])
         self.assertEqual(runner.selection("3, 1 3"), ["3", "1"])
-        self.assertEqual(runner.selection("ALL"), ["1", "2", "3", "4"])
+        self.assertEqual(runner.selection("ALL"), ["1", "2", "3", "4", "5", "6"])
         with self.assertRaises(ValueError):
-            runner.selection("5")
+            runner.selection("7")
+
+    def test_runner_forwards_options_to_one_bandwidth_test(self):
+        options = ["--port", "COM4", "--seconds", "5"]
+        with (patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(runner.main(["4", "--", *options]), 0)
+        command, = run.call_args.args
+        self.assertEqual(command[-7:], ["tests/hardware/usb_bandwidth.py", *options, "--transport", "J9"])
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            runner.main(["1,4", "--", *options])
+        self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

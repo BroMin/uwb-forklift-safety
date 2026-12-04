@@ -1,0 +1,383 @@
+"""앵커 수신 스레드, 측위 기록, 실시간 웹 뷰어를 한 실행 동안 관리한다."""
+
+from collections import deque
+from contextlib import ExitStack
+from dataclasses import replace
+import sys
+import threading
+import time
+
+import numpy as np
+
+from .logger import Logger
+from .tracker import Tracker
+from .web_viewer import WebViewer
+from ..common.config import RunConfig
+from ..common.constants import LOG_DIR, PI_GROUPS
+from ..common.positioning import position_spread
+from ..common.protocol import process_position_report
+from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
+from ..common.sensors import SensorLog, cir_output, serial_report_lines
+from ..common.serial import find_uwb_ports, open_serial_port
+from ..stages.base import Devices
+from ..stages.defaults import BinaryRecording
+
+
+def handle_anchor_report(name: str, line: str, tracker: Tracker,
+                         sensors: SensorLog, logger: Logger | None = None, *, received_ns=None):
+    """앵커 보고 한 줄을 저장하고 CIR·동기 보정·측위·가속도 처리로 연결한다.
+
+    입력
+        name (str)            — 보고를 보낸 앵커 이름
+        line (str)            — 줄바꿈을 제거한 J20 수신 보고
+        tracker (Tracker)     — 앵커들이 공유하는 측위기
+        sensors (SensorLog)   — CIR과 가속도 처리 및 웹 표시
+        logger (Logger | None) — 원시 보고 기록기
+        received_ns (int | None) — 호스트가 보고를 읽은 단조 시각 [ns]
+    """
+    if not line:
+        return
+    with sensors.lock:
+        #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
+        is_cir = line.startswith('CIR: ')
+        if is_cir:
+            if line == 'CIR: 1':
+                print(f'[{name}] CIR 수집 켜짐')
+            elif sensors.record_cir(name, line):
+                return
+
+        #[2]: 원시 보고와 측위 입력의 순서를 맞춰 기록
+        if logger is not None:
+            logger.record_raw(name, line)
+        if is_cir:
+            return
+
+        #[3]: TXTS·LSTN을 측위기에 전달하고 마스터가 받은 태그 가속도를 처리
+        received = process_position_report(name, line, tracker, received_ns=received_ns)
+        if received is not None and name == tracker.master:
+            sensors.record_accel(name, *received)
+
+
+def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
+           sensors: SensorLog, logger: Logger | None = None, performance=None):
+    """J20 앵커 한 대의 보고를 측위기와 센서 처리기에 전달한다.
+
+    입력
+        serial (module)        — pyserial 모듈
+        port, name (str)       — 시리얼 포트와 앵커 이름
+        tr (Tracker)           — 앵커들이 공유하는 측위기
+        stop (threading.Event) — 수신 종료 신호
+        sensors (SensorLog)    — CIR·가속도 처리와 웹 표시
+        logger (Logger | None) — 파일 저장을 켠 경우의 원시 보고 기록
+        performance (Performance | None) — 수신·처리 시각 측정기
+    """
+    #[1]: 앵커 포트 연결
+    try:
+        connection = open_serial_port(serial, port, timeout=0.2, write_timeout=1)
+    except (serial.SerialException, OSError) as error:
+        print(f'[{name}] J20 오픈 실패 ({port}): {error}', file=sys.stderr)
+        return
+    print(f'[{name}] J20 접속 {port}')
+
+    #[2]: CIR을 켜고 앵커 보고 수신
+    try:
+        with cir_output(connection):
+            status = None
+            if logger is not None:
+                status = collect_device_status(connection, name, logger)
+            first_report = first_measurement = True
+            timing = f'report.{name}'
+            sampled = 0
+            for line in serial_report_lines(connection, stop):
+                if performance is None:
+                    handle_anchor_report(name, line, tr, sensors, logger)
+                else:
+                    started = time.monotonic_ns()
+                    if line and first_report:
+                        performance.checkpoint(f'first_report.{name}', started)
+                        performance.checkpoint('first_report', started)
+                        first_report = False
+                    if first_measurement and ('"LSTN":' in line or
+                                              (line.startswith('CIR: ') and len(line) > 6)):
+                        performance.checkpoint(f'first_measurement.{name}', started)
+                        performance.checkpoint('first_measurement', started)
+                        first_measurement = False
+                    handle_anchor_report(name, line, tr, sensors, logger, received_ns=started)
+                    sampled = (sampled + 1) % 16
+                    if sampled == 1:
+                        performance.observe(timing, started, time.monotonic_ns())
+                if status is not None:
+                    status(line)
+    except (OSError, ValueError) as error:
+        print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
+    finally:
+        connection.close()
+
+
+def request_status(connection, command: bytes) -> bool:
+    """connection (Serial)에 읽기 전용 상태 명령을 보내고 전송 성공 여부를 반환한다."""
+    try:
+        return connection.write(command) == len(command)
+    except OSError:
+        return False
+
+
+def collect_device_status(connection, name: str, logger: Logger):
+    """name 앵커의 버전을 한 번 읽고 LISTENER 수신 카운터를 5초 간격으로 읽는다."""
+    response = DeviceStatus()
+    deadline = time.monotonic() + 2 if request_status(connection, b'STAT\r') else 0
+    next_counters = float('inf')
+
+    def observe(line: str):
+        """측위 입력을 막지 않고 보고 한 줄에서 장치 응답을 확인한다."""
+        nonlocal response, deadline, next_counters
+        now = time.monotonic()
+        if line and now < deadline and (info := response.feed(line)) is not None:
+            logger.record_device_info(name, info)
+            deadline = 0
+            if info.get('Info', {}).get('Current App') == 'LISTENER':
+                next_counters = now
+        if now >= next_counters:
+            next_counters = now + 5
+            if request_status(connection, b'LSTAT\r'):
+                response = DeviceStatus()
+                deadline = now + 2
+
+    return observe
+
+
+def discover_anchors(list_ports, group: str, roles: tuple[str, ...]) -> Devices:
+    """J20 일련번호로 이 실행에 사용할 앵커·태그 포트를 찾는다."""
+    ports, registered, warnings = find_uwb_ports(list_ports, group, roles, transport='J20', optional_roles=('TAG',))
+    tag = ports.pop('TAG', None)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    if not ports:
+        raise RuntimeError(f'{group}에서 수신할 J20 앵커 포트가 없습니다.')
+    if len(ports) < len(roles):
+        print('좌표 계산에는 RX1~RX4의 J20 포트가 모두 필요합니다.', file=sys.stderr)
+    return Devices(ports, registered, tag)
+
+
+class RealtimeSession:
+    """한 번의 측위 실행에서 앵커 수신, 좌표 기록과 실시간 표시를 함께 시작하고 종료한다."""
+
+    def __init__(self, args, config: RunConfig, tracker: Tracker, *, performance=None, recording=None,
+                 modes=None, comparison_estimator=None):
+        """args (Namespace)의 실행 옵션과 config의 앵커 배치를 tracker에 맞춰 사용한다."""
+        self.config  = config
+        self.tracker = tracker
+        self.group   = config.device_group if args.mode is None else PI_GROUPS[args.mode]
+        self.quiet   = args.quiet
+        self.performance = performance
+        self.comparison_estimator = comparison_estimator
+        self.recording = recording if recording is not None else BinaryRecording()
+        self.modes = modes or {}
+        self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs else {}
+        self.logger  = None
+        self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy)
+        self.stop    = threading.Event()
+        self.readers = []
+        self.recent  = deque(maxlen=400)
+
+    def find_anchors(self, list_ports):
+        """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
+        devices = discover_anchors(list_ports, self.group, self.tracker.roles)
+        return devices.anchors, devices.registered, devices.tag
+
+    def recording_metadata(self, ports: dict, registered: dict, tag_port: str | None) -> dict:
+        """연결된 포트와 사전에 확인한 설정을 이 실행의 메타데이터로 만든다."""
+        connected = dict(ports, TAG=tag_port)
+        return {'host': host_metadata(), 'transport': 'J20', 'startup_modes': self.modes,
+                'performance_sampling': {'report_every': 16, 'buffered_write_every': 64,
+                                         'performance_update_every': 64} if self.performance else None,
+                'devices': {role: {'j20_serial': registered.get(role) or None, 'port': connected.get(role),
+                                   'settings_snapshot': self.device_settings.get(role)}
+                            for role in (*self.tracker.roles, 'TAG')}}
+
+    def print_start(self, tag_serial, tag_port):
+        """앵커 배치, 보정값, 로그 경로와 태그 연결 정보(tag_serial, tag_port: str | None)를 출력한다."""
+        tr = self.tracker
+        print('앵커 ' + '  '.join(f'{name}{self.config.anchor_positions_m[name]}' for name in tr.roles))
+        print(f'마스터 {tr.master}   거리: TWR 실측')
+        print(f'K {tr.tag_k * 100:+.1f} cm   delta {tr.delta * 100:+.1f} cm  ⚠️ 둘 다 미검증')
+        if self.logger is not None:
+            print(f'로그 {self.logger.path}')
+        else:
+            print('로그 저장 꺼짐')
+        print(f'웹 뷰어 http://localhost:{self.viewer.port}  ·  Ctrl+C 로 종료\n')
+        print(f'수신 설정 {self.group} · J20')
+        print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
+
+    def publish_fixes(self, show: bool):
+        """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 터미널에도 출력한다."""
+        tr = self.tracker
+        for fix, comparison_ranges in tr.drain(with_comparison=True):
+            wall, seq, x, y, d1, dts, rsls = fix
+            comparison = self.estimate_comparison(comparison_ranges)
+            if self.logger is not None:
+                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison)
+            self.viewer.publish_fix(wall, x, y, d1, rsls, comparison=comparison)
+            self.recent.append((x, y))
+            if show:
+                mx, my = self.config.anchor_positions_m[tr.master]
+                dx, dy = x - mx, y - my
+                print(f'\r({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
+                      f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
+                      f'rsl {min(rsls):6.1f}dBm', end='')
+
+    def estimate_comparison(self, ranges: np.ndarray | None) -> tuple[float, float, float] | None:
+        """직전 Sync로 구한 ranges [m]에서 비교용 x, y, 마스터 거리 [m]를 계산한다."""
+        if ranges is None or self.comparison_estimator is None:
+            return None
+        started = time.monotonic_ns() if self.performance is not None else None
+        try:
+            x, y = self.comparison_estimator(ranges)
+            if np.isfinite(x) and np.isfinite(y):
+                return float(x), float(y), float(ranges[0])
+        except (ArithmeticError, ValueError, np.linalg.LinAlgError):
+            return None
+        finally:
+            if self.performance is not None:
+                self.performance.observe('positioning.comparison', started, time.monotonic_ns())
+        return None
+
+    def print_status(self, elapsed: float):
+        """측위 시작 후 elapsed초 동안의 수신 통계, 시계 모델, CIR 건수와 태그 가속도를 출력한다."""
+        #[1]: 좌표 산출과 앵커별 동기 상태
+        tr = self.tracker
+        stats = tr.stat
+        model_sizes = ' '.join(f'{name}:{len(tr.model[name])}' for name in tr.slaves)
+        shifts      = ' '.join(str(tr.shift[name]) for name in tr.slaves)
+        print(f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
+              f'태그 {stats["tag"]:,}  좌표 {stats["fix"]:,}  ({stats["fix"] / max(elapsed, 1):.0f}/s)')
+        print(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
+        print(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
+              f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
+
+        #[2]: CIR 수신 건수와 마지막 태그 가속도
+        cir_counts, accel, _ = self.sensors.status()
+        print('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in tr.roles))
+        if accel is None:
+            print('          태그 가속도 수신 대기')
+            return
+        received, seq, (x_mg, y_mg, z_mg) = accel
+        age = time.monotonic() - received
+        if age < 1.0:
+            print(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+        else:
+            print(f'          마지막 태그 가속도 {age:.1f}초 전')
+
+    def receive(self, serial, ports: dict):
+        """serial (pyserial)로 ports의 앵커별 수신을 시작하고 좌표와 상태를 주기적으로 갱신한다."""
+        #[1]: 앵커당 수신 스레드 한 개
+        for name, port in ports.items():
+            thread = threading.Thread(
+                target=reader, args=(serial, port, name, self.tracker, self.stop, self.sensors, self.logger,
+                                     self.performance),
+                daemon=True,
+            )
+            thread.start()
+            self.readers.append(thread)
+
+        #[2]: 50 ms마다 좌표 반영, 0.3초마다 파일과 터미널 상태 갱신
+        started = last_refresh = time.time()
+        while True:
+            time.sleep(0.05)
+            self.publish_fixes(show=not self.quiet)
+            if not any(thread.is_alive() for thread in self.readers):
+                raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
+            now = time.time()
+            if now - last_refresh >= 0.3:
+                if self.logger is not None or self.performance is not None:
+                    self.save_counters()
+                if self.logger is not None:
+                    self.logger.flush()
+                self.print_status(now - started)
+                last_refresh = now
+
+    def save_counters(self):
+        """누적 앵커 CIR 수와 호스트 측위 카운터를 같은 레코드에 저장한다."""
+        with self.tracker.lock:
+            tracker = dict(self.tracker.stat)
+        cir, _, _ = self.sensors.status()
+        counters = {'tracker': tracker, 'cir': cir}
+        if self.performance is not None:
+            started = time.monotonic_ns()
+            counters['performance'] = self.performance.snapshot()
+            self.performance.observe('performance.snapshot', started, time.monotonic_ns())
+        if self.logger is not None:
+            self.logger.record_counters(counters)
+
+    def print_performance(self):
+        """종료 시 첫 수신·첫 측위 지연과 주요 단계의 평균 시간을 표시한다."""
+        stats = self.performance.snapshot()
+        checks = stats.get('checkpoints_ns', {})
+        origin = checks.get('program_start')
+        if origin is not None:
+            for key, label in (('first_report', '첫 보고'), ('first_measurement', '첫 측정'), ('first_fix', '첫 좌표')):
+                if key in checks:
+                    print(f'시작→{label} {(checks[key] - origin) / 1e6:.3f} ms')
+        for stage, values in stats.get('durations', {}).items():
+            print(f'{stage} 평균 {values["mean_ns"] / 1e6:.3f} ms ({values["count"]:,}건)')
+
+    def finish(self):
+        """모든 수신 스레드가 끝나면 남은 좌표까지 저장하고 최근 좌표의 산포를 출력한다."""
+        self.stop.set()
+        for thread in self.readers:
+            thread.join()
+        self.publish_fixes(show=False)
+        if self.logger is not None:
+            self.logger.flush()
+            self.save_counters()
+            self.logger.flush()
+            print(f'저장: {self.logger.path}')
+        if self.performance is not None:
+            self.print_performance()
+        if self.recent:
+            (mx, my), spread, _ = position_spread(self.recent)
+            print(f'최근 {len(self.recent)}개  중앙값 ({mx:+.3f}, {my:+.3f}) m   산포 {spread * 100:.1f} cm')
+
+    def run(self, devices: Devices | None = None):
+        """시리얼 장치와 웹 서버를 열고, 종료나 연결 해제 시 수신 스레드와 기록 파일을 정리한다."""
+        import serial
+        from serial.tools import list_ports
+
+        #[1]: 장치 확인 후 웹 서버와 센서 처리 시작
+        if devices is None:
+            ports, registered, tag_port = self.find_anchors(list_ports)
+        else:
+            ports, registered, tag_port = devices.anchors, devices.registered, devices.tag
+        with ExitStack() as resources:
+            try:
+                self.viewer.start()
+            except OSError as error:
+                raise RuntimeError(f'웹 서버 시작 실패 (포트 {self.viewer.port}): {error}') from error
+            resources.callback(self.viewer.close)
+            if self.config.save_logs:
+                metadata = self.recording_metadata(ports, registered, tag_port)
+                started = time.monotonic_ns() if self.performance is not None else None
+                self.logger = self.recording.open(
+                    LOG_DIR, replace(self.config, device_group=self.group,
+                                     tag_k_m=self.tracker.tag_k, ant_delay_m=self.tracker.delta),
+                    metadata=metadata,
+                    on_sensor=self.viewer.publish_sensor, performance=self.performance,
+                )
+                if self.performance is not None:
+                    self.performance.observe('logging.open', started, time.monotonic_ns())
+                self.sensors = self.logger
+                self.viewer.filename = self.logger.path.name
+            else:
+                self.sensors = SensorLog(on_sensor=self.viewer.publish_sensor)
+            resources.callback(self.sensors.close)
+            self.print_start(registered.get('TAG'), tag_port)
+
+            #[2]: 중단 또는 연결 해제 시 마지막 좌표까지 저장
+            try:
+                if self.performance is not None:
+                    self.performance.checkpoint('runtime_start', time.monotonic_ns())
+                self.receive(serial, ports)
+            except KeyboardInterrupt:
+                print('\n종료')
+            finally:
+                self.finish()

@@ -1,4 +1,4 @@
-"""Scan DWM3001CDK serial ports, report traffic, and switch running apps."""
+"""DWM3001CDK의 연결 포트와 수신 상태를 확인하고 실행 모드를 설정한다."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
 
+#[1]: 장치 모드와 시리얼 응답 형식
 TAG_MAC = 0x0002
 IDLE_APPS = ("NONE", "IDLE")
 MODE_CHOICES = {
@@ -47,6 +48,8 @@ LSTN = re.compile(
 
 @dataclass
 class Traffic:
+    """한 포트에서 관측한 송수신 건수와 태그 Blink 번호를 모은다."""
+
     rx: Counter = field(default_factory=Counter)
     tx: int = 0
     tx_timeouts: int = 0
@@ -55,7 +58,10 @@ class Traffic:
 
 
 class SerialReader:
+    """시리얼 응답을 줄 단위로 해석해 모드와 수신 통계를 갱신한다."""
+
     def __init__(self, connection):
+        """connection (Serial)에 대한 응답 버퍼와 수신 통계를 초기화한다."""
         self.connection = connection
         self.pending = b""
         self.status_payload = b""
@@ -66,9 +72,11 @@ class SerialReader:
 
     @property
     def app(self):
+        """마지막 STAT 응답에 포함된 현재 앱을 반환한다."""
         return self.info["Current App"].strip().upper() if self.info else ""
 
     def read(self):
+        """시리얼 청크에서 완성된 줄을 해석하고 나머지 바이트를 보존한다."""
         chunk = self.connection.read(min(self.connection.in_waiting or 1, 4096))
         lines = (self.pending + chunk).split(b"\n")
         self.pending = lines.pop()
@@ -78,15 +86,16 @@ class SerialReader:
             self.pending = b""
             self.traffic.malformed += 1
 
-    def process_line(self, line):
+    def process_line(self, line: bytes):
+        """line (LF를 뺀 원시 응답 한 줄)에서 상태, 송수신 보고 또는 동기 설정을 읽는다."""
+        #[1]: 중간부터 받은 보고를 건너뛰고 STAT 헤더 시작점 확인
         if match := STATUS.search(line):
-            # After reopening CDC, a partial report can precede the next STAT header.
             self.status_length = int(match[1], 16)
             self.status_payload = b""
             self.process_status_payload(line[match.end():])
             return
+        #[2]: 끝의 CRLF까지 포함한 길이를 확인하고 송신 장치별 수신 건수 집계
         if match := LSTN.search(line):
-            # The listener includes the final CRLF in its advertised length.
             payload_length = len(line) - match.start("payload") + 1
             if int(match["length"], 16) == payload_length:
                 frame = bytes.fromhex(match["frame"].replace(b",", b"").decode("ascii"))
@@ -100,6 +109,7 @@ class SerialReader:
             else:
                 self.traffic.malformed += 1
             return
+        #[3]: TXTS 성공·타임아웃과 동기 마스터 상태
         if match := TXTS.search(line):
             if match[1]:
                 self.traffic.tx_timeouts += 1
@@ -115,11 +125,12 @@ class SerialReader:
 
         self.process_status_payload(line)
 
-    def process_status_payload(self, line):
+    def process_status_payload(self, line: bytes):
+        """line을 모아 STAT 헤더에 지정된 길이만큼 JSON을 읽는다."""
         if not self.status_length:
             return
 
-        # STAT spans multiple lines and advertises the JSON length without its trailing CRLF.
+        #[1]: 끝의 CRLF를 제외한 길이로 여러 줄의 JSON 응답 조립
         self.status_payload += line + b"\n"
         if len(self.status_payload) < self.status_length:
             return
@@ -134,7 +145,8 @@ class SerialReader:
         self.status_length = 0
         self.status_payload = b""
 
-    def query(self, command, response, timeout):
+    def query(self, command: bytes, response: str, timeout: float):
+        """command를 보내고 timeout초 안에 response 필드가 갱신되는지 확인한다."""
         setattr(self, response, None)
         started = monotonic()
         self.send(command)
@@ -142,18 +154,22 @@ class SerialReader:
             self.read()
         return getattr(self, response) is not None
 
-    def send(self, command):
+    def send(self, command: bytes):
+        """시리얼 명령 command에 CR을 붙여 보낸다."""
         self.connection.write(command + b"\r")
 
 
 @contextmanager
 def open_reader(serial, port, args):
+    """serial 모듈과 args의 baud로 port를 열고 사용 후 닫는다."""
     with closing(open_serial_port(serial, port, baudrate=args.baud, timeout=0.05, write_timeout=args.timeout)) as connection:
         yield SerialReader(connection)
 
 
 @dataclass
 class Result:
+    """포트 하나의 장치·모드·교신 상태와 발견한 오류를 담는다."""
+
     port: str
     serial_number: str = ""
     app: str = ""
@@ -164,6 +180,7 @@ class Result:
 
 
 def query_with_retry(reader, command, response, timeout):
+    """reader에 명령 command를 보내고 timeout초 내에 응답 필드 response를 확인한다."""
     deadline = monotonic() + timeout
     if reader.query(command, response, timeout / 2):
         return True
@@ -741,13 +758,20 @@ def interactive_menu(serial, list_ports, args):
                 scan = rescan()
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """검색할 장치, UART 속도와 응답 시간에 필요한 옵션을 정의한다."""
     parser = argparse.ArgumentParser(description="연결된 DWM3001CDK를 진단하고 실행 모드를 전환합니다.")
     parser.add_argument("--port", action="append", help="표시할 J9/J20 포트만 지정. 여러 번 지정 가능")
     parser.add_argument("--baud", type=int, default=BAUD, help=f"UART 속도 (기본 {BAUD})")
     parser.add_argument("--seconds", type=positive_seconds, default=3.0, help="UWB 관측 시간 (기본 3초)")
     parser.add_argument("--timeout", type=positive_seconds, default=1.0, help="명령당 응답 대기 시간 (기본 1초)")
     parser.add_argument("--scan-only", action="store_true", help="상태만 표시하고 종료")
+    return parser
+
+
+def main():
+    """장치를 한 번 검색하거나 스캔과 모드 설정 메뉴를 시작한다."""
+    parser = build_parser()
     args = parser.parse_args()
     if args.baud <= 0:
         parser.error("--baud에는 양의 정수를 지정하세요.")

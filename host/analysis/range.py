@@ -42,7 +42,7 @@ from ..common.protocol import read_timestamp, unwrap_packet_sequence, unwrapper
 DEBUG = False
 MASTER = load_run_config().master
 
-# 앵커 이름이 붙은 보고 형식
+#[1]: 앵커 이름이 붙은 보고 형식
 
 LINE_RE = re.compile(
     r'\[(?P<rx>RX\d)\]\s+JS[0-9A-Fa-f]{4}'
@@ -64,7 +64,7 @@ def parse(path):
     """
     tx_raw, rep_raw, bl_raw = [], [], []
     uw = defaultdict(unwrapper)
-    # ⚠️ t1(송신)과 t4(수신)는 태그의 같은 카운터다.
+    #[1]: ⚠️ t1(송신)과 t4(수신)는 태그의 같은 카운터다.
     #    별개 unwrapper 를 쓰면 스케일이 2^40 배수만큼 어긋나
     #    searchsorted 가 엉뚱한 창을 고른다.
     #    마스터 TX/RX 에서 이미 겪은 것과 같은 버그.
@@ -113,12 +113,12 @@ def parse(path):
                 rep_raw.append(None)
                 continue
             seen.add(key)
-            # t1(직전 blink 송신) < t4(그 뒤 동기 수신) 순으로 단조
+            #[1]: t1(직전 blink 송신) < t4(그 뒤 동기 수신) 순으로 단조
             v1 = uw_tag(t1)
             v4 = uw_tag(t4)
             rep_raw.append((v1, a[I_SSEQ], v4, a[I_PSEQ]))
 
-    # seq → 단조 인덱스
+    #[2]: seq → 단조 인덱스
     g_tx = unwrap_packet_sequence(s for _, s in tx_raw)
     tx = {g: t for g, (t, _) in zip(g_tx, tx_raw)}
 
@@ -142,7 +142,7 @@ def parse(path):
     return tx, blink, rep
 
 
-# 태그 시계 보정과 거리 산출
+#[2]: 태그 시계 보정과 거리 산출
 
 def build_tag_model(tx, rep):
     """태그 sync 인덱스와 마스터 TXTS 인덱스의 바퀴 차이를 맞춘다.
@@ -173,7 +173,7 @@ def build_tag_model(tx, rep):
     if not cands:
         return [], [], None
 
-    # ① 드리프트가 가능한 범위인 것 우선 ② 짝이 많은 것 ③ 잔차 작은 것
+    #[1]: ① 드리프트가 가능한 범위인 것 우선 ② 짝이 많은 것 ③ 잔차 작은 것
     cands.sort(key=lambda z: (z[0], -z[5], z[1]))
     bad, res, sh, ppm, pts, n = cands[0]
 
@@ -184,7 +184,7 @@ def build_tag_model(tx, rep):
 
     pts.sort()
 
-    # 불연속 구간 제거.
+    #[2]: 불연속 구간 제거.
     # 태그 리셋·wrap 오판 등으로 offset 이 통째로 점프하면 그 뒤가
     # 전부 오염된다. 연속된 구간 중 가장 긴 것만 사용한다.
     o = np.array([p[1] for p in pts], float)
@@ -207,6 +207,7 @@ def build_tag_model(tx, rep):
 
 
 def analyze(path, true_d=None, label=''):
+    """path (원시 TXT)의 왕복 거리와 산포를 계산한다. true_d는 선택한 참값 거리 [m]다."""
     print('=' * 70)
     print(f'  {label or path}')
     print('=' * 70)
@@ -219,7 +220,7 @@ def analyze(path, true_d=None, label=''):
         print('짝 부족 — sync_seq 와 TXTS 가 안 맞습니다.')
         return None
     sh, _ = info
-    # 전체 회귀는 로그 중간의 불연속 하나에 망가진다.
+    #[1]: 전체 회귀는 로그 중간의 불연속 하나에 망가진다.
     # 실제 계산과 같은 국소 창의 기울기 중앙값을 쓴다.
     sl = []
     for a in range(0, len(mt) - CLOCK_WINDOW, max(1, len(mt) // 200)):
@@ -233,7 +234,7 @@ def analyze(path, true_d=None, label=''):
     if abs(ppm) > 50:
         print('  ⚠️ 물리적으로 불가능. 짝맞춤을 의심하세요.')
 
-    # blink 주기 (진단용)
+    #[2]: blink 주기 (진단용)
     gk = sorted(blink)
     per = ((blink[gk[-1]] - blink[gk[0]]) / (gk[-1] - gk[0])
            if len(gk) > 20 else None)
@@ -242,7 +243,7 @@ def analyze(path, true_d=None, label=''):
     n_off = n_miss = 0
     dbg = []
     for gb, t1, gs_, t4, pseq in rep:
-        # 태그가 보고한 pseq 로 어느 blink 인지 특정한다.
+        #[1]: 태그가 보고한 pseq 로 어느 blink 인지 특정한다.
         # g % SEQ_WRAP == seq 이므로 gb 이하에서 pseq 와 맞는 g 를 찾는다.
         # "무조건 gb−1" 로 가정하면 태그가 송신을 건너뛴 회차에서 어긋난다.
         gp = gb - ((gb - pseq) % SEQ_WRAP)
@@ -307,7 +308,7 @@ def analyze(path, true_d=None, label=''):
     return {'tof': med, 'std': t.std(), 'n': len(t), 'true': true_d}
 
 
-# 참값 거리와 비교
+#[3]: 참값 거리와 비교
 
 def multi(specs):
     """여러 지점을 회귀로 처리한다. 두 점보다 자 측정 오차에 강하다."""
@@ -355,6 +356,7 @@ def multi(specs):
 
 
 def main():
+    """지정한 로그의 거리 분석 또는 여러 참값의 보정 분석을 실행한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument('log', nargs='?')
     ap.add_argument('--true', type=float, default=None,

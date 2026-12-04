@@ -1,0 +1,194 @@
+"""버전이 표시된 UWB 바이너리 로그의 헤더와 레코드를 다룬다."""
+
+from base64 import b64encode
+from dataclasses import asdict, dataclass
+import json
+import math
+import os
+from struct import Struct
+import time
+from typing import BinaryIO
+from zlib import crc32
+
+from .config import RunConfig, parse_run_config
+from .protocol import LINE_RE, TXTS_RE
+from .sensors import CIR_SAMPLE_BYTES, MAX_REPORT_BYTES, TAG_MAC
+
+
+#[1]: 파일 헤더와 리틀엔디언 레코드 구조
+MAGIC = b'UWBLOG\x00\x02'
+OLD_MAGIC = b'UWBLOG\x00\x01'
+SIZE = Struct('<H')
+HEADER_V1 = Struct('<BBdHI')
+HEADER = Struct('<BBdQHI')
+FIX = Struct('<q12d')
+FIX_COMPARISON = Struct('<3d')  # 같은 Blink의 예측 미적용 x, y, 마스터 거리 [m]
+IMU = Struct('<BQhhh')
+CIR_HEADER = Struct('<BQ')
+GROUND_TRUTH = Struct('<ddd')
+KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters')
+ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
+MAX_METADATA = 16 * 1024
+
+
+@dataclass(frozen=True)
+class Record:
+    """바이너리 레코드의 종류, 앵커, 호스트 시각 [s], 페이로드를 담는다."""
+
+    kind: str
+    anchor: str
+    wall: float
+    payload: bytes
+    recorded_mono_ns: int | None = None
+
+
+def write_header(stream: BinaryIO, config: RunConfig, metadata: dict | None = None):
+    """로그를 재생할 때 사용할 앵커 배치·역할과 보정값을 파일 헤더에 넣는다."""
+    header = dict(asdict(config), metadata=metadata or {})
+    data = json.dumps(header, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    if len(data) > MAX_METADATA:
+        raise ValueError('로그 설정 헤더가 너무 큽니다.')
+    stream.write(MAGIC + SIZE.pack(len(data)) + data)
+
+
+def read_header(stream: BinaryIO) -> RunConfig:
+    """로그의 형식 버전과 설정을 읽고 첫 레코드 위치에 맞춘다."""
+    return read_log_header(stream)[0]
+
+
+def read_log_header(stream: BinaryIO) -> tuple[RunConfig, dict]:
+    """로그의 측위 설정과 실행 메타데이터를 읽는다. 기존 버전도 지원한다."""
+    if stream.read(len(MAGIC)) not in (MAGIC, OLD_MAGIC):
+        raise ValueError('지원하는 UWB 바이너리 로그가 아닙니다.')
+    raw = stream.read(SIZE.size)
+    if len(raw) != SIZE.size:
+        raise ValueError('바이너리 로그 헤더가 잘렸습니다.')
+    length, = SIZE.unpack(raw)
+    if not 0 < length <= MAX_METADATA:
+        raise ValueError('바이너리 로그 헤더의 길이가 잘못됐습니다.')
+    metadata = stream.read(length)
+    if len(metadata) != length:
+        raise ValueError('바이너리 로그 설정이 잘렸습니다.')
+    data = json.loads(metadata)
+    config = parse_run_config(data)
+    session = data.get('metadata', {})
+    if not isinstance(session, dict):
+        raise ValueError('로그 메타데이터 형식이 잘못됐습니다.')
+    return config, session
+
+
+def write_record(stream: BinaryIO, kind: str, anchor: str, wall: float, payload: bytes):
+    """시각과 페이로드 길이를 포함한 레코드 한 건을 덧붙인다."""
+    stream.write(HEADER.pack(KINDS.index(kind), ANCHORS.index(anchor), wall, time.monotonic_ns(),
+                             len(payload), crc32(payload)) + payload)
+
+
+def read_records(stream: BinaryIO, *, kinds: set[str] | None = None):
+    """현재 위치부터 (파일 위치, Record)를 순회한다. kinds에 없는 페이로드는 건너뛴다."""
+    offset = stream.tell()
+    stream.seek(0)
+    magic = stream.read(len(MAGIC))
+    stream.seek(offset)
+    if magic == MAGIC:
+        record_header = HEADER
+    elif magic == OLD_MAGIC:
+        record_header = HEADER_V1
+    else:
+        raise ValueError('지원하는 UWB 바이너리 로그가 아닙니다.')
+    end = os.fstat(stream.fileno()).st_size
+    while stream.tell() + record_header.size <= end:
+        offset = stream.tell()
+        header = stream.read(record_header.size)
+        if len(header) != record_header.size:
+            return
+        if record_header is HEADER:
+            kind, anchor, wall, mono_ns, size, checksum = HEADER.unpack(header)
+        else:
+            kind, anchor, wall, size, checksum = HEADER_V1.unpack(header)
+            mono_ns = None
+        if not (0 < kind < len(KINDS) and anchor < len(ANCHORS)
+                and math.isfinite(wall) and size <= MAX_REPORT_BYTES):
+            raise ValueError(f'바이너리 로그 레코드 헤더가 손상됐습니다 ({offset} B).')
+        if not valid_record_size(KINDS[kind], anchor, size):
+            raise ValueError(f'바이너리 로그 레코드 길이가 잘못됐습니다 ({offset} B).')
+        if stream.tell() + size > end:
+            return
+        if kinds is not None and KINDS[kind] not in kinds:
+            yield offset, Record(KINDS[kind], ANCHORS[anchor], wall, b'', mono_ns)
+            stream.seek(size, os.SEEK_CUR)
+            continue
+
+        payload = stream.read(size)
+        if len(payload) != size:
+            return
+        if crc32(payload) != checksum:
+            raise ValueError(f'바이너리 로그 레코드 검사가 실패했습니다 ({offset} B).')
+        yield offset, Record(KINDS[kind], ANCHORS[anchor], wall, payload, mono_ns)
+
+
+def valid_record_size(kind: str, anchor: int, size: int) -> bool:
+    """레코드 종류별 앵커 번호와 페이로드 길이를 확인한다."""
+    if kind == 'fix':
+        return anchor == 0 and size in (FIX.size, FIX.size + FIX_COMPARISON.size)
+    if kind == 'ground_truth':
+        return anchor == 0 and size == GROUND_TRUTH.size
+    if kind == 'counters':
+        return anchor == 0 and size > 0
+    if anchor == 0:
+        return False
+    if kind == 'imu':
+        return size == IMU.size
+    if kind == 'cir':
+        return size in (CIR_HEADER.size + 992 * CIR_SAMPLE_BYTES, CIR_HEADER.size + 1016 * CIR_SAMPLE_BYTES)
+    return size > 0
+
+
+def ground_truth_fields(record: Record) -> dict:
+    """참값 좌표를 미터 단위로 복원한다. 높이 미입력은 None이다."""
+    x, y, z = GROUND_TRUTH.unpack(record.payload)
+    return dict(wall=record.wall, x=x, y=y, z=z if math.isfinite(z) else None)
+
+
+def fix_fields(record: Record, config: RunConfig) -> dict:
+    """좌표 레코드를 기존 CSV와 같은 거리·보정값·앵커별 필드로 펼친다."""
+    seq, x, y, d1, k, delta, *values = FIX.unpack_from(record.payload)
+    fields = dict(wall=record.wall, seq=seq, x=x, y=y, d1=d1, tof1=2 * d1 + k, k=k, delta=delta,
+                  **{f'dt_{name}': value for name, value in zip(config.slaves, values[:3])},
+                  **{f'rsl_{name}': value for name, value in zip((config.master, *config.slaves), values[3:])})
+    if len(record.payload) > FIX.size:
+        x, y, d1 = FIX_COMPARISON.unpack_from(record.payload, FIX.size)
+        fields.update(x_no_prediction=x, y_no_prediction=y, d1_no_prediction=d1)
+    return fields
+
+
+def sensor_fields(record: Record) -> dict:
+    """IMU 또는 CIR 레코드를 웹 뷰어와 내보내기에서 사용할 센서 행으로 변환한다."""
+    if record.kind == 'imu':
+        seq, ts, *axes = IMU.unpack(record.payload)
+        data = {'xyz_mg': axes}
+    else:
+        seq, ts = CIR_HEADER.unpack_from(record.payload)
+        iq = record.payload[CIR_HEADER.size:]
+        data = {'samples': len(iq) // CIR_SAMPLE_BYTES, 'iq48_base64': b64encode(iq).decode('ascii')}
+    return dict(kind=record.kind, anchor=record.anchor, wall_s=record.wall, blink_seq=seq, rx_ts40=ts,
+                tag_mac=TAG_MAC, **data)
+
+
+def report_kind(line: str) -> str:
+    """원시 보고를 TXTS, LSTN 또는 기타 보고로 구분한다."""
+    if line.startswith('TXTS:') or TXTS_RE.search(line):
+        return 'txts'
+    if LINE_RE.search(line):
+        return 'lstn'
+    return 'raw'
+
+
+def iq_samples(payload: bytes):
+    """CIR 레코드에서 순서대로 (I, Q) 부호 있는 18비트 표본 쌍을 복원한다."""
+    def signed18(part: bytes) -> int:
+        """3바이트 표본 part의 18비트 부호를 확장한다."""
+        word = int.from_bytes(part, 'little') & 0x3ffff
+        return word - 0x40000 if word & 0x20000 else word
+
+    for offset in range(CIR_HEADER.size, len(payload), CIR_SAMPLE_BYTES):
+        yield signed18(payload[offset:offset + 3]), signed18(payload[offset + 3:offset + 6])
