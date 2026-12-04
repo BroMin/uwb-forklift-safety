@@ -27,6 +27,7 @@ struct hal_usb_s
     void (*receive)(void);
     void (*update)(void);
     bool (*isTxBufferEmpty)(void);
+    uint32_t (*getPortSession)(void);
     /* Register a callback that runs in the USB event context and must not block. */
     void (*setTxDoneCallback)(UsbTxDoneCallback callback);
 };

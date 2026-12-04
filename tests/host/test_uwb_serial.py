@@ -194,16 +194,16 @@ class J20HostTests(unittest.TestCase):
         }
         for index, (role, chunks) in enumerate(streams.items(), 1):
             stop = threading.Event()
-            port = Mock()
+            port = Mock(in_waiting=0)
             serial = SimpleNamespace(Serial=Mock(return_value=port), SerialException=OSError)
 
-            def readline():
+            def read(_):
                 chunk = chunks.pop(0)
                 if not chunks:
                     stop.set()
                 return chunk
 
-            port.readline.side_effect = readline
+            port.read.side_effect = read
             with redirect_stdout(io.StringIO()):
                 logger.log_port(serial, f"COM{index}", role, stop, log, log_lock)
             self.assertEqual(port.port, f"COM{index}")

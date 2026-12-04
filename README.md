@@ -400,6 +400,45 @@ python3 host/logger.py --mode 2
 python3 -m host.analysis.position ~/uwb_logs/uwb_YYYYMMDD_HHMMSS_ffffff.txt --check
 ```
 
+### 앵커별 CIR 및 태그 가속도 수집
+
+J20으로 연결한 앵커를 `LISTENER`로 실행하고 태그를 `SIMPLETX`로 실행한다.
+태그와 앵커에는 센서 수집을 지원하는 펌웨어가 필요하다. `--cir`를 지정하면
+연결된 RX1~RX4의 CIR 수집을 한 번에 켜고 정상 종료 시 끈다.
+
+```bash
+python3 host/realtime.py --cir --plot
+python3 host/logger.py --cir
+```
+
+두 명령은 같은 앵커 포트를 사용하므로 필요한 쪽을 하나 실행한다.
+`--plot`을 사용하면 측위 창과 별도로 RX1~RX4의 최신 CIR 크기를 2×2로 표시한다.
+가로축은 CIR 표본 번호이고 세로축은 I/Q로 구한 크기다. 각 패널에는 해당 Blink 번호를 표시한다.
+디스플레이 없이 실행할 때는 `--plot`을 빼면 수집 파일과 터미널 수신 건수를 확인할 수 있다.
+
+SSH 환경에서는 두 터미널에서 다음을 실행한다.
+
+```bash
+python3 host/realtime.py --cir
+python3 host/web.py
+```
+
+브라우저에서 웹 뷰어를 열면 기존 측위 화면 오른쪽에 RX1~RX4의 최신 CIR을
+위에서 아래로 표시한다. 가운데에는 태그의 X/Y/Z 가속도 최신값(mg)과
+최근 5초 파형을 표시한다. 좌표 CSV와 실행 시각이 같은 센서 로그를 사용한다.
+VS Code Remote SSH에서는 포트 8000을 포워딩한 뒤 로컬 브라우저에서 열 수 있다.
+
+실시간 측위는 `~/uwb_logs/sensor_*.jsonl`에 CIR과 태그 가속도를 저장한다.
+CIR 행에는 앵커 이름, Blink 번호, 앵커의 40비트 수신 시각과 Ipatov
+I/Q 원시 데이터(`iq48_base64`)가 들어간다. 표본당 실수부와 허수부가
+각 3바이트이고, 64 MHz PRF에서는 1,016개 표본을 읽는다.
+원시 로거에는 기존 `LSTN`/`TXTS` 보고와 함께 `CIR:` 줄을 기록한다.
+
+가속도는 태그의 LIS2DH12에서 읽은 X/Y/Z 값(mg)을 Blink 확장 필드로 보낸다.
+IMU 로그에는 같은 값을 중복 저장하지 않도록 마스터에서 수신한 보고를 사용한다.
+`--cir` 없이 실시간 측위를 실행해도 태그 가속도는 수신한다.
+CIR은 USB 송신 큐가 밀리면 해당 표본을 건너뛸 수 있으므로 앵커별 수신 건수를 확인한다.
+
 ### 테스트 메뉴와 시리얼 대역폭
 
 저장소 루트에서 `python3 tests/run_tests.py`를 실행한다. 번호 하나, 여러 번호 (`1, 2`),

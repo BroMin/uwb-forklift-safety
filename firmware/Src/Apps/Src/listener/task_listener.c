@@ -16,6 +16,8 @@
 #include "app.h"
 #include "usb_uart_tx.h"
 #include "listener.h"
+#include "listener_cir.h"
+#include "driver_app_config.h"
 #include "task_signal.h"
 #include "deca_dbg.h"
 #include "deca_device_api.h"
@@ -32,6 +34,122 @@
 #include "qpwr.h"
 
 static task_signal_t listenerTask;
+
+#ifdef USB_ENABLE
+#define CIR_SAMPLE_BYTES 6
+#define CIR_HEADER_BYTES 48
+#define CIR_BASE64_BYTES (4 * (DWT_CIR_LEN_MAX * CIR_SAMPLE_BYTES / 3))
+
+/* One pending capture per board. Report processing runs outside the radio ISR. */
+static volatile enum {CIR_IDLE, CIR_PENDING, CIR_REPORTING} cir_state;
+static volatile uint32_t cir_session;
+static uint32_t cir_capture_session;
+static uint8_t cir_seq;
+static uint8_t cir_ts[5];
+static uint8_t cir_line[CIR_HEADER_BYTES + CIR_BASE64_BYTES + 2];
+
+void listener_set_cir(bool enabled)
+{
+    /* A new USB open must explicitly request capture again. */
+    cir_session = enabled ? usb_report_session() : 0;
+}
+
+bool listener_get_cir(void)
+{
+    return cir_session != 0 && cir_session == usb_report_session();
+}
+
+bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet)
+{
+    const uint8_t *data = packet->msg.data;
+    if (cir_state != CIR_IDLE || !listener_get_cir() ||
+        (packet->rxDataLen != 23 && packet->rxDataLen != 31) ||
+        data[0] != 0x41 || data[1] != 0x88 ||
+        data[3] != 0x26 || data[4] != 0x00 ||
+        data[5] != 0xFF || data[6] != 0xFF ||
+        data[7] != 0x02 || data[8] != 0x00)
+    {
+        return false;
+    }
+
+    cir_capture_session = cir_session;
+    cir_seq = data[2];
+    memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
+    cir_state = CIR_PENDING;
+    return true;
+}
+
+static uint16_t read_pending_cir(void)
+{
+    if (cir_state != CIR_PENDING)
+    {
+        return 0;
+    }
+
+    uint16_t samples = 0;
+    /* The RX callback left the radio idle, so the saved CIR is still current. */
+    bool read_cir = cir_capture_session == cir_session && listener_get_cir() &&
+                    qplatform_uwb_interrupt_disable() == QERR_SUCCESS;
+    if (read_cir)
+    {
+        /* Same PRF selection as the Listener's Ipatov RSSI diagnostics. */
+        samples = get_dwt_config()->rxCode > 8 ? DWT_CIR_LEN_IP_PRF64 : DWT_CIR_LEN_IP_PRF16;
+        if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, 0, samples) != DWT_SUCCESS)
+        {
+            samples = 0;
+        }
+    }
+
+    unsigned int lock = qirq_lock();
+    cir_state = CIR_REPORTING;
+    dwt_rxenable(DWT_START_RX_IMMEDIATE);
+    if (read_cir)
+    {
+        qplatform_uwb_interrupt_enable();
+    }
+    qirq_unlock(lock);
+    return samples;
+}
+
+static void report_pending_cir(uint16_t samples)
+{
+    if (cir_state != CIR_REPORTING)
+    {
+        return;
+    }
+    if (samples && cir_capture_session == cir_session && listener_get_cir())
+    {
+        /* Expand backwards so capture and Base64 share one buffer. */
+        static const char symbols[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        uint8_t *payload = cir_line + CIR_HEADER_BYTES;
+        unsigned int groups = samples * CIR_SAMPLE_BYTES / 3;
+        for (unsigned int group = groups; group > 0;)
+        {
+            --group;
+            const uint8_t *raw = payload + 3 * group;
+            uint32_t value = ((uint32_t)raw[0] << 16) | ((uint32_t)raw[1] << 8) | raw[2];
+            uint8_t *out = payload + 4 * group;
+            out[0] = symbols[value >> 18];
+            out[1] = symbols[(value >> 12) & 63];
+            out[2] = symbols[(value >> 6) & 63];
+            out[3] = symbols[value & 63];
+        }
+
+        char header[CIR_HEADER_BYTES];
+        int header_size = snprintf(header, sizeof(header), "CIR: %02X %02X%02X%02X%02X%02X %u ",
+                                   cir_seq, cir_ts[4], cir_ts[3], cir_ts[2], cir_ts[1], cir_ts[0], samples);
+        if (header_size > 0 && header_size < (int)sizeof(header))
+        {
+            uint8_t *line = payload - header_size;
+            memcpy(line, header, header_size);
+            payload[4 * groups] = '\r';
+            payload[4 * groups + 1] = '\n';
+            try_queue_cir_report(line, header_size + 4 * groups + 2);
+        }
+    }
+    cir_state = CIR_IDLE;
+}
+#endif
 
 volatile bool g_tsync_req       = false;
 volatile bool g_listener_active = false;
@@ -84,6 +202,13 @@ static void sync_tx_once(void)
 
     unsigned int lock = qirq_lock();
 
+#ifdef USB_ENABLE
+    if (cir_state == CIR_PENDING)
+    {
+        qirq_unlock(lock);
+        return;
+    }
+#endif
     dwt_forcetrxoff();
     sync_frame[2] = seq;
     dwt_writetxdata(SYNC_FRAME_LEN - 2, sync_frame, 0);
@@ -220,6 +345,13 @@ static void ListenerTask(void *arg)
     {
         /* 타임아웃을 두어 수신이 없어도 주기적으로 깨어난다. */
         wr = qsignal_wait(listenerTask.signal, &signal_value, SYNC_WAIT_MS);
+        if (wr == QERR_SUCCESS && signal_value == STOP_TASK)
+        {
+            break;
+        }
+#ifdef USB_ENABLE
+        uint16_t cir_samples = read_pending_cir();
+#endif
 
         /* ---- 동기 마스터: 수신 유무와 무관하게 주기적 송신 ---- */
         if (g_sync_master)
@@ -233,12 +365,10 @@ static void ListenerTask(void *arg)
 
         if (wr != QERR_SUCCESS)
         {
+#ifdef USB_ENABLE
+            report_pending_cir(cir_samples);
+#endif
             continue;               /* 타임아웃 — 처리할 패킷 없음 */
-        }
-
-        if (signal_value == STOP_TASK)
-        {
-            break;
         }
 
         lock = qirq_lock();
@@ -281,6 +411,9 @@ static void ListenerTask(void *arg)
             NotifyFlushTask();
         }
 
+#ifdef USB_ENABLE
+        report_pending_cir(cir_samples);
+#endif
         qthread_yield();
     };
 
@@ -333,6 +466,9 @@ static void listener_setup_tasks(void)
 void listener_terminate(void)
 {
     g_sync_master = false;
+#ifdef USB_ENABLE
+    listener_set_cir(false);
+#endif
 
     enum qerr r = qplatform_deinit();
     if (r != QERR_SUCCESS)
@@ -342,6 +478,9 @@ void listener_terminate(void)
     }
 
     terminate_task(&listenerTask);
+#ifdef USB_ENABLE
+    cir_state = CIR_IDLE;
+#endif
     listener_process_terminate();
 
     qplatform_uwb_reset();
@@ -368,7 +507,13 @@ void listener_helper(void const *argument)
     }
 }
 
-static const struct subcommand_group_s listener_subcommands = {"LISTENER Options", &known_subcommands_listener, 2};
+#ifdef USB_ENABLE
+#define LISTENER_SUBCOMMAND_COUNT 3
+#else
+#define LISTENER_SUBCOMMAND_COUNT 2
+#endif
+static const struct subcommand_group_s listener_subcommands = {
+    "LISTENER Options", &known_subcommands_listener, LISTENER_SUBCOMMAND_COUNT};
 
 const app_definition_t helpers_app_listener[] __attribute__((section(".known_apps"))) = {
     {"LISTENER", mAPP, listener_helper, listener_terminate, waitForCommand, command_parser, &listener_subcommands}};

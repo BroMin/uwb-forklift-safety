@@ -11,6 +11,9 @@
 #include "qplatform.h"
 #include "EventManager.h"
 #include "deca_dbg.h"
+#ifdef SIMPLETX_TAG_ACCEL
+#include "tag_accel.h"
+#endif
 
 #define SIMPLETX_TASK_STACK_SIZE 2048
 #define TX_INTERVAL_MS 75
@@ -23,11 +26,17 @@ static void SimpleTXTask(void *arg)
 {
     (void)arg;
     simpletx_exit = 0;
+#ifdef SIMPLETX_TAG_ACCEL
+    tag_accel_start();
+#endif
     while (!simpletx_exit) {
         simpletx_send_frame();
         // Let the UART control and flush tasks run between sends.
         qtime_msleep_yield(TX_INTERVAL_MS);
     }
+#ifdef SIMPLETX_TAG_ACCEL
+    tag_accel_stop();
+#endif
     simpletx_exit = 2;
     while (simpletx_exit == 2) qtime_msleep_yield(1);
 }
