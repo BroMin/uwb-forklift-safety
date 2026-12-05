@@ -15,7 +15,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.common.binlog import (
-    CIR_HEADER, fix_fields, ground_truth_fields, iq_samples, read_header, read_log_header,
+    cir_fields, fix_fields, ground_truth_fields, iq_samples, read_header, read_log_header,
     read_records, report_kind, sensor_fields,
 )
 from host.common.constants import LOG_DIR
@@ -105,7 +105,7 @@ def csv_columns(kinds: set[str]) -> list[str]:
     if 'imu' in kinds:
         fields += ['ax_mg', 'ay_mg', 'az_mg']
     if 'cir' in kinds:
-        fields += ['sample', 'i', 'q']
+        fields += ['sample', 'i', 'q', 'first_path_sample', 'rsl_dbm', 'fsl_dbm']
     if kinds.intersection(('txts', 'lstn', 'raw')):
         fields += ['report']
     if 'txts' in kinds:
@@ -128,9 +128,12 @@ def csv_rows(record, config, base: dict):
         ax, ay, az = imu['xyz_mg']
         yield dict(base, seq=imu['blink_seq'], rx_ts40=imu['rx_ts40'], ax_mg=ax, ay_mg=ay, az_mg=az)
     else:
-        seq, ts = CIR_HEADER.unpack_from(record.payload)
+        seq, ts, window, _ = cir_fields(record.payload)
         base = dict(base, seq=seq, rx_ts40=ts)
-        for index, (i, q) in enumerate(iq_samples(record.payload)):
+        if window:
+            base.update(first_path_sample=window['fp_index_q6'] / 64, rsl_dbm=window['rsl_cdbm'] / 100,
+                        fsl_dbm=window['fsl_cdbm'] / 100)
+        for index, (i, q) in enumerate(iq_samples(record.payload), start=window.get('sample_start', 0)):
             yield dict(base, sample=index, i=i, q=q)
 
 

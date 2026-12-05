@@ -8,9 +8,9 @@ import math
 from pathlib import Path
 import time
 
-from ..common.binlog import CIR_HEADER, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
+from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
 from ..common.config import RunConfig
-from ..common.sensors import SensorLog
+from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
 
 class Logger(SensorLog):
@@ -90,7 +90,11 @@ class Logger(SensorLog):
         """CIR은 원본 I/Q로, IMU는 세 축의 부호 있는 정수 [mg]로 기록한다."""
         seq, ts = row["blink_seq"], row["rx_ts40"]
         kind = row["kind"]
-        payload = CIR_HEADER.pack(seq, ts) + iq if kind == "cir" else IMU.pack(seq, ts, *row["xyz_mg"])
+        if kind == "cir":
+            window = CIR_WINDOW.pack(*(row[key] for key in CIR_WINDOW_KEYS)) if "sample_start" in row else b''
+            payload = CIR_HEADER.pack(seq, ts) + window + iq
+        else:
+            payload = IMU.pack(seq, ts, *row["xyz_mg"])
         self.write_entry(kind, row["anchor"], row["wall_s"], payload)
 
     def write_entry(self, kind, anchor, wall, payload):

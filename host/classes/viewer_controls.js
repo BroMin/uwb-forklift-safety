@@ -163,7 +163,7 @@ function visibleGridLine(from,to,width,height){
   return [start,end].map(t=>from.map((value,axis)=>value+t*delta[axis]));
 }
 
-function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d){
+function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightOrigin=false){
   const {width,height}=view.canvas;
   const pixelsPerMeter=Math.min(width,height)/(2*half)*view.transform.scale;
   const target=85/pixelsPerMeter;
@@ -179,6 +179,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d){
     : [[-originX/pixelsPerMeter,(width-originX)/pixelsPerMeter],
        [(originY-height)/pixelsPerMeter,originY/pixelsPerMeter]];
   const labels=[];
+  const originLines=[];
   ctx.save();
   ctx.font='11px system-ui';
   ctx.strokeStyle='#35352c';
@@ -211,8 +212,11 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d){
         from=[0,y];to=[width,y];
         labelX=5;labelY=Math.min(y,height-24);
       }
-      ctx.moveTo(...from);
-      ctx.lineTo(...to);
+      if(highlightOrigin && mark===0)originLines.push([from,to]);
+      else{
+        ctx.moveTo(...from);
+        ctx.lineTo(...to);
+      }
       if(is3d && axis===1 && mark===0)continue;
       const text=Number(mark.toFixed(decimals))+' m';
       const size=ctx.measureText(text).width;
@@ -223,6 +227,16 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d){
     }
   }
   ctx.stroke();
+  if(originLines.length){
+    ctx.strokeStyle='#6b6b5e';
+    ctx.lineWidth=1.8;
+    ctx.beginPath();
+    for(const [from,to] of originLines){
+      ctx.moveTo(...from);
+      ctx.lineTo(...to);
+    }
+    ctx.stroke();
+  }
   ctx.textAlign='left';
   ctx.textBaseline='middle';
   ctx.strokeStyle='#1c1c16';

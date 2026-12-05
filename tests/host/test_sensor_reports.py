@@ -90,6 +90,34 @@ class SensorReportTests(unittest.TestCase):
                 self.assertIsNone(parse_cir_report(line[:-1] + "."))
         self.assertIsNone(parse_cir_report("CIR: 1"))
 
+    def test_first_path_cir_round_trips_window_and_signal_power(self):
+        samples, first = 160, 750
+        payload = base64.b64encode(bytes(range(6)) * samples).decode('ascii')
+        report = f'CIR2: 7F 0102030405 {samples} {first-32} {first*64+16} -7450 -8125 {payload}'
+        self.assertIsNone(parse_cir_report(report.replace(' 718 ', ' 717 ')))
+        self.assertIsNone(parse_cir_report(report.replace(' -7450 ', ' 7450 ')))
+        edge = base64.b64encode(bytes(range(6)) * 33).decode('ascii')
+        self.assertIsNotNone(parse_cir_report(f'CIR2: 01 0102030405 33 983 64960 -7450 -8125 {edge}'))
+        with TemporaryDirectory() as directory:
+            config = load_run_config()
+            viewer = WebViewer(config)
+            with closing(Logger(directory, config, on_sensor=viewer.publish_sensor)) as log:
+                self.assertTrue(log.record_cir('RX2', report))
+            live = viewer.snapshot()['cir']['RX2']
+            playback = LogPlayback(log.path)
+            replayed = playback.snapshot(0)['cir']['RX2']
+            for key, value in (('sample_start', 718), ('fp_index_q6', 48016),
+                               ('rsl_cdbm', -7450), ('fsl_cdbm', -8125), ('iq48_base64', payload)):
+                self.assertEqual(live[key], value)
+                self.assertEqual(replayed[key], value)
+            output, rows = binlog_to_csv.convert(log.path, None, {'cir'}, {'RX2'}, 0, 1)
+            with output.open(encoding='utf-8', newline='') as source:
+                exported = list(csv.DictReader(source))
+            self.assertEqual(rows, 160)
+            self.assertEqual((exported[0]['sample'], exported[-1]['sample']), ('718', '877'))
+            self.assertEqual((exported[0]['first_path_sample'], exported[0]['rsl_dbm'], exported[0]['fsl_dbm']),
+                             ('750.25', '-74.5', '-81.25'))
+
     def test_chunk_reader_recovers_from_oversize_report(self):
         stop = Event()
         line = (cir_line(1016) + "\r\n").encode()

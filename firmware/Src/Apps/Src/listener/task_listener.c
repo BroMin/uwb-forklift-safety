@@ -37,8 +37,10 @@ static task_signal_t listenerTask;
 
 #ifdef USB_ENABLE
 #define CIR_SAMPLE_BYTES 6
-#define CIR_HEADER_BYTES 48
-#define CIR_BASE64_BYTES (4 * (DWT_CIR_LEN_MAX * CIR_SAMPLE_BYTES / 3))
+#define CIR_SAMPLES_BEFORE 32U
+#define CIR_SAMPLES_FROM_FP 128U
+#define CIR_HEADER_BYTES 64
+#define CIR_BASE64_BYTES (4 * ((CIR_SAMPLES_BEFORE + CIR_SAMPLES_FROM_FP) * CIR_SAMPLE_BYTES / 3))
 
 /* One pending capture per board. Report processing runs outside the radio ISR. */
 static volatile enum {CIR_IDLE, CIR_PENDING, CIR_REPORTING} cir_state;
@@ -46,6 +48,10 @@ static volatile uint32_t cir_session;
 static uint32_t cir_capture_session;
 static uint8_t cir_seq;
 static uint8_t cir_ts[5];
+static uint16_t cir_fp_index_q6;
+static uint16_t cir_first_sample;
+static int cir_rsl100;
+static int cir_fsl100;
 static uint8_t cir_line[CIR_HEADER_BYTES + CIR_BASE64_BYTES + 2];
 
 void listener_set_cir(bool enabled)
@@ -59,10 +65,10 @@ bool listener_get_cir(void)
     return cir_session != 0 && cir_session == usb_report_session();
 }
 
-bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet)
+bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_index_q6)
 {
     const uint8_t *data = packet->msg.data;
-    if (cir_state != CIR_IDLE || !listener_get_cir() ||
+    if (cir_state != CIR_IDLE || !listener_get_cir() || fp_index_q6 == UINT16_MAX ||
         (packet->rxDataLen != 23 && packet->rxDataLen != 31) ||
         data[0] != 0x41 || data[1] != 0x88 ||
         data[3] != 0x26 || data[4] != 0x00 ||
@@ -75,6 +81,9 @@ bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet)
     cir_capture_session = cir_session;
     cir_seq = data[2];
     memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
+    cir_fp_index_q6 = fp_index_q6;
+    cir_rsl100 = packet->rsl100;
+    cir_fsl100 = packet->fsl100;
     cir_state = CIR_PENDING;
     return true;
 }
@@ -93,10 +102,17 @@ static uint16_t read_pending_cir(void)
     if (read_cir)
     {
         /* Same PRF selection as the Listener's Ipatov RSSI diagnostics. */
-        samples = get_dwt_config()->rxCode > 8 ? DWT_CIR_LEN_IP_PRF64 : DWT_CIR_LEN_IP_PRF16;
-        if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, 0, samples) != DWT_SUCCESS)
+        const uint16_t limit = get_dwt_config()->rxCode > 8 ? DWT_CIR_LEN_IP_PRF64 : DWT_CIR_LEN_IP_PRF16;
+        const uint16_t first_path = cir_fp_index_q6 / 64U;
+        if (first_path < limit)
         {
-            samples = 0;
+            cir_first_sample = first_path > CIR_SAMPLES_BEFORE ? first_path - CIR_SAMPLES_BEFORE : 0;
+            const uint16_t end = MIN(limit, first_path + CIR_SAMPLES_FROM_FP);
+            samples = end - cir_first_sample;
+            if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, cir_first_sample, samples) != DWT_SUCCESS)
+            {
+                samples = 0;
+            }
         }
     }
 
@@ -136,8 +152,10 @@ static void report_pending_cir(uint16_t samples)
         }
 
         char header[CIR_HEADER_BYTES];
-        int header_size = snprintf(header, sizeof(header), "CIR: %02X %02X%02X%02X%02X%02X %u ",
-                                   cir_seq, cir_ts[4], cir_ts[3], cir_ts[2], cir_ts[1], cir_ts[0], samples);
+        int header_size = snprintf(header, sizeof(header), "CIR2: %02X %02X%02X%02X%02X%02X %u %u %u %d %d ",
+                                   cir_seq, cir_ts[4], cir_ts[3], cir_ts[2], cir_ts[1], cir_ts[0],
+                                   (unsigned)samples, (unsigned)cir_first_sample, (unsigned)cir_fp_index_q6,
+                                   cir_rsl100, cir_fsl100);
         if (header_size > 0 && header_size < (int)sizeof(header))
         {
             uint8_t *line = payload - header_size;

@@ -16,7 +16,14 @@ ACCEL_HEADER_OFFSET = 21
 ACCEL_HEADER = b"\xa5\x01"
 ACCEL_AXES = Struct(">hhh")
 CIR_SAMPLE_BYTES = 6
-CIR_LINE = re.compile(r"CIR: ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (992|1016) ([A-Za-z0-9+/]+)")
+CIR_FULL_SAMPLES = (992, 1016)
+CIR_PRE_SAMPLES = 32
+CIR_POST_SAMPLES = 128
+CIR_LINE = re.compile(
+    r"(CIR2?): ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (\d{1,4})"
+    r"(?: (\d{1,4}) (\d{1,5}) (-?\d{1,5}) (-?\d{1,5}))? ([A-Za-z0-9+/]+)"
+)
+CIR_WINDOW_KEYS = ("sample_start", "fp_index_q6", "rsl_cdbm", "fsl_cdbm")
 MAX_REPORT_BYTES = 8192
 
 
@@ -43,14 +50,23 @@ def parse_cir_report(line):
 
 
 def decode_cir_report(line: str):
-    """CIR 보고에서 Blink 번호, 시각, 표본 수, Base64와 원본 I/Q 바이트를 반환한다."""
+    """CIR 보고의 Blink 번호, 시각, 표본 수, Base64, I/Q와 첫 경로 창 정보를 반환한다."""
     if len(line) > MAX_REPORT_BYTES or not (match := CIR_LINE.fullmatch(line)):
         return None
-    seq, ts, count, payload = match.groups()
+    mode, seq, ts, count, start, fp_index, rsl, fsl, payload = match.groups()
     samples = int(count)
+    window = {}
+    if mode == 'CIR2':
+        if start is None:
+            return None
+        window = dict(zip(CIR_WINDOW_KEYS, map(int, (start, fp_index, rsl, fsl))))
+    elif start is not None:
+        return None
+    if not valid_cir_geometry(samples, window):
+        return None
     iq = decode_cir_payload(samples, payload)
     if iq is not None:
-        return int(seq, 16), int(ts, 16), samples, payload, iq
+        return int(seq, 16), int(ts, 16), samples, payload, iq, window
     return None
 
 
@@ -59,9 +75,26 @@ def valid_cir_payload(samples, payload):
     return decode_cir_payload(samples, payload) is not None
 
 
+def valid_cir_geometry(samples: int, window: dict) -> bool:
+    """첫 경로 창이 PRF별 어큐뮬레이터 경계 안에서 읽혔는지 확인한다."""
+    if type(samples) is not int:
+        return False
+    if not window:
+        return samples in CIR_FULL_SAMPLES
+    start, index, rsl, fsl = (window.get(key) for key in CIR_WINDOW_KEYS)
+    if any(type(value) is not int for value in (start, index, rsl, fsl)):
+        return False
+    if not (0 <= index < 1 << 16 and -12000 <= rsl <= 0 and -12000 <= fsl <= 0):
+        return False
+    first = index // 64
+    return start == max(0, first - CIR_PRE_SAMPLES) and any(
+        first < limit and start + samples == min(limit, first + CIR_POST_SAMPLES) for limit in CIR_FULL_SAMPLES
+    )
+
+
 def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     """표본 수와 데이터 길이가 맞는 Base64를 원본 I/Q 바이트로 변환한다."""
-    if samples not in (992, 1016) or not isinstance(payload, str):
+    if type(samples) is not int or not 1 <= samples <= max(CIR_FULL_SAMPLES) or not isinstance(payload, str):
         return None
     if len(payload) != samples * CIR_SAMPLE_BYTES * 4 // 3:
         return None
@@ -143,9 +176,9 @@ class SensorLog:
         parsed = decode_cir_report(report)
         if parsed is None:
             return False
-        seq, ts, samples, payload, iq = parsed
+        seq, ts, samples, payload, iq, window = parsed
         with self.lock:
-            self.publish("cir", anchor, seq, ts, iq=iq, samples=samples, iq48_base64=payload)
+            self.publish("cir", anchor, seq, ts, iq=iq, samples=samples, iq48_base64=payload, **window)
             self.cir_counts[anchor] += 1
             self.latest_cir[anchor] = seq, payload
         return True

@@ -65,8 +65,10 @@ static uint8_t tx_frame[] = {
 #define TX_GUARD       200000
 #define RX_GUARD       4000
 
-/* 수신 타임아웃. 단위 약 1.026 us  →  20000 ≈ 20.5 ms */
+/* 수신 타임아웃 단위 약 1.026 us. DW1000 계열 시각 상위 32비트에서 단위당 256 count. */
 #define RX_TIMEOUT_U   20000
+#define UUS_PER_MS    975U
+#define HIGH_TS_PER_UUS 256U
 
 #define RX_ERR_BITS  (DWT_INT_RXPHE_BIT_MASK | DWT_INT_RXFCE_BIT_MASK \
                     | DWT_INT_RXFSL_BIT_MASK | DWT_INT_RXSTO_BIT_MASK \
@@ -110,7 +112,18 @@ error_e simpletx_process_start(void)
 void simpletx_process_terminate(void) { qplatform_deinit(); }
 
 
-void simpletx_send_frame(void)
+static bool listen_for_sync(uint32_t start, uint16_t window)
+{
+    const uint32_t used = (dwt_readsystimestamphi32() - start) / HIGH_TS_PER_UUS;
+    if (used >= window)
+    {
+        return false;
+    }
+    dwt_setrxtimeout((uint16_t)(window - used));
+    return dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_SUCCESS;
+}
+
+void simpletx_send_frame(uint32_t period_ms, bool include_imu)
 {
     static uint8_t prev_seq = 0;
     static uint8_t prev_ts_be[5] = {0};
@@ -123,6 +136,7 @@ void simpletx_send_frame(void)
     uint32_t st;
 
     /* ---------------- 송신 ---------------- */
+    const uint32_t frame_start = dwt_readsystimestamphi32();
     tx_frame[TX_PSEQ_IDX] = prev_seq;
     memcpy(&tx_frame[TX_PTS_IDX], prev_ts_be, 5);
     tx_frame[TX_SSEQ_IDX] = sync_seq;
@@ -131,7 +145,7 @@ void simpletx_send_frame(void)
     uint16_t frame_len = TX_LEGACY_LEN;
 #ifdef SIMPLETX_TAG_ACCEL
     int16_t axes_mg[3];
-    if (tag_accel_read(axes_mg))
+    if (include_imu && tag_accel_read(axes_mg))
     {
         for (unsigned int axis = 0; axis < 3; ++axis)
         {
@@ -141,6 +155,8 @@ void simpletx_send_frame(void)
         }
         frame_len = sizeof(tx_frame);
     }
+#else
+    (void)include_imu;
 #endif
     dwt_writetxdata(frame_len - TX_FCS_LEN, tx_frame, 0);
     dwt_writetxfctrl(frame_len, 0, 0);
@@ -172,7 +188,18 @@ void simpletx_send_frame(void)
     /* ---------------- 수신: 동기 프레임 한 번 듣기 ---------------- */
     dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK
                          | RX_ERR_BITS);
-    dwt_rxenable(DWT_START_RX_IMMEDIATE);
+    const uint32_t listen_start = dwt_readsystimestamphi32();
+    const uint32_t used = (listen_start - frame_start) / HIGH_TS_PER_UUS;
+    const uint32_t budget = period_ms * UUS_PER_MS;
+    if (used >= budget)
+    {
+        return;
+    }
+    const uint16_t window = (budget - used < RX_TIMEOUT_U) ? (uint16_t)(budget - used) : RX_TIMEOUT_U;
+    if (!listen_for_sync(listen_start, window))
+    {
+        return;
+    }
 
     guard = RX_GUARD;
     while (--guard)
@@ -197,15 +224,19 @@ void simpletx_send_frame(void)
 
             /* 다른 태그의 blink → 버리고 계속 듣는다 */
             dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
-            dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            if (!listen_for_sync(listen_start, window))
+                break;
             continue;
         }
 
+        if (st & DWT_INT_RXFTO_BIT_MASK)
+            break;
         /* 수신 오류 → 클리어하고 재무장 */
         if (st & RX_ERR_BITS)
         {
             dwt_writesysstatuslo(RX_ERR_BITS);
-            dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            if (!listen_for_sync(listen_start, window))
+                break;
         }
     }
 

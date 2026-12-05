@@ -1,7 +1,7 @@
 """앵커 수신 스레드, 측위 기록, 실시간 웹 뷰어를 한 실행 동안 관리한다."""
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 import sys
 import threading
@@ -10,6 +10,7 @@ import time
 import numpy as np
 
 from .communication import CommunicationMonitor, PortMonitor
+from .device_control import DeviceControl
 from .logger import Logger
 from .tracker import Tracker
 from .web_viewer import WebViewer, normalize_view
@@ -42,7 +43,7 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         return
     with sensors.lock:
         #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
-        is_cir = line.startswith('CIR: ')
+        is_cir = line.startswith(('CIR: ', 'CIR2: '))
         if is_cir:
             if line == 'CIR: 1':
                 print(f'[{name}] CIR 수집 켜짐')
@@ -70,7 +71,8 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
 
 
 def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
-           sensors: SensorLog, logger: Logger | None = None, performance=None, monitor: PortMonitor | None = None):
+           sensors: SensorLog, logger: Logger | None = None, performance=None, monitor: PortMonitor | None = None,
+           controls: DeviceControl | None = None):
     """J20 앵커 한 대의 보고를 측위기와 센서 처리기에 전달한다.
 
     입력
@@ -82,6 +84,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
         logger (Logger | None) — 파일 저장을 켠 경우의 원시 보고 기록
         performance (Performance | None) — 수신·처리 시각 측정기
         monitor (PortMonitor | None) — 포트별 바이트·보고·버퍼 관측기
+        controls (DeviceControl | None) — 실행 중 장치 제어
     """
     #[1]: 앵커 포트 연결
     try:
@@ -93,14 +96,18 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
 
     #[2]: CIR을 켜고 앵커 보고 수신
     try:
-        with cir_output(connection, monitor=monitor):
+        board = controls.connect(name, lambda command: request_status(connection, command, monitor=monitor)) if controls else nullcontext()
+        with cir_output(connection, monitor=monitor), board as channel:
             status = None
             if logger is not None:
-                status = collect_device_status(connection, name, logger, monitor=monitor)
+                status = collect_device_status(connection, name, logger, monitor=monitor,
+                                               send=channel.send if channel else None)
             first_report = first_measurement = True
             timing = f'report.{name}'
             sampled = 0
             for line in serial_report_lines(connection, stop, monitor=monitor):
+                if channel is not None:
+                    channel.observe(line)
                 if performance is None:
                     handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor)
                 else:
@@ -110,7 +117,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                         performance.checkpoint('first_report', started)
                         first_report = False
                     if first_measurement and ('"LSTN":' in line or
-                                              (line.startswith('CIR: ') and len(line) > 6)):
+                                              (line.startswith(('CIR: ', 'CIR2: ')) and len(line) > 6)):
                         performance.checkpoint(f'first_measurement.{name}', started)
                         performance.checkpoint('first_measurement', started)
                         first_measurement = False
@@ -126,8 +133,20 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
         connection.close()
 
 
+def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl):
+    """등록한 태그의 J20에서 설정 응답을 읽는다. 태그 앱은 실행 중인 상태를 사용한다."""
+    try:
+        with open_serial_port(serial, port, timeout=0.2, write_timeout=1) as connection:
+            with controls.connect('TAG', lambda command: request_status(connection, command)) as channel:
+                channel.send(b'TAGCFG\r')
+                for line in serial_report_lines(connection, stop):
+                    channel.observe(line)
+    except (serial.SerialException, OSError, ValueError) as error:
+        print(f'[TAG] J20 제어 연결 실패 ({port}): {error}', file=sys.stderr)
+
+
 def request_status(connection, command: bytes, *, monitor: PortMonitor | None = None) -> bool:
-    """connection (Serial)에 읽기 전용 상태 명령을 보내고 전송 성공 여부를 반환한다."""
+    """connection (Serial)에 CLI 명령을 보내고 전송 성공 여부를 반환한다."""
     try:
         size = connection.write(command)
         if monitor is not None:
@@ -137,10 +156,14 @@ def request_status(connection, command: bytes, *, monitor: PortMonitor | None = 
         return False
 
 
-def collect_device_status(connection, name: str, logger: Logger, *, monitor: PortMonitor | None = None):
+def collect_device_status(connection, name: str, logger: Logger, *, monitor: PortMonitor | None = None, send=None):
     """name 앵커의 버전을 한 번 읽고 LISTENER 수신 카운터를 5초 간격으로 읽는다."""
+    if send is None:
+        def send(command):
+            return request_status(connection, command, monitor=monitor)
+
     response = DeviceStatus()
-    deadline = time.monotonic() + 2 if request_status(connection, b'STAT\r', monitor=monitor) else 0
+    deadline = time.monotonic() + 2 if send(b'STAT\r') else 0
     next_counters = float('inf')
 
     def observe(line: str):
@@ -154,7 +177,7 @@ def collect_device_status(connection, name: str, logger: Logger, *, monitor: Por
                 next_counters = now
         if now >= next_counters:
             next_counters = now + 5
-            if request_status(connection, b'LSTAT\r', monitor=monitor):
+            if send(b'LSTAT\r'):
                 response = DeviceStatus()
                 deadline = now + 2
 
@@ -194,9 +217,12 @@ class RealtimeSession:
         self.modes = modes or {}
         self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs else {}
         self.logger  = None
-        self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy)
+        self.controls = DeviceControl()
+        self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
+                                 controls=self.controls)
         self.stop    = threading.Event()
         self.readers = []
+        self.tag_thread = None
         self.recent  = deque(maxlen=400)
 
     def find_anchors(self, list_ports):
@@ -225,6 +251,7 @@ class RealtimeSession:
         else:
             print('로그 저장 꺼짐')
         print(f'웹 뷰어 http://localhost:{self.viewer.port}  ·  Ctrl+C 로 종료\n')
+        print(f'원격 웹 장치 제어 코드 {self.controls.access_code}')
         print(f'수신 설정 {self.group} · J20')
         print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
 
@@ -308,18 +335,23 @@ class RealtimeSession:
         else:
             print(f'          마지막 태그 가속도 {age:.1f}초 전')
 
-    def receive(self, serial, ports: dict):
+    def receive(self, serial, ports: dict, tag_port: str | None = None):
         """serial (pyserial)로 ports의 앵커별 수신을 시작하고 좌표와 상태를 주기적으로 갱신한다."""
         #[1]: 앵커당 수신 스레드 한 개
         self.communication = CommunicationMonitor(ports) if self.performance is not None else None
         for name, port in ports.items():
             thread = threading.Thread(
                 target=reader, args=(serial, port, name, self.tracker, self.stop, self.sensors, self.logger,
-                                     self.performance, self.communication.ports[name] if self.communication else None),
+                                     self.performance, self.communication.ports[name] if self.communication else None,
+                                     self.controls),
                 daemon=True,
             )
             thread.start()
             self.readers.append(thread)
+        if tag_port is not None:
+            self.tag_thread = threading.Thread(target=tag_reader, args=(serial, tag_port, self.stop, self.controls),
+                                               daemon=True)
+            self.tag_thread.start()
 
         #[2]: 50 ms마다 좌표 반영, 0.3초마다 파일과 터미널 상태 갱신
         started = last_refresh = time.time()
@@ -378,6 +410,8 @@ class RealtimeSession:
         self.stop.set()
         for thread in self.readers:
             thread.join()
+        if self.tag_thread is not None:
+            self.tag_thread.join()
         self.publish_fixes(show=False)
         if self.logger is not None:
             self.logger.flush()
@@ -428,7 +462,7 @@ class RealtimeSession:
             try:
                 if self.performance is not None:
                     self.performance.checkpoint('runtime_start', time.monotonic_ns())
-                self.receive(serial, ports)
+                self.receive(serial, ports, tag_port)
             except KeyboardInterrupt:
                 print('\n종료')
             finally:

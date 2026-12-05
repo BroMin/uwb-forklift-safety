@@ -104,12 +104,14 @@ class J20HostTests(unittest.TestCase):
         web_viewer.return_value.start.assert_called_once_with()
         web_viewer.return_value.close.assert_called_once_with()
         self.assertEqual(result.exception.code, 1)
-        thread.assert_called_once()
-        thread_args = thread.call_args.kwargs["args"]
+        self.assertEqual(thread.call_count, 2)
+        thread_args = thread.call_args_list[0].kwargs["args"]
         self.assertEqual(thread_args[:3], (serial, "COM4", "RX1"))
         self.assertEqual(thread_args[3].master, "RX3")
         self.assertTrue(thread_args[4].is_set())
-        thread.return_value.join.assert_called_once()
+        self.assertIs(thread.call_args_list[1].kwargs['target'], realtime_session.tag_reader)
+        self.assertEqual(thread.call_args_list[1].kwargs['args'][:2], (serial, "COM7"))
+        self.assertEqual(thread.return_value.join.call_count, 2)
         self.assertEqual((recorded.master, recorded.slaves), ("RX3", ("RX4", "RX1", "RX2")))
         self.assertEqual(metadata["devices"]["RX1"]["j20_serial"], "C9271905EE87")
         self.assertEqual(metadata["devices"]["TAG"]["port"], "COM7")

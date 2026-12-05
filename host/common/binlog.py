@@ -12,7 +12,10 @@ from zlib import crc32
 
 from .config import RunConfig, parse_run_config
 from .protocol import LINE_RE, TXTS_RE
-from .sensors import CIR_SAMPLE_BYTES, MAX_REPORT_BYTES, TAG_MAC
+from .sensors import (
+    CIR_FULL_SAMPLES, CIR_POST_SAMPLES, CIR_PRE_SAMPLES, CIR_SAMPLE_BYTES, CIR_WINDOW_KEYS,
+    MAX_REPORT_BYTES, TAG_MAC, valid_cir_geometry,
+)
 
 
 #[1]: 파일 헤더와 리틀엔디언 레코드 구조
@@ -25,6 +28,8 @@ FIX = Struct('<q12d')
 FIX_COMPARISON = Struct('<3d')  # 같은 Blink의 예측 미적용 x, y, 마스터 거리 [m]
 IMU = Struct('<BQhhh')
 CIR_HEADER = Struct('<BQ')
+CIR_WINDOW = Struct('<HHhh')
+CIR_FULL_SIZES = tuple(CIR_HEADER.size + samples * CIR_SAMPLE_BYTES for samples in CIR_FULL_SAMPLES)
 GROUND_TRUTH = Struct('<ddd')
 KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view')
 ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
@@ -143,7 +148,9 @@ def valid_record_size(kind: str, anchor: int, size: int) -> bool:
     if kind == 'imu':
         return size == IMU.size
     if kind == 'cir':
-        return size in (CIR_HEADER.size + 992 * CIR_SAMPLE_BYTES, CIR_HEADER.size + 1016 * CIR_SAMPLE_BYTES)
+        cropped = size - CIR_HEADER.size - CIR_WINDOW.size
+        return size in CIR_FULL_SIZES or (cropped % CIR_SAMPLE_BYTES == 0 and
+               CIR_PRE_SAMPLES + 1 <= cropped // CIR_SAMPLE_BYTES <= CIR_PRE_SAMPLES + CIR_POST_SAMPLES)
     return size > 0
 
 
@@ -165,15 +172,27 @@ def fix_fields(record: Record, config: RunConfig) -> dict:
     return fields
 
 
+def cir_fields(payload: bytes) -> tuple[int, int, dict, bytes]:
+    """기존 또는 첫 경로 창 CIR의 식별자, 창 메타데이터와 원본 표본을 읽는다."""
+    seq, ts = CIR_HEADER.unpack_from(payload)
+    start = CIR_HEADER.size
+    window = {}
+    if len(payload) not in CIR_FULL_SIZES:
+        window = dict(zip(CIR_WINDOW_KEYS, CIR_WINDOW.unpack_from(payload, start)))
+        start += CIR_WINDOW.size
+        if not valid_cir_geometry((len(payload) - start) // CIR_SAMPLE_BYTES, window):
+            raise ValueError('바이너리 로그의 CIR 구간이 잘못됐습니다.')
+    return seq, ts, window, payload[start:]
+
+
 def sensor_fields(record: Record) -> dict:
     """IMU 또는 CIR 레코드를 웹 뷰어와 내보내기에서 사용할 센서 행으로 변환한다."""
     if record.kind == 'imu':
         seq, ts, *axes = IMU.unpack(record.payload)
         data = {'xyz_mg': axes}
     else:
-        seq, ts = CIR_HEADER.unpack_from(record.payload)
-        iq = record.payload[CIR_HEADER.size:]
-        data = {'samples': len(iq) // CIR_SAMPLE_BYTES, 'iq48_base64': b64encode(iq).decode('ascii')}
+        seq, ts, window, iq = cir_fields(record.payload)
+        data = dict(samples=len(iq) // CIR_SAMPLE_BYTES, iq48_base64=b64encode(iq).decode('ascii'), **window)
     return dict(kind=record.kind, anchor=record.anchor, wall_s=record.wall, blink_seq=seq, rx_ts40=ts,
                 tag_mac=TAG_MAC, **data)
 
@@ -194,5 +213,6 @@ def iq_samples(payload: bytes):
         word = int.from_bytes(part, 'little') & 0x3ffff
         return word - 0x40000 if word & 0x20000 else word
 
-    for offset in range(CIR_HEADER.size, len(payload), CIR_SAMPLE_BYTES):
-        yield signed18(payload[offset:offset + 3]), signed18(payload[offset + 3:offset + 6])
+    _, _, _, iq = cir_fields(payload)
+    for offset in range(0, len(iq), CIR_SAMPLE_BYTES):
+        yield signed18(iq[offset:offset + 3]), signed18(iq[offset + 3:offset + 6])

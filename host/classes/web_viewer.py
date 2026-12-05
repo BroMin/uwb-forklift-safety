@@ -3,6 +3,8 @@
 import argparse
 from collections import deque
 import csv
+import hmac
+import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -15,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
 from ..common.constants import ANCHOR_ROLES
-from ..common.sensors import valid_cir_payload
+from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
@@ -82,9 +84,12 @@ def sensor_record(row):
     record = {'wall_s': stamp, 'blink_seq': seq}
     if kind == 'cir':
         ts, payload = row.get('rx_ts40'), row.get('iq48_base64')
-        if type(ts) is not int or not 0 <= ts < 1 << 40 or not valid_cir_payload(row.get('samples'), payload):
+        samples = row.get('samples')
+        window = {key: row[key] for key in CIR_WINDOW_KEYS if key in row}
+        if (type(ts) is not int or not 0 <= ts < 1 << 40 or not valid_cir_geometry(samples, window)
+                or not valid_cir_payload(samples, payload)):
             return None
-        record.update(rx_ts40=ts, iq48_base64=payload)
+        record.update(rx_ts40=ts, iq48_base64=payload, **window)
     elif kind == 'imu':
         axes = row.get('xyz_mg')
         if (not isinstance(axes, (list, tuple)) or len(axes) != 3
@@ -162,7 +167,7 @@ class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
-                 filename='', library=None, recording_id=None, live=None):
+                 filename='', library=None, recording_id=None, live=None, controls=None):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -176,6 +181,7 @@ class WebViewer:
             library (LogLibrary | None) — 브라우저에서 선택할 수 있는 로그 폴더
             recording_id (str | None)   — 기본으로 선택한 로그의 목록 ID
             live (bool | None)          — 실시간 수신기가 연결된 실행인지 여부
+            controls (DeviceControl | None) — 실행 중 J20 장치 제어
         """
         #[1]: 화면에 표시할 좌표, 센서와 성능 집계
         self.port     = port
@@ -184,6 +190,7 @@ class WebViewer:
         self.library  = library
         self.recording_id = recording_id
         self.live = playback is None if live is None else live
+        self.controls = controls if self.live else None
         self.config = config
         self._span    = span
         self._trail   = trail
@@ -384,6 +391,54 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             except ConnectionError:
                 pass
 
+    def control_code_required(self) -> bool:
+        """SSH 포트 포워딩을 포함한 로컬 접속은 장치 제어 코드를 생략한다."""
+        host = urlsplit('//' + self.headers.get('Host', '')).hostname
+        return host not in ('localhost', '127.0.0.1', '::1') or not ipaddress.ip_address(self.client_address[0]).is_loopback
+
+    def send_control_result(self, result: dict, status: int = 200) -> None:
+        body = json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except ConnectionError:
+            pass
+
+    def do_POST(self):
+        """브라우저와 같은 주소로 온 JSON 설정 요청만 J20에 전달한다."""
+        controls = self.server.viewer.controls
+        if self.path != '/controls' or controls is None:
+            self.send_error(404)
+            return
+        try:
+            host = self.headers.get('Host', '')
+            origin = self.headers.get('Origin')
+            if origin not in (f'http://{host}', f'https://{host}'):
+                self.send_control_result({'error': '뷰어를 연 주소에서 장치를 제어하세요.'}, 403)
+                return
+            code = self.headers.get('X-UWB-Control', '').encode('utf-8')
+            if self.control_code_required() and not hmac.compare_digest(code, controls.access_code.encode('ascii')):
+                self.send_control_result({'error': '실행 터미널의 장치 제어 코드를 입력하세요.'}, 403)
+                return
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 512 or self.headers.get_content_type() != 'application/json':
+                raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
+            result = controls.set(json.loads(self.rfile.read(length)))
+        except ValueError as error:
+            self.send_control_result({'error': str(error)}, 400)
+        except RuntimeError as error:
+            self.send_control_result({'error': str(error)}, 409)
+        except TimeoutError as error:
+            self.send_control_result({'error': str(error)}, 504)
+        except OSError as error:
+            self.send_control_result({'error': str(error)}, 503)
+        else:
+            self.send_control_result(result)
+
     def do_GET(self):
         """화면 또는 브라우저가 요청한 시각의 표시 데이터를 반환한다."""
         viewer = self.server.viewer
@@ -409,6 +464,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     if not math.isfinite(seconds):
                         raise ValueError
                     result = viewer.snapshot(seconds, query=query)
+                elif url.path == '/controls' and viewer.controls is not None:
+                    result = dict(ports=viewer.controls.snapshot(), code_required=self.control_code_required())
                 else:
                     raise FileNotFoundError
                 body = json.dumps(result, allow_nan=False, separators=(',', ':')).encode('utf-8')
