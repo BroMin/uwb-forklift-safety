@@ -15,15 +15,15 @@
 #include "task.h"
 #include <stdio.h>
 #include <string.h>
-#ifdef SIMPLETX_TAG_ACCEL
-#include "tag_accel.h"
+#ifdef BOARD_ACCEL_ENABLED
+#include "board_accel.h"
 #endif
 
 #define SIMPLETX_TASK_STACK_SIZE 2048
 #define TX_INTERVAL_MS 75U
 #define TX_INTERVAL_MAX_MS 10000U
 #define TX_SLEEP_SLICE_MS 20U
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
 #define TAG_IMU_DEFAULT 1U
 #else
 #define TAG_IMU_DEFAULT 0U
@@ -38,7 +38,7 @@ static volatile uint32_t tag_settings = (TX_INTERVAL_MS << 1) | TAG_IMU_DEFAULT;
 static void SimpleTXTask(void *arg)
 {
     (void)arg;
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
     bool imu_started = false;
 #endif
     const uint32_t tick_rate = configTICK_RATE_HZ;
@@ -46,11 +46,11 @@ static void SimpleTXTask(void *arg)
         const uint32_t settings = tag_settings;
         const uint32_t period_ms = settings >> 1;
         const bool use_imu = (settings & 1U) != 0;
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
         if (use_imu != imu_started)
         {
-            if (use_imu) tag_accel_start();
-            else tag_accel_stop();
+            if (use_imu) board_accel_start();
+            else board_accel_stop();
             imu_started = use_imu;
         }
 #endif
@@ -71,8 +71,8 @@ static void SimpleTXTask(void *arg)
         if (!slept && !simpletx_exit)
             qtime_msleep_yield(1);
     }
-#ifdef SIMPLETX_TAG_ACCEL
-    tag_accel_stop();
+#ifdef BOARD_ACCEL_ENABLED
+    board_accel_stop();
 #endif
     simpletx_exit = 2;
     while (simpletx_exit == 2) qtime_msleep_yield(1);

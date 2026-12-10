@@ -12,6 +12,11 @@ add_library(
   task/task_signal.c
 )
 
+if(MY_BOARD STREQUAL "DWM3001CDK")
+  target_sources(app_common PRIVATE app/common/board_accel.c)
+  target_compile_definitions(app_common PUBLIC BOARD_ACCEL_ENABLED=1)
+endif()
+
 if(USE_CLI)
   target_sources(
     app_common PRIVATE cmd/thread_fn.c cmd/cmd.c cmd/cmd_fn.c defaultTask/defaultTask.c

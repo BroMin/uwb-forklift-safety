@@ -31,7 +31,7 @@ CIR_HEADER = Struct('<BQ')
 CIR_WINDOW = Struct('<HHhh')
 CIR_FULL_SIZES = tuple(CIR_HEADER.size + samples * CIR_SAMPLE_BYTES for samples in CIR_FULL_SAMPLES)
 GROUND_TRUTH = Struct('<ddd')
-KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view')
+KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view', 'anchor_imu')
 ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
 MAX_METADATA = 16 * 1024
 
@@ -145,7 +145,7 @@ def valid_record_size(kind: str, anchor: int, size: int) -> bool:
         return anchor == 0 and size > 0
     if anchor == 0:
         return False
-    if kind == 'imu':
+    if kind in ('imu', 'anchor_imu'):
         return size == IMU.size
     if kind == 'cir':
         cropped = size - CIR_HEADER.size - CIR_WINDOW.size
@@ -187,14 +187,15 @@ def cir_fields(payload: bytes) -> tuple[int, int, dict, bytes]:
 
 def sensor_fields(record: Record) -> dict:
     """IMU 또는 CIR 레코드를 웹 뷰어와 내보내기에서 사용할 센서 행으로 변환한다."""
-    if record.kind == 'imu':
+    if record.kind in ('imu', 'anchor_imu'):
         seq, ts, *axes = IMU.unpack(record.payload)
         data = {'xyz_mg': axes}
     else:
         seq, ts, window, iq = cir_fields(record.payload)
         data = dict(samples=len(iq) // CIR_SAMPLE_BYTES, iq48_base64=b64encode(iq).decode('ascii'), **window)
-    return dict(kind=record.kind, anchor=record.anchor, wall_s=record.wall, blink_seq=seq, rx_ts40=ts,
-                tag_mac=TAG_MAC, **data)
+    if record.kind != 'anchor_imu':
+        data['tag_mac'] = TAG_MAC
+    return dict(kind=record.kind, anchor=record.anchor, wall_s=record.wall, blink_seq=seq, rx_ts40=ts, **data)
 
 
 def report_kind(line: str) -> str:

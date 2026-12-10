@@ -221,7 +221,7 @@ const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
 const rotation={yaw:-0.62,pitch:0.88};
-let sensorFrame={pts:[],comparison:[],imu_by_anchor:{},cir:{},server_time:0};
+let sensorFrame={pts:[],comparison:[],anchor_imu:{},cir:{},server_time:0};
 let latestFrame=sensorFrame;
 let graphsPaused=false;
 let mapProjection=null;
@@ -245,7 +245,7 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   const figure=document.createElement('figure');
   figure.className='graph-panel imu-panel';
   figure.dataset.anchor=primary?'TAG':anchor;
-  const heading=primary?'<h2 id="imu-title">태그 가속도 · mg</h2>':'<h3>'+anchor+'</h3>';
+  const heading=primary?'<h2 id="imu-title">태그 가속도 · mg</h2>':'<h3>'+anchor+' 가속도 · mg</h3>';
   const values=['x','y','z'].map(axis=>
     '<div class="imu-axis imu-'+axis+'"><b>'+axis.toUpperCase()+'</b>'+
     '<output aria-label="'+axis.toUpperCase()+' 가속도">—</output></div>').join('');
@@ -254,7 +254,7 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
     '<canvas class="imu-chart" width="370" height="110" role="img"></canvas>';
   imuSection.append(figure);
   const canvas=figure.querySelector('canvas');
-  canvas.setAttribute('aria-label',anchor+'에서 받은 태그 가속도');
+  canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
   const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
                meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
   panel.view=new CanvasView(canvas,()=>drawImu(panel,sensorFrame),{horizontalOnly:true});
@@ -549,10 +549,11 @@ function drawCir(clock){
 }
 function drawImu(panel,frame){
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
-  const series=frame.imu_by_anchor?.[anchor];
+  const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
   const latest=series?.latest, samples=series?.samples??[];
   const end=frame.server_time;
   showBlink(meta,latest,end,primary?anchor+' · ':'');
+  if(!primary && !latest && frame.duration!==undefined)meta.textContent='표본 없음';
   outputs.forEach((output,axis)=>{
     const value=latest?.xyz_mg[axis];
     output.textContent=value===undefined?'—':value.toLocaleString('en-US',{signDisplay:'exceptZero'});
@@ -911,7 +912,7 @@ async function tick(){
   let retry=false;
   try{
     const url=new URL('/data',location.href);
-    url.searchParams.set('imu','anchors');
+    url.searchParams.set('imu','local');
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
     if(metricsPanels.some(panel=>panel.open))url.searchParams.set('performance','1');
     if(replay){

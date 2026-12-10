@@ -1,4 +1,4 @@
-"""태그 가속도와 앵커별 Ipatov CIR 보고를 해석하고 저장한다."""
+"""태그·앵커 가속도와 앵커별 Ipatov CIR 보고를 해석하고 저장한다."""
 
 import base64
 import binascii
@@ -15,6 +15,7 @@ ACCEL_FRAME_LEN = 31
 ACCEL_HEADER_OFFSET = 21
 ACCEL_HEADER = b"\xa5\x01"
 ACCEL_AXES = Struct(">hhh")
+ANCHOR_IMU_LINE = re.compile(r"ANCHORIMU: ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (-?\d{1,5}) (-?\d{1,5}) (-?\d{1,5})")
 CIR_SAMPLE_BYTES = 6
 CIR_FULL_SAMPLES = (992, 1016)
 CIR_PRE_SAMPLES = 32
@@ -202,12 +203,24 @@ class SensorLog:
                 self.latest_accel = time.monotonic(), frame[2], axes
         return True
 
+    def record_anchor_accel(self, anchor: str, report: str) -> bool:
+        """anchor 자신의 가속도 보고 report를 검증하고 세 축 [mg]을 기록한다."""
+        match = ANCHOR_IMU_LINE.fullmatch(report)
+        if match is None:
+            return False
+        seq, ts, *values = match.groups()
+        axes = list(map(int, values))
+        if not all(-32768 <= axis <= 32767 for axis in axes):
+            return False
+        self.publish("anchor_imu", anchor, int(seq, 16), int(ts, 16), xyz_mg=axes)
+        return True
+
     def publish(self, kind, anchor, seq, ts, *, iq=None, **data):
         """
         센서 행을 만들고 저장기와 웹 화면에 같은 시각의 표본을 전달한다.
 
         입력
-            kind (str)   — 센서 종류 (cir 또는 imu)
+            kind (str)   — 센서 종류 (cir, imu, anchor_imu)
             anchor (str) — 앵커 이름
             seq (int)    — Blink 번호
             ts (int)     — 수신 시각 [count]
@@ -217,8 +230,9 @@ class SensorLog:
         with self.lock:
             if self._closed:
                 raise ValueError("닫힌 센서 로그입니다.")
-            row = dict(kind=kind, wall_s=time.time(), anchor=anchor, tag_mac=TAG_MAC,
-                       blink_seq=seq, rx_ts40=ts, **data)
+            row = dict(kind=kind, wall_s=time.time(), anchor=anchor, blink_seq=seq, rx_ts40=ts, **data)
+            if kind != "anchor_imu":
+                row["tag_mac"] = TAG_MAC
             self.save_sensor(row, iq)
             if self.on_sensor is not None:
                 self.on_sensor(row)

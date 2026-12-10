@@ -148,7 +148,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual((row['tx_ts40'], row['recorded_mono_ns']), ('32', ''))
             self.assertEqual(binlog_to_csv.inspect_metadata(path)['metadata'], {})
 
-    def test_legacy_playback_recovers_anchor_imu_from_raw_blink(self):
+    def test_legacy_playback_recovers_tag_imu_from_raw_blink(self):
         settings = json.dumps(asdict(load_run_config(DEFAULT_RUN_CONFIG))).encode('utf-8')
         frame = bytes.fromhex('41 88 7F 26 00 FF FF 02 00') + bytes(12)
         frame += bytes.fromhex('A5 01 FF 9C 00 04 03 E8 00 00')
@@ -172,6 +172,9 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual([row['wall_s'] for row in end['RX1']['samples']], [100.1])
             self.assertEqual(end['RX2']['latest']['xyz_mg'], [-100, 4, 1000])
             self.assertEqual(end['RX2']['latest']['rx_ts40'], 0x0102030405)
+            local = playback.snapshot(playback.duration, include_local_imu=True)
+            self.assertEqual(local['latest_imu']['xyz_mg'], [-100, 4, 1000])
+            self.assertEqual(local['anchor_imu'], {})
             with path.open('rb') as source:
                 read_header(source)
                 with self.assertRaisesRegex(ValueError, '검사가 실패'):

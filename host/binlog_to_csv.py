@@ -22,7 +22,7 @@ from host.common.constants import LOG_DIR
 from host.common.protocol import LINE_RE, TXTS_RE
 
 
-TYPES = ('fix', 'imu', 'cir', 'txts', 'lstn', 'raw', 'ground_truth', 'device', 'counters', 'view')
+TYPES = ('fix', 'imu', 'anchor_imu', 'cir', 'txts', 'lstn', 'raw', 'ground_truth', 'device', 'counters', 'view')
 ANCHORS = ('RX1', 'RX2', 'RX3', 'RX4')
 
 
@@ -102,7 +102,7 @@ def csv_columns(kinds: set[str]) -> list[str]:
         fields += ['x_no_prediction', 'y_no_prediction', 'd1_no_prediction']
     if 'ground_truth' in kinds:
         fields += [axis for axis in ('x', 'y', 'z') if axis not in fields]
-    if 'imu' in kinds:
+    if kinds.intersection(('imu', 'anchor_imu')):
         fields += ['ax_mg', 'ay_mg', 'az_mg']
     if 'cir' in kinds:
         fields += ['sample', 'i', 'q', 'first_path_sample', 'rsl_dbm', 'fsl_dbm']
@@ -123,7 +123,7 @@ def csv_rows(record, config, base: dict):
         yield base | ground_truth_fields(record)
     elif record.kind in ('device', 'counters', 'view'):
         yield dict(base, details=record.payload.decode('utf-8'))
-    elif record.kind == 'imu':
+    elif record.kind in ('imu', 'anchor_imu'):
         imu = sensor_fields(record)
         ax, ay, az = imu['xyz_mg']
         yield dict(base, seq=imu['blink_seq'], rx_ts40=imu['rx_ts40'], ax_mg=ax, ay_mg=ay, az_mg=az)
@@ -169,7 +169,7 @@ def convert(source: Path, output: Path | None, kinds: set[str], anchors: set[str
     """BINLOG에서 지정한 조건을 만족하는 레코드를 CSV에 쓰고 경로와 행 수를 반환한다."""
     #[1]: 필터에 맞춰 디코딩할 레코드 종류를 제한
     reports = kinds.intersection(('txts', 'lstn', 'raw'))
-    record_kinds = kinds.intersection(('fix', 'imu', 'cir', 'ground_truth', 'device', 'counters', 'view'))
+    record_kinds = kinds.intersection(('fix', 'imu', 'anchor_imu', 'cir', 'ground_truth', 'device', 'counters', 'view'))
     if reports:
         record_kinds.add('report')
     with source.open('rb') as input_stream:

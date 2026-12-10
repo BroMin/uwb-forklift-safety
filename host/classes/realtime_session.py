@@ -52,13 +52,17 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
                     monitor.cir_report()
                 return
 
-        #[2]: 원시 보고와 측위 입력의 순서를 맞춰 기록
+        #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
+        if line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
+            return
+
+        #[3]: 원시 보고와 측위 입력의 순서를 맞춰 기록
         if logger is not None:
             logger.record_raw(name, line)
         if is_cir:
             return
 
-        #[3]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
+        #[4]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
         received = process_position_report(name, line, tracker, received_ns=received_ns)
         if received is None:
             return

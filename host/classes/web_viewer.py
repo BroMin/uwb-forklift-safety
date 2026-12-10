@@ -90,7 +90,7 @@ def sensor_record(row):
                 or not valid_cir_payload(samples, payload)):
             return None
         record.update(rx_ts40=ts, iq48_base64=payload, **window)
-    elif kind == 'imu':
+    elif kind in ('imu', 'anchor_imu'):
         axes = row.get('xyz_mg')
         if (not isinstance(axes, (list, tuple)) or len(axes) != 3
                 or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
@@ -197,6 +197,7 @@ class WebViewer:
         self._points  = deque(maxlen=max(400, trail))
         self._comparison = deque(maxlen=self._points.maxlen)
         self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
+        self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
         self._cir     = {}
         self._performance = None
         self._view    = None
@@ -260,6 +261,8 @@ class WebViewer:
         with self._lock:
             if kind == 'cir':
                 self._cir[anchor] = record
+            elif kind == 'anchor_imu':
+                self._anchor_imu[anchor].append(record)
             else:
                 self._imu[anchor].append(record)
 
@@ -300,6 +303,8 @@ class WebViewer:
                    if query.get(param) == ['1']}
         if query.get('imu') == ['anchors']:
             options['include_anchor_imu'] = True
+        elif query.get('imu') == ['local']:
+            options['include_local_imu'] = True
         if playback is not None:
             state = playback.snapshot(seconds, **options)
         else:
@@ -317,6 +322,9 @@ class WebViewer:
                 else:
                     imu = imu_window(self._imu[self.config.master])
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
+                if 'include_local_imu' in options:
+                    state['anchor_imu'] = {anchor: imu_window(samples) for anchor, samples in self._anchor_imu.items()
+                                           if samples}
                 if self._view is not None:
                     state['view'] = self._view
                 if 'include_comparison' in options:

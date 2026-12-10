@@ -190,6 +190,7 @@ class SensorReportTests(unittest.TestCase):
         viewer = WebViewer(config)
         expected_reports = []
         expected_axes = {}
+        expected_local_axes = {}
         with TemporaryDirectory() as directory:
             with closing(Logger(directory, config, on_sensor=viewer.publish_sensor, metadata={'imu_by_anchor': True})) as log:
                 for i, (anchor, tr) in enumerate(trackers.items()):
@@ -201,7 +202,10 @@ class SensorReportTests(unittest.TestCase):
                         ",".join(f"{value:02X}" for value in frame), ts,
                     )
                     expected_reports.extend(((anchor, 'CIR: 1'), (anchor, report)))
-                    stream = f"CIR: 1\r\n{report}\r\n{cir_line(1016)}\r\n".encode()
+                    expected_local_axes[anchor] = [200 + 4 * i, -24, 960]
+                    axes = " ".join(map(str, expected_local_axes[anchor]))
+                    local = f"ANCHORIMU: 7F {ts:010X} {axes}"
+                    stream = f"CIR: 1\r\n{report}\r\n{local}\r\n{cir_line(1016)}\r\n".encode()
                     stop = Event()
                     connection = SimulatedSerial(stop, [stream[start:start + 251] for start in range(0, len(stream), 251)])
                     with (patch.object(realtime_session, "open_serial_port", return_value=connection),
@@ -216,9 +220,15 @@ class SensorReportTests(unittest.TestCase):
                 records = [record for _, record in read_records(source)]
             playback = LogPlayback(log.path)
             replayed = playback.snapshot(playback.duration, include_anchor_imu=True)['imu_by_anchor']
+            local_replay = playback.snapshot(playback.duration, include_local_imu=True)
             output, size = binlog_to_csv.convert(log.path, None, {'imu'}, {'RX2', 'RX4'}, 0, playback.duration + 1)
             with output.open(encoding='utf-8', newline='') as source:
                 exported = list(csv.DictReader(source))
+            output, local_size = binlog_to_csv.convert(
+                log.path, Path(directory, 'local.csv'), {'anchor_imu'}, {'RX2', 'RX4'}, 0, playback.duration + 1,
+            )
+            with output.open(encoding='utf-8', newline='') as source:
+                local_export = list(csv.DictReader(source))
 
         self.assertEqual(counts, dict.fromkeys(trackers, 1))
         self.assertEqual(set(latest), set(trackers))
@@ -235,6 +245,16 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual({name: data['latest']['xyz_mg'] for name, data in replayed.items()}, expected_axes)
         self.assertEqual(size, 2)
         self.assertEqual([(row['anchor'], int(row['ax_mg'])) for row in exported], [('RX2', -99), ('RX4', -97)])
+        local = [sensor_fields(row) for row in records if row.kind == 'anchor_imu']
+        self.assertEqual({row['anchor']: row['xyz_mg'] for row in local}, expected_local_axes)
+        self.assertTrue(all('tag_mac' not in row for row in local))
+        for state in (viewer.snapshot(query={'imu': ['local']}), local_replay):
+            self.assertEqual(state['latest_imu']['xyz_mg'], expected_axes['RX1'])
+            self.assertEqual({name: data['latest']['xyz_mg'] for name, data in state['anchor_imu'].items()},
+                             expected_local_axes)
+        self.assertEqual(local_size, 2)
+        self.assertEqual([(row['kind'], row['anchor'], int(row['ax_mg'])) for row in local_export],
+                         [('anchor_imu', 'RX2', 204), ('anchor_imu', 'RX4', 212)])
 
     def test_realtime_without_log_files_keeps_coordinates_and_sensors_on_web(self):
         config = replace(load_run_config(DEFAULT_RUN_CONFIG), save_logs=False)

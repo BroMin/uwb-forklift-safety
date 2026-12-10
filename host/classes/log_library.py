@@ -63,6 +63,7 @@ class LogPlayback:
         self.comparison = []
         self.comparison_bad_times = []
         self.imu = {name: [] for name in SENSOR_ANCHORS}
+        self.anchor_imu = {name: [] for name in SENSOR_ANCHORS}
         self.cir = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
         self.views = []
@@ -85,7 +86,7 @@ class LogPlayback:
             bounds.extend((self.points[0][0], self.points[-1][0]))
         if self.bad_times:
             bounds.extend((self.bad_times[0], self.bad_times[-1]))
-        for samples in self.imu.values():
+        for samples in (*self.imu.values(), *self.anchor_imu.values()):
             if samples:
                 bounds.extend((samples[0]['wall_s'], samples[-1]['wall_s']))
         for records in self.cir.values():
@@ -103,7 +104,7 @@ class LogPlayback:
             #[1]: 마스터 IMU만 저장한 로그에서는 다른 앵커의 LSTN에서 가속도를 복원
             recovered = {anchor: [] for anchor in SENSOR_ANCHORS} if metadata.get('imu_by_anchor') is not True else {}
             optional = frozenset({'report'}) if recovered else frozenset()
-            for offset, record in read_records(stream, kinds={'fix', 'imu', 'view'}, optional_kinds=optional):
+            for offset, record in read_records(stream, kinds={'fix', 'imu', 'anchor_imu', 'view'}, optional_kinds=optional):
                 if start is None:
                     start = end = record.wall
                 end = max(end, record.wall)
@@ -117,6 +118,8 @@ class LogPlayback:
                 elif record.kind == 'imu':
                     self.imu[record.anchor].append(sensor_fields(record))
                     recovered.pop(record.anchor, None)
+                elif record.kind == 'anchor_imu':
+                    self.anchor_imu[record.anchor].append(sensor_fields(record))
                 elif (record.kind == 'report' and record.anchor in recovered and b'"LSTN":[' in record.payload):
                     parsed = parse_listener_report(record.payload.decode('utf-8', errors='replace'))
                     if parsed is not None:
@@ -141,7 +144,7 @@ class LogPlayback:
         self.comparison.sort(key=itemgetter(0))
         self.comparison_bad_times.sort()
         self.imu.update(recovered)
-        for samples in self.imu.values():
+        for samples in (*self.imu.values(), *self.anchor_imu.values()):
             samples.sort(key=itemgetter('wall_s'))
         self.counter_offsets.sort(key=itemgetter(0))
         self.views.sort(key=itemgetter(0))
@@ -200,10 +203,12 @@ class LogPlayback:
                     kind, anchor, sample = parsed
                     if kind == 'imu':
                         self.imu[anchor].append(sample)
+                    elif kind == 'anchor_imu':
+                        self.anchor_imu[anchor].append(sample)
                     else:
                         self.cir[anchor].append((sample['wall_s'], offset))
                 offset += len(line)
-        for samples in self.imu.values():
+        for samples in (*self.imu.values(), *self.anchor_imu.values()):
             samples.sort(key=itemgetter('wall_s'))
         for records in self.cir.values():
             records.sort(key=itemgetter(0))
@@ -223,14 +228,15 @@ class LogPlayback:
         return None
 
     def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
-                 include_anchor_imu: bool = False):
+                 include_anchor_imu: bool = False, include_local_imu: bool = False):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
             seconds (float) — 첫 보고로부터의 경과 시간 [s]
             include_comparison (bool) — 예측 미적용 좌표도 포함할지 여부
             include_performance (bool) — 직전 성능 집계도 포함할지 여부
-            include_anchor_imu (bool) — 앵커별 가속도 구간을 표시할지 여부
+            include_anchor_imu (bool) — 앵커별로 수신한 태그 가속도를 포함할지 여부
+            include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -284,6 +290,8 @@ class LogPlayback:
             anchor = self.config.master if self.config else next((name for name in self.imu if self.imu[name]), 'RX1')
             primary = imu_window(self.imu[anchor])
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
+        if include_local_imu:
+            state['anchor_imu'] = {anchor: imu_window(samples) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - self.point_limit):end],

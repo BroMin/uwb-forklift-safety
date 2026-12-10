@@ -33,6 +33,11 @@
 #include "qplatform.h"
 #include "qpwr.h"
 
+#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
+#include "board_accel.h"
+#include "qtime.h"
+#endif
+
 static task_signal_t listenerTask;
 
 #ifdef USB_ENABLE
@@ -65,21 +70,58 @@ bool listener_get_cir(void)
     return cir_session != 0 && cir_session == usb_report_session();
 }
 
-bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_index_q6)
+static bool is_tag_blink(const rx_listener_pckt_t *packet)
 {
     const uint8_t *data = packet->msg.data;
-    if (cir_state != CIR_IDLE || !listener_get_cir() || fp_index_q6 == UINT16_MAX ||
-        (packet->rxDataLen != 23 && packet->rxDataLen != 31) ||
-        data[0] != 0x41 || data[1] != 0x88 ||
-        data[3] != 0x26 || data[4] != 0x00 ||
-        data[5] != 0xFF || data[6] != 0xFF ||
-        data[7] != 0x02 || data[8] != 0x00)
+    return (packet->rxDataLen == 23 || packet->rxDataLen == 31) &&
+           data[0] == 0x41 && data[1] == 0x88 &&
+           data[3] == 0x26 && data[4] == 0x00 &&
+           data[5] == 0xFF && data[6] == 0xFF &&
+           data[7] == 0x02 && data[8] == 0x00;
+}
+
+#ifdef BOARD_ACCEL_ENABLED
+static void report_anchor_accel(const rx_listener_pckt_t *packet)
+{
+    static uint32_t last_poll_us;
+    if (!usb_report_session() || !is_tag_blink(packet))
+    {
+        return;
+    }
+
+    /* Poll at most once per sensor period, outside the radio callback. */
+    const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
+    if (now_us - last_poll_us < 20000U)
+    {
+        return;
+    }
+    last_poll_us = now_us;
+
+    int16_t axes[3];
+    if (!board_accel_read(axes))
+    {
+        return;
+    }
+    const uint8_t *ts = packet->timeStamp;
+    char line[48];
+    const int len = snprintf(line, sizeof(line), "ANCHORIMU: %02X %02X%02X%02X%02X%02X %d %d %d\r\n",
+                             packet->msg.data[2], ts[4], ts[3], ts[2], ts[1], ts[0], axes[0], axes[1], axes[2]);
+    if (len > 0 && len < (int)sizeof(line))
+    {
+        try_queue_usb_report((uint8_t *)line, len);
+    }
+}
+#endif
+
+bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_index_q6)
+{
+    if (cir_state != CIR_IDLE || !listener_get_cir() || fp_index_q6 == UINT16_MAX || !is_tag_blink(packet))
     {
         return false;
     }
 
     cir_capture_session = cir_session;
-    cir_seq = data[2];
+    cir_seq = packet->msg.data[2];
     memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
     cir_fp_index_q6 = fp_index_q6;
     cir_rsl100 = packet->rsl100;
@@ -162,7 +204,7 @@ static void report_pending_cir(uint16_t samples)
             memcpy(line, header, header_size);
             payload[4 * groups] = '\r';
             payload[4 * groups + 1] = '\n';
-            try_queue_cir_report(line, header_size + 4 * groups + 2);
+            try_queue_usb_report(line, header_size + 4 * groups + 2);
         }
     }
     cir_state = CIR_IDLE;
@@ -354,7 +396,9 @@ static void ListenerTask(void *arg)
     size = sizeof(pListenerInfo->rxPcktBuf.buf) / sizeof(pListenerInfo->rxPcktBuf.buf[0]);
 
     listenerTask.Exit = 0;
-
+#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
+    board_accel_start();
+#endif
     lock = qirq_lock();
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
     qirq_unlock(lock);
@@ -406,6 +450,9 @@ static void ListenerTask(void *arg)
                                      pRx_listener_Pckt->rsl100,
                                      pRx_listener_Pckt->fsl100);
 
+#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
+            report_anchor_accel(pRx_listener_Pckt);
+#endif
             /* CLI TSYNC (구방식, 호환용) */
             if (g_tsync_req)
             {
@@ -435,6 +482,9 @@ static void ListenerTask(void *arg)
         qthread_yield();
     };
 
+#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
+    board_accel_stop();
+#endif
     g_sync_master = false;
     listenerTask.Exit = 2;
     while (listenerTask.Exit == 2)

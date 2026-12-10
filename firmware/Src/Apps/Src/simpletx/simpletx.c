@@ -6,8 +6,8 @@
 #include "qplatform.h"
 #include "qirq.h"
 #include <string.h>
-#ifdef SIMPLETX_TAG_ACCEL
-#include "tag_accel.h"
+#ifdef BOARD_ACCEL_ENABLED
+#include "board_accel.h"
 #endif
 
 /* ------------------------------------------------------------------
@@ -35,7 +35,7 @@ static uint8_t tx_frame[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, /* 10-14 직전 blink 송신 시각 t1     */
     0x00,                         /* 15    들은 동기 프레임 SeqNum     */
     0x00, 0x00, 0x00, 0x00, 0x00, /* 16-20 그 동기 수신 시각 t4        */
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
     0xA5, 0x01,                   /* 21-22 가속도 확장 식별자와 버전 */
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 23-28 X/Y/Z, signed big-endian mg */
 #endif
@@ -43,7 +43,7 @@ static uint8_t tx_frame[] = {
 };
 #define TX_FCS_LEN     2
 #define TX_LEGACY_LEN  23
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
 #define TX_ACCEL_IDX   23
 #endif
 #define TX_SEQ_IDX     2
@@ -143,9 +143,9 @@ void simpletx_send_frame(uint32_t period_ms, bool include_imu)
     memcpy(&tx_frame[TX_STS_IDX], sync_ts_be, 5);
 
     uint16_t frame_len = TX_LEGACY_LEN;
-#ifdef SIMPLETX_TAG_ACCEL
+#ifdef BOARD_ACCEL_ENABLED
     int16_t axes_mg[3];
-    if (include_imu && tag_accel_read(axes_mg))
+    if (include_imu && board_accel_read(axes_mg))
     {
         for (unsigned int axis = 0; axis < 3; ++axis)
         {
