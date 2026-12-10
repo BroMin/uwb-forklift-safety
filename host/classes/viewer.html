@@ -153,7 +153,7 @@ b{font-weight:500;color:#fff}
     <div id=position-series role=group aria-label="지도에 표시할 항목">
       <label class=predicted><input id=show-predicted type=checkbox checked>예측 적용</label>
       <label class=unpredicted><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
-      <label><input id=show-xy-axes type=checkbox checked>X·Y 축 표시</label>
+      <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
     </div>
     <div id=map-controls>
       <label>보기 <select id=map-mode><option value=2d>2D</option><option value=3d>3D</option></select></label>
@@ -223,7 +223,7 @@ const metricsPanels=[startupPanel,runtimePanel,communicationPanel];
 const performanceEnabled=PERFORMANCE_ENABLED_JSON;
 const mapMode=document.getElementById('map-mode');
 const mapOrigin=document.getElementById('map-origin');
-const showXyAxes=document.getElementById('show-xy-axes');
+const showAxes=document.getElementById('show-axes');
 const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
@@ -334,21 +334,22 @@ function drawMap(visible){
   const is3d=mapMode.value==='3d';
   const P=mapProjector(mapView,b.center,b.half,is3d?rotation:null);
   const [ox,oy]=coordinateOrigin();
-  const origin=P(ox,oy);
   const line=(from,to)=>{
     mc.beginPath();mc.moveTo(...from);mc.lineTo(...to);mc.stroke();
   };
   mc.clearRect(0,0,map.width,map.height);
-  drawPositionGrid(mc,mapView,P,b,[ox,oy],is3d,!showXyAxes.checked);
+  drawPositionGrid(mc,mapView,P,b,[ox,oy],is3d,!showAxes.checked);
   mc.lineWidth=1;mc.textAlign='left';mc.font='11px system-ui';
-  const length=b.half*.68;
-  const axes=[];
-  if(showXyAxes.checked)axes.push(['X','#85B7EB',P(ox+length,oy)],['Y','#5DCAA5',P(ox,oy+length)]);
-  if(is3d)axes.push(['Z','#EFBD6C',P(ox,oy,length*.6)]);
-  for(const [label,color,end] of axes){
-    mc.strokeStyle=mc.fillStyle=color;
-    line(origin,end);
-    mc.fillText(label,end[0]+4,end[1]-4);
+  if(showAxes.checked){
+    const origin=P(ox,oy);
+    const length=b.half*.68;
+    const axes=[['X','#85B7EB',P(ox+length,oy)],['Y','#5DCAA5',P(ox,oy+length)]];
+    if(is3d)axes.push(['Z','#EFBD6C',P(ox,oy,length*.6)]);
+    for(const [label,color,end] of axes){
+      mc.strokeStyle=mc.fillStyle=color;
+      line(origin,end);
+      mc.fillText(label,end[0]+4,end[1]-4);
+    }
   }
   for(const series of visible){
     const rec=series.points.slice(-TRAIL);
@@ -883,7 +884,7 @@ function resetMap(){
 }
 document.getElementById('reset-map').onclick=resetMap;
 mapMode.onchange=mapOrigin.onchange=resetMap;
-showXyAxes.onchange=drawPositions;
+showAxes.onchange=drawPositions;
 positionSummary.ontoggle=()=>drawPositionSummary();
 pauseGraphs.onclick=()=>{
   graphsPaused=!graphsPaused;
