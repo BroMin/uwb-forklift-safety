@@ -15,7 +15,7 @@ from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fi
 from ..common.constants import I_MAC, I_SEQ
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
-from .web_viewer import LIMIT_M, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record
+from .web_viewer import LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record
 
 
 def matching_sensor_log(csv_path):
@@ -57,7 +57,7 @@ class LogPlayback:
             raise ValueError('바이너리 로그, 좌표 CSV 또는 센서 JSONL을 선택하세요.')
 
         self.filename = path.name
-        self.point_limit = max(400, trail)
+        self.point_limit = max(POSITION_HISTORY, trail)
         self.sensor_path = sensor_path
         self.points = []
         self.bad_times = []
@@ -234,7 +234,8 @@ class LogPlayback:
         return None
 
     def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
-                 include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False):
+                 include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
+                 point_limit: int | None = None):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -244,6 +245,7 @@ class LogPlayback:
             include_anchor_imu (bool) — 앵커별로 수신한 태그 가속도를 포함할지 여부
             include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
             next_update (bool) — 다음으로 표시 데이터가 바뀌는 재생 시각도 반환할지 여부
+            point_limit (int | None) — 좌표 종류별로 반환할 최근 표본 수
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -252,6 +254,7 @@ class LogPlayback:
         if seconds >= self.duration:
             wall = self.end_time
         n_points  = bisect_right(self.points, wall, key=itemgetter(0))
+        limit = self.point_limit if point_limit is None else point_limit
 
         #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
         latest = {}
@@ -289,7 +292,8 @@ class LogPlayback:
             'file':        self.filename,
             'server_time': wall,
             'duration':    self.duration,
-            'pts':         self.points[max(0, n_points - self.point_limit):n_points],
+            'pts':         self.points[max(0, n_points - limit):n_points],
+            'point_limit': limit,
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
             'cir':         latest,
@@ -305,7 +309,7 @@ class LogPlayback:
             state['anchor_imu'] = {anchor: imu_window(samples, wall) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
-            state.update(comparison=self.comparison[max(0, end - self.point_limit):end],
+            state.update(comparison=self.comparison[max(0, end - limit):end],
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
         if include_performance:
             state['performance'] = performance

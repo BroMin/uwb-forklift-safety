@@ -92,6 +92,27 @@ class WebViewerTests(unittest.TestCase):
                 invalid.exception.close()
                 viewer.close()
 
+    def test_live_trail_can_expand_to_2000_without_expanding_default_response(self):
+        viewer = WebViewer(CONFIG)
+        for stamp in range(2100):
+            viewer.publish_fix(stamp, 1, 2, 3, [-70], comparison=(1.5, 2.5, 3.5))
+
+        default = viewer.snapshot()
+        self.assertEqual(len(default['pts']), 400)
+        self.assertEqual(default['pts'][0][0], 1700)
+        one = viewer.snapshot(query={'points': ['1']})
+        self.assertEqual(len(one['pts']), 400)
+
+        for length in (1000, 2000):
+            state = viewer.snapshot(query={'points': [str(length)], 'compare': ['1']})
+            self.assertEqual(state['rows'], 2100)
+            self.assertEqual(state['point_limit'], length)
+            for key in ('pts', 'comparison'):
+                self.assertEqual(len(state[key]), length)
+                self.assertEqual(state[key][0][0], 2100 - length)
+        with self.assertRaises(ValueError):
+            viewer.snapshot(query={'points': ['2001']})
+
     def test_live_http_waits_for_changes_and_sends_metrics_separately(self):
         viewer = WebViewer(CONFIG, port=0)
         viewer.start()

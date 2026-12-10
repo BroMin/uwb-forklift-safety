@@ -24,6 +24,8 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | 규칙 | Git에 추가할 수 있는 범위 |
 |---|---|
 | `!README.md`, `!.gitignore` | 해당 이름의 파일. 경로 제한이 없으므로 접근 가능한 하위 폴더의 같은 이름도 허용한다. |
+| 루트 실행 스크립트, `setup.sh`, `setup.bat`, `requirements.txt` | Linux·Windows 실행 파일과 가상환경 설치 설정을 허용한다. |
+| `.venv/` | 각 기기에서 설치한 Python 가상환경을 제외한다. |
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
 | `/data/*` | `data` 바로 아래의 파일과 폴더를 제외한다. 원본 SDK 캐시(`data/sdk-cache/`)와 임시 빌드 폴더(`data/firmware-update-*/`)도 이 규칙으로 제외한다. |
 | `!/data/calib/`, `!/data/calib/**` | `data/calib` 폴더와 그 안의 파일을 다시 허용한다. |

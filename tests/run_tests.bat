@@ -1,9 +1,9 @@
 @echo off
-where python >nul 2>&1
-if errorlevel 1 goto py_launcher
-python -B -X utf8 "%~dp0run_tests.py" %*
-exit /b %errorlevel%
-
-:py_launcher
-py -3 -B -X utf8 "%~dp0run_tests.py" %*
+setlocal
+set "VENV_PY=%~dp0..\.venv\Scripts\python.exe"
+if not exist "%VENV_PY%" (
+    echo Project virtual environment is missing. Run setup.bat first. 1>&2
+    exit /b 1
+)
+"%VENV_PY%" -B -X utf8 "%~dp0run_tests.py" %*
 exit /b %errorlevel%

@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 import csv
 import json
 import os
@@ -7,6 +8,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from host.classes.log_library import LogLibrary, LogPlayback, matching_sensor_log
+from host.classes.logger import Logger
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 
 
 PAYLOAD = base64.b64encode(bytes(range(6)) * 992).decode('ascii')
@@ -96,6 +99,20 @@ class PlaybackTests(unittest.TestCase):
             long_trail = LogPlayback(fix, trail=475).snapshot(5)
             self.assertEqual(len(long_trail['pts']), 475)
             self.assertEqual(long_trail['pts'][0][0], 0.25)
+
+    def test_playback_trail_expansion_keeps_only_points_before_the_playhead(self):
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                for i in range(2200):
+                    log.record_fix(i, i % 256, 0, 0, 1, [0] * 3, [-70] * 4, 0, 0, comparison=(0.1, 0.2, 1))
+            playback = LogPlayback(log.path)
+            for seconds, limit, count in ((2100, 1000, 1000), (2100, 2000, 2000), (400, 2000, 401)):
+                state = playback.snapshot(seconds, point_limit=limit, include_comparison=True)
+                for key in ('pts', 'comparison'):
+                    self.assertEqual(len(state[key]), count)
+                    self.assertEqual(state[key][0][0], seconds - count + 1)
+                    self.assertEqual(state[key][-1][0], seconds)
 
     def test_stale_imu_remains_available_only_after_its_timestamp(self):
         with TemporaryDirectory() as directory:

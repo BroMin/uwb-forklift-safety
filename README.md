@@ -100,11 +100,24 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 
 ---
 
+## 실행 환경 준비
+
+저장소 루트에서 운영체제에 맞는 설정 스크립트를 한 번 실행한다.
+
+| 운영체제 | 실행 |
+|---|---|
+| Raspberry Pi · Linux | `./setup.sh` |
+| Windows | `.\setup.bat` |
+
+설정 스크립트는 프로젝트의 `.venv`를 만들고 `requirements.txt`의 NumPy, pyserial, Matplotlib을 설치한다.
+실행 스크립트는 가상환경을 활성화하지 않아도 이 Python을 사용한다. 의존성이 바뀌면 설정 스크립트를 다시 실행한다.
+
 ## 저장소 구조
 
 ```
 scan_update_modules.sh  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
 realtime.sh, view_log.sh, binlog_to_csv.sh, update_firmware.sh  실행 스크립트
+setup.sh, setup.bat     프로젝트 가상환경 생성과 의존성 설치
 run.config              각 기기에서 생성하고 편집하는 로컬 실행 설정
 host/                   호스트 스크립트 (Raspberry Pi)
 firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
@@ -113,6 +126,8 @@ docs/                   인수인계·기술문서·캘리브레이션 기록
 data/                   회귀 검증용 참조 로그와 보드 시리얼 번호표 (`id/`)
 archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 ```
+
+Windows에서는 같은 이름의 `.bat` 실행 파일을 사용한다. 예를 들어 `realtime.bat --port 8000`으로 실시간 뷰어를 실행한다.
 
 ### host/
 
@@ -272,11 +287,9 @@ J20의 수동 CLI에서는 `STAT`으로 `LISTENER`를 확인한 뒤 `SYNCM 1`을
 ### 연결된 UWB 모듈 진단·모드 전환
 
 보드마다 J9, J20 또는 두 포트를 연결할 수 있다. `screen`이나 실시간 측위 프로그램이
-해당 시리얼 포트를 사용 중이면 종료한다. `pyserial`이 설치된 Python 3.9 이상 환경에서
-저장소 루트의 진단 스크립트를 실행한다.
+해당 시리얼 포트를 사용 중이면 종료한다. 가상환경을 준비한 뒤 저장소 루트의 진단 스크립트를 실행한다.
 
 ```bash
-python3 -m pip install pyserial
 ./scan_update_modules.sh
 ```
 
@@ -445,6 +458,8 @@ CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표�
 표시된다. 브라우저를 닫아도 측위는 계속된다. 지도 범위, 참값, 웹 포트는 실행할 때 지정한다.
 
 지도 위의 **예측 적용**, **예측 미적용**을 선택해 한 궤적씩 보거나 둘을 겹쳐 볼 수 있다.
+지도 아래 **최근 좌표** 슬라이더 또는 숫자 입력으로 표시할 점 수를 1~2,000개로 조절한다.
+표시된 점은 가장 오래된 점의 15%에서 최신 점의 90%까지 선형으로 불투명도가 증가한다.
 예측 적용은 기존 시계 오프셋 모델을 사용한다. 예측 미적용은 같은 Blink에서 태그와 각 앵커의
 직전 Sync 실측 오프셋을 그대로 쓴다. 유효한 비교 거리를 구할 수 있는 Blink에 비교 좌표가 표시된다.
 
@@ -607,9 +622,9 @@ CIR은 USB 송신 큐가 밀리면 해당 표본을 건너뛸 수 있으므로 �
 
 ### 테스트 메뉴와 시리얼 대역폭
 
-저장소 루트에서 `python3 tests/run_tests.py`를 실행한다. Windows에서는 `tests\run_tests.bat`,
-Linux에서는 `sh tests/run_tests.sh`로 같은 메뉴를 연다. 번호 하나, 여러 번호(`1, 2`), 또는 `all`을 입력한다.
-장비 없이 단위 테스트를 실행하려면 `python3 tests/run_tests.py 1,2`를 사용한다.
+가상환경 설정 후 Windows에서는 `tests\run_tests.bat`, Linux에서는 `sh tests/run_tests.sh`로 테스트 메뉴를 연다.
+번호 하나, 여러 번호(`1, 2`), 또는 `all`을 입력한다. 장비 없이 단위 테스트를 실행하려면 실행 스크립트 뒤에 `1,2`를 붙인다.
+LED 시험의 Pi 전용 의존성은 [LED Matrix 구동 문서](display/README.md)를 따른다.
 대역폭 시험 하나를 골랐을 때는 `--` 뒤에 시험 옵션을 넘긴다.
 
 | 번호 | 테스트 |

@@ -29,6 +29,9 @@ canvas[tabindex]:active{cursor:grabbing}
 #comparison-status:not(:empty){display:block;margin-top:6px;color:#a6a398}
 #map-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
 #map-controls label{display:flex;align-items:center;gap:5px}
+#trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:#c9c7bd}
+#trail-slider{flex:1;min-width:0;max-width:260px;accent-color:#85b7eb}
+#trail-number{width:5em;box-sizing:border-box;background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
 #map-controls :is(button,select),.graph-caption button{background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
 .graph-caption button{cursor:pointer}
 #postprocessing-status{display:block;margin:5px 0;color:#a6a398;font-size:12px}
@@ -161,6 +164,12 @@ b{font-weight:500;color:#fff}
       <button type=button id=reset-map>보기 초기화</button>
     </div>
     <canvas id=map width=780 height=780 aria-label="앵커와 태그 위치 지도"></canvas>
+    <div id=trail-controls>
+      <label id=trail-label for=trail-slider>최근 좌표</label>
+      <input id=trail-slider type=range min=1 max=TRAIL_MAX_JSON step=1>
+      <input id=trail-number type=number min=1 max=TRAIL_MAX_JSON step=1 aria-labelledby=trail-label>
+      <span aria-hidden=true>개</span>
+    </div>
     <output id=comparison-status role=status></output>
     <output id=postprocessing-status role=status></output>
     <figure id=twr-panel class=graph-panel>
@@ -215,7 +224,10 @@ const positionValues=document.getElementById('position-values');
 const IMU_WINDOW=IMU_WINDOW_JSON;
 const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
 const sensorAnchors=['RX1','RX2','RX3','RX4'];
-const SPAN=SPAN_JSON, TRAIL=TRAIL_JSON, POSITION_LIMIT=POSITION_LIMIT_JSON;
+const SPAN=SPAN_JSON, TRAIL_MAX=TRAIL_MAX_JSON, POSITION_LIMIT=POSITION_LIMIT_JSON;
+const trailSlider=document.getElementById('trail-slider'), trailNumber=document.getElementById('trail-number');
+let mapTrail=Math.max(1,Math.min(TRAIL_MAX,TRAIL_JSON));
+trailSlider.value=trailNumber.value=mapTrail;
 const startupPanel=document.getElementById('startup-panel');
 const runtimePanel=document.getElementById('runtime-panel');
 const communicationPanel=document.getElementById('communication-panel');
@@ -318,7 +330,7 @@ function bounds(visible){
   let half=SPAN?SPAN/2:null;
   if(half===null){
     //[1]: 최근 좌표의 거리 분포로 자동 축 범위 계산
-    const rec=visible.flatMap(series=>series.points.slice(-Math.max(TRAIL,50)));
+    const rec=visible.flatMap(series=>series.points.slice(-Math.max(mapTrail,50)));
     let r=1.5;
     if(rec.length){
       const ds=rec.map(p=>Math.hypot(p[1]-cx0,p[2]-cy0)).sort((a,b)=>a-b);
@@ -352,7 +364,7 @@ function drawMap(visible){
     }
   }
   for(const series of visible){
-    const rec=series.points.slice(-TRAIL);
+    const rec=series.points.slice(-mapTrail);
     series.off=0;
     rec.forEach((p,i)=>{
       const [x,y]=P(p[1],p[2]);
@@ -360,7 +372,7 @@ function drawMap(visible){
       const f=rec.length>1?i/(rec.length-1):1;
       mc.fillStyle='rgba('+series.rgb+','+(0.15+0.75*f)+')';
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
-      else{mc.beginPath();mc.arc(x,y,TRAIL<=40?4:2.5,0,7);mc.fill();}
+      else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
   }
   if(TRUE){
@@ -440,7 +452,7 @@ function stats(series){
     }
     let outside=series.off;
     if(outside===undefined && mapProjection){
-      outside=series.points.slice(-TRAIL).filter(point=>mapOffscreen(...mapProjection(point[1],point[2]))).length;
+      outside=series.points.slice(-mapTrail).filter(point=>mapOffscreen(...mapProjection(point[1],point[2]))).length;
     }
     const weak=Number.isFinite(last[4]) && last[4]<-70;
     rows.push(['중앙값',positionText(mx,my)+'m'],
@@ -891,6 +903,22 @@ function resetMap(){
   mapView.reset(false);
   drawPositions();
 }
+function setMapTrail(value){
+  const next=Number.isFinite(value)?Math.max(1,Math.min(TRAIL_MAX,Math.round(value))):mapTrail;
+  trailSlider.value=trailNumber.value=next;
+  if(next===mapTrail)return;
+  mapTrail=next;
+  drawPositions();
+  if(next>(latestFrame.point_limit??0)){
+    graphRevision=-1;
+    refresh();
+  }
+}
+trailSlider.oninput=()=>setMapTrail(trailSlider.valueAsNumber);
+trailNumber.onchange=()=>setMapTrail(trailNumber.valueAsNumber);
+trailNumber.onkeydown=event=>{
+  if(event.key==='Enter')trailNumber.blur();
+};
 document.getElementById('reset-map').onclick=resetMap;
 mapMode.onchange=mapOrigin.onchange=resetMap;
 showAxes.onchange=drawPositions;
@@ -1007,6 +1035,7 @@ async function tick(){
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
+    url.searchParams.set('points',mapTrail);
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
     if(fetchMetrics)url.searchParams.set('performance','1');
     if(replay){

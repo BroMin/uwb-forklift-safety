@@ -13,6 +13,14 @@
 !/view_log.sh
 !/binlog_to_csv.sh
 !/update_firmware.sh
+!/setup.sh
+!/requirements.txt
+!/setup.bat
+!/scan_update_modules.bat
+!/realtime.bat
+!/view_log.bat
+!/binlog_to_csv.bat
+!/update_firmware.bat
 
 !archive/.gitkeep
 !archive/**

@@ -7,6 +7,7 @@ import csv
 import hmac
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 import json
 import math
 import os
@@ -29,6 +30,8 @@ IMU_HISTORY_S  = 40
 IMU_MIN_POINTS = 4
 IMU_MAX_POINTS = 160
 LIMIT_M        = 30.0
+TRAIL_MAX      = 2000
+POSITION_HISTORY = 400
 
 
 def imu_window(samples: list[dict], wall: float) -> dict:
@@ -219,7 +222,7 @@ class WebViewer:
         self.config = config
         self._span    = span
         self._trail   = trail
-        self._points  = deque(maxlen=max(400, trail))
+        self._points  = deque(maxlen=max(TRAIL_MAX, trail))
         self._comparison = deque(maxlen=self._points.maxlen)
         self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
         self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
@@ -239,7 +242,7 @@ class WebViewer:
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S,
-                    'POSITION_LIMIT_JSON': LIMIT_M,
+                    'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
         controls = Path(__file__).with_name('viewer_controls.js').read_text(encoding='utf-8')
@@ -339,6 +342,11 @@ class WebViewer:
         options = {name: True for name, param in (('include_comparison', 'compare'),
                                                   ('include_performance', 'performance'))
                    if query.get(param) == ['1']}
+        if 'points' in query:
+            requested = int(query['points'][0])
+            if not 1 <= requested <= TRAIL_MAX:
+                raise ValueError('지도 좌표 개수는 1~2000이어야 합니다.')
+            options['point_limit'] = max(POSITION_HISTORY, requested)
         if query.get('imu') == ['anchors']:
             options['include_anchor_imu'] = True
         elif query.get('imu') == ['local']:
@@ -358,6 +366,7 @@ class WebViewer:
         after = int(query['after'][0]) if incremental else -1
         metrics_after = int(query.get('performance_after', ['-1'])[0]) if incremental else -1
         include_metrics = 'include_performance' in options
+        limit = options.get('point_limit', max(POSITION_HISTORY, self._trail))
         state = {}
         with self._updates:
             if incremental and not self._updates.wait_for(
@@ -368,9 +377,10 @@ class WebViewer:
                 return None
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
-                state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
+                points = list(islice(self._points, max(0, len(self._points) - limit), None))
+                state = dict(pts=points, file=self.filename, rows=self._rows, bad=self._bad,
                              cir=self._cir.copy(), signal=self._signal.copy(), server_time=now,
-                             span=self._span, trail=self._trail)
+                             span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
                     state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._imu.items()
                                               if samples}
@@ -383,7 +393,8 @@ class WebViewer:
                 if self._view is not None:
                     state['view'] = self._view
                 if 'include_comparison' in options:
-                    state.update(comparison=list(self._comparison), comparison_rows=self._comparison_rows,
+                    comparison = list(islice(self._comparison, max(0, len(self._comparison) - limit), None))
+                    state.update(comparison=comparison, comparison_rows=self._comparison_rows,
                                  comparison_bad=self._comparison_bad)
                 if incremental:
                     state['graph_revision'] = self._graph_revision
