@@ -212,7 +212,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
         from=[0,y];to=[width,y];
         labelX=5;labelY=Math.min(y,height-24);
       }
-      if(highlightOrigin && mark===0)originLines.push([from,to]);
+      if(mark===0)originLines.push([from,to]);
       else{
         ctx.moveTo(...from);
         ctx.lineTo(...to);
@@ -227,9 +227,13 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
     }
   }
   ctx.stroke();
+  if(is3d){
+    const zLine=visibleGridLine(project(ox,oy,-half),project(ox,oy,half),width,height);
+    if(zLine)originLines.push(zLine);
+  }
   if(originLines.length){
-    ctx.strokeStyle='#6b6b5e';
-    ctx.lineWidth=1.8;
+    ctx.strokeStyle=highlightOrigin?'#6b6b5e':'#35352c';
+    ctx.lineWidth=highlightOrigin?1.8:1;
     ctx.beginPath();
     for(const [from,to] of originLines){
       ctx.moveTo(...from);
