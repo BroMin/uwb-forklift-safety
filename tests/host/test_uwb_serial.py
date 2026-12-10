@@ -126,7 +126,7 @@ class J20HostTests(unittest.TestCase):
                 with patch.object(cli, "RUN_CONFIG", path):
                     cli.main()
                     start.assert_not_called()
-                    self.assertEqual(path.read_bytes(), DEFAULT_RUN_CONFIG.read_bytes())
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), DEFAULT_RUN_CONFIG)
                     self.assertIn("다시 실행", output.getvalue())
 
                     edited = json.loads(path.read_text(encoding="utf-8"))

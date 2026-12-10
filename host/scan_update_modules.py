@@ -10,10 +10,14 @@ from dataclasses import dataclass, field, replace
 import json
 import math
 import os
+from pathlib import Path
 import re
 import sys
 from time import monotonic, sleep
 from unicodedata import category, east_asian_width
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.common.constants import BAUD
 from host.common.serial import (

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import scan_update_modules as scan
+from host import scan_update_modules as scan
 
 
 def load_test_tool(path: str):

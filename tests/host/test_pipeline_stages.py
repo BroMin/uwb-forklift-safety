@@ -7,7 +7,7 @@ import numpy as np
 
 from host.classes.realtime_session import RealtimeSession
 from host.classes.tracker import Tracker
-from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.stages.base import Devices
 from host.stages.defaults import LinearPositioner, ReportLatency
 from host.stages.loading import load_stage, load_stages
@@ -16,7 +16,7 @@ from host.stages.pipeline import start_realtime
 
 class PipelineStageTests(unittest.TestCase):
     def test_loader_supports_alternative_positioner_and_validates_parent(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         settings = {'positioning': 'host.stages.defaults:LinearPositioner'}
         self.assertIsInstance(load_stage(settings, 'positioning'), LinearPositioner)
         with self.assertRaisesRegex(ValueError, 'Positioner'):
@@ -26,7 +26,7 @@ class PipelineStageTests(unittest.TestCase):
         self.assertNotIn('performance', load_stages(config.stages, analyze_performance=False))
 
     def test_startup_uses_discovered_devices_and_calls_stages_in_order(self):
-        config = replace(load_run_config(DEFAULT_RUN_CONFIG), analyze_performance=False)
+        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), analyze_performance=False)
         devices = Devices({'RX1': 'COM1'}, {}, None)
         args = SimpleNamespace(mode=None, k=None, delta=None)
         order = []
@@ -49,7 +49,7 @@ class PipelineStageTests(unittest.TestCase):
         self.assertIsNone(runtime.call_args.kwargs['performance'])
 
     def test_full_blink_latency_uses_first_anchor_arrival(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         tracker = Tracker(0., 0., config, lambda _: np.array([0.3, 0.4]), performance=ReportLatency())
         blink = 17
         for index, name in enumerate(tracker.roles):
@@ -62,7 +62,7 @@ class PipelineStageTests(unittest.TestCase):
         self.assertEqual(timing['durations']['blink.first_receive_to_fix']['mean_ns'], 100)
 
     def test_realtime_publishes_performance_without_log_recording(self):
-        config = replace(load_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
+        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
         args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
         performance = ReportLatency()
         started = 10**16 + 1

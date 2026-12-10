@@ -7,7 +7,7 @@ from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-import scan_update_modules as diagnose
+from host import scan_update_modules as diagnose
 
 
 class UsbPort(SimpleNamespace):

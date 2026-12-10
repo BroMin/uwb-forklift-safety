@@ -103,9 +103,8 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 ## 저장소 구조
 
 ```
-scan_update_modules.py  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
+scan_update_modules.sh  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
 realtime.sh, view_log.sh, binlog_to_csv.sh, update_firmware.sh  실행 스크립트
-run.config.example      실시간 측위와 로그 재생의 기본 설정
 run.config              각 기기에서 생성하고 편집하는 로컬 실행 설정
 host/                   호스트 스크립트 (Raspberry Pi)
 firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
@@ -119,6 +118,7 @@ archive/                기각된 접근 (CLI TSYNC) — 근거 보존
 
 | 파일 | 용도 |
 |---|---|
+| `scan_update_modules.py` | 연결 장치와 수신 상태 확인, J20 모드 전환 |
 | `realtime.py` | **실시간 측위**와 웹 표시, 좌표·센서·앵커별 원문의 바이너리 기록 |
 | `classes/realtime_session.py` | 앵커 수신 스레드, 기록 파일과 실시간 웹 화면의 시작·갱신·종료 |
 | `classes/tracker.py` | `Tracker`가 앵커·태그 시계를 동기화하고 Blink 수신 기록으로 좌표 계산 |
@@ -277,7 +277,7 @@ J20의 수동 CLI에서는 `STAT`으로 `LISTENER`를 확인한 뒤 `SYNCM 1`을
 
 ```bash
 python3 -m pip install pyserial
-python3 scan_update_modules.py
+./scan_update_modules.sh
 ```
 
 운영체제가 감지한 시리얼 포트를 USB 식별자로 분류한다. `<J9>`는 J-Link 시리얼 포트,
@@ -337,18 +337,18 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 새로 연결된 J20과 등록 일치를 확인하려면 메뉴 `2. 다시 스캔`을 사용한다.
 재부팅하면 보드에 저장된 기본 모드로 돌아간다.
 지게차 운용 시 동기 마스터는 `run.config`에 지정한 한 대에 설정한다.
-진단만 하려면 `python3 scan_update_modules.py --scan-only`를 실행한다.
+진단만 하려면 `./scan_update_modules.sh --scan-only`를 실행한다.
 `--port`를 지정하면 해당 포트 중 감지된 J9와 J20만 표시한다. Windows의 포트 이름은
 `COM3`과 같은 형식이다. `--seconds`는 UWB 관측 시간을 조절한다.
 
 ```bash
-python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
+./scan_update_modules.sh --port /dev/ttyACM0 --seconds 5
 ```
 
 ### 3. 실시간 측위
 
 `./realtime.sh` 또는 `./view_log.sh`를 실행하면 저장소 루트의 `run.config`를 읽는다. 파일이 없으면
-[기본 예제](run.config.example)로 생성하고 재실행 안내를 출력한 뒤 종료한다. `run.config`를 확인하고
+[코드에 정의된 기본값](host/common/config.py)으로 생성하고 재실행 안내를 출력한 뒤 종료한다. `run.config`를 확인하고
 다시 실행하면 편집한 설정을 읽는다. `run.config`는 각 기기에만 저장한다. 기존 버전에서 업데이트할 때
 사용 중인 설정값이 있으면 `git pull` 전에 별도로 복사해 둔다.
 

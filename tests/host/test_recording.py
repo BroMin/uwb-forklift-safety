@@ -28,14 +28,14 @@ from host.common.binlog import (
     CIR_HEADER, FIX, HEADER_V1, IMU, OLD_MAGIC, SIZE, fix_fields, ground_truth_fields,
     read_header, read_log_header, read_records, sensor_fields, write_record,
 )
-from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.positioning import prepare_positioning
 from host.stages.defaults import DistanceStatus, NoPostProcessing
 
 
 class SessionLoggerTests(unittest.TestCase):
     def test_position_postprocessor_reaches_live_view_and_replay(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         tracker = Tracker(0., 0., config, lambda _: (1., 2.))
         args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0,
                                span=None, trail=400, true_xy=None)
@@ -58,7 +58,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual(playback.snapshot(2.)['pts'][-1][1:3], (2., 3.))
 
     def test_replay_uses_the_last_performance_snapshot_at_each_playhead_position(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         first = {'checkpoints_ns': {'program_start': 0, 'first_report': 1_250_000},
                  'durations': {'positioning.solve': {'count': 1, 'mean_ns': 800_000, 'max_ns': 800_000}}}
         second = {'checkpoints_ns': dict(first['checkpoints_ns'], first_fix=4_500_000),
@@ -84,7 +84,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertIsNone(viewer.snapshot(0., query=query)['performance'])
 
     def test_comparison_is_saved_for_the_same_blink_and_optional_in_playback_and_csv(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         with TemporaryDirectory() as directory:
             with closing(Logger(directory, config)) as log:
                 log.record_fix(100., 1, 1., 2., 3., [0.] * 3, [-70.] * 4, 0., 0.)
@@ -106,7 +106,7 @@ class SessionLoggerTests(unittest.TestCase):
                              ('', '1.5', '2.75'))
 
     def test_optional_truth_and_device_counters_share_recording_and_export(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         with TemporaryDirectory() as directory:
             with closing(Logger(directory, config, metadata={'transport': 'J20'})) as log:
                 log.record_ground_truth(100.0, 1.2, -0.3)
@@ -135,7 +135,7 @@ class SessionLoggerTests(unittest.TestCase):
                              ('1.2', '-0.3', '', str(truth.recorded_mono_ns)))
 
     def test_previous_log_version_opens_without_timing_or_session_metadata(self):
-        settings = json.dumps(asdict(load_run_config(DEFAULT_RUN_CONFIG))).encode('utf-8')
+        settings = json.dumps(asdict(parse_run_config(DEFAULT_RUN_CONFIG))).encode('utf-8')
         payload = b'TXTS: 01 0x0000000020'
         record = HEADER_V1.pack(4, 1, 100.0, len(payload), crc32(payload)) + payload
         with TemporaryDirectory() as directory:
@@ -149,7 +149,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual(binlog_to_csv.inspect_metadata(path)['metadata'], {})
 
     def test_legacy_playback_recovers_tag_imu_from_raw_blink(self):
-        settings = json.dumps(asdict(load_run_config(DEFAULT_RUN_CONFIG))).encode('utf-8')
+        settings = json.dumps(asdict(parse_run_config(DEFAULT_RUN_CONFIG))).encode('utf-8')
         frame = bytes.fromhex('41 88 7F 26 00 FF FF 02 00') + bytes(12)
         frame += bytes.fromhex('A5 01 FF 9C 00 04 03 E8 00 00')
         raw = ('JS0000{"LSTN":[%s],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}'
@@ -182,7 +182,7 @@ class SessionLoggerTests(unittest.TestCase):
 
     def test_one_file_keeps_coordinates_and_sensor_sample_times(self):
         received = []
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         frame = list(bytes.fromhex("41 88 7f 26 00 ff ff 02 00") + bytes(12) +
                      bytes.fromhex("a5 01 ff 9c 00 04 03 e8") + bytes(2))
         with TemporaryDirectory() as directory:
@@ -210,7 +210,7 @@ class SessionLoggerTests(unittest.TestCase):
 
     def test_concurrent_starts_never_overwrite_a_session(self):
         fixed = datetime(2026, 11, 1, 2, 3, 4, 5)
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         with TemporaryDirectory() as directory, patch("host.classes.logger.datetime") as clock:
             clock.now.return_value = fixed
             stamp = fixed.strftime("%Y%m%d_%H%M%S_%f")
@@ -227,7 +227,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"old")
 
     def test_filter_expands_cir_samples_and_ignores_truncated_final_record(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         iq = b"".join(value.to_bytes(3, "little", signed=True) for value in (-3, 4)) * 992
         cir = CIR_HEADER.pack(4, 1234) + iq
         with TemporaryDirectory() as directory:
@@ -250,7 +250,7 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual(LogLibrary(Path(directory)).load(log.path.name).duration, 3.0)
 
     def test_viewer_serves_saved_fix_and_cir_at_requested_time(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         iq = bytes(range(6)) * 992
         with TemporaryDirectory() as directory:
             with closing(Logger(directory, config)) as log:
@@ -272,7 +272,7 @@ class SessionLoggerTests(unittest.TestCase):
                         self.assertEqual(base64.b64decode(frame['cir']['RX2']['iq48_base64']), iq)
 
     def test_binary_replay_matches_original_capture(self):
-        config = load_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         k, delta, solver = prepare_positioning(config, None, None)
         source = Path(__file__).resolve().parents[2] / 'data' / 'calib' / 'A.txt'
         with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):

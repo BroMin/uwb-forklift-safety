@@ -26,7 +26,7 @@ from host.common.constants import BAUD
 from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
-from scan_update_modules import (
+from host.scan_update_modules import (
     IDLE_APPS, ModeChangeError, SerialReader, apply_mode, format_module_codes, mode_label,
     prompt_choice, query_with_retry, registered_port_codes,
 )

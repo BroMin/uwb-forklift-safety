@@ -7,9 +7,8 @@
 !README.md
 !.gitignore
 !/.gitattributes
-!/scan_update_modules.py
+!/scan_update_modules.sh
 /run.config
-!/run.config.example
 !/realtime.sh
 !/view_log.sh
 !/binlog_to_csv.sh

@@ -3,3 +3,4 @@
 /view_log.sh text eol=lf
 /binlog_to_csv.sh text eol=lf
 /update_firmware.sh text eol=lf
+/scan_update_modules.sh text eol=lf

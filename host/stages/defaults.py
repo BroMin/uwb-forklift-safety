@@ -26,7 +26,7 @@ class StatModeCheck(ModeCheck):
 
     def verify(self, serial, config, devices):
         """선택된 J20의 응답과 실행 설정의 기대 모드를 비교한다."""
-        from scan_update_modules import SerialReader
+        from host.scan_update_modules import SerialReader
 
         results = {}
         ports = dict(devices.anchors, TAG=devices.tag)

@@ -10,7 +10,31 @@ from .serial import unique_json_keys
 
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
-DEFAULT_RUN_CONFIG = RUN_CONFIG.with_name("run.config.example")
+DEFAULT_RUN_CONFIG = {
+    "save_logs": True,
+    "analyze_performance": True,
+    "device_group": "PI4",
+    "stages": {
+        "mode_setup": "host.stages.defaults:SkipModeSetup",
+        "mode_check": "host.stages.defaults:StatModeCheck",
+        "anchor_layout": "host.stages.defaults:FixedAnchorLayout",
+        "synchronization": "host.stages.defaults:WindowSynchronizer",
+        "positioning": "host.stages.defaults:LeastSquaresPositioner",
+        "postprocessing": "host.stages.defaults:NoPostProcessing",
+        "performance": "host.stages.defaults:ReportLatency",
+        "logging": "host.stages.defaults:BinaryRecording"
+    },
+    "anchor_positions_m": {
+        "RX1": [0.00, 0.00],
+        "RX2": [0.00, -0.45],
+        "RX3": [-0.50, -0.45],
+        "RX4": [-0.50, 0.00]
+    },
+    "master": "RX1",
+    "slaves": ["RX2", "RX3", "RX4"],
+    "ant_delay_m": -0.296,
+    "tag_k_m": -0.643
+}
 
 
 @dataclass(frozen=True)
@@ -39,13 +63,13 @@ def finite_number(value):
 
 
 def load_run_config(path: Path | None = None) -> RunConfig:
-    """path의 설정을 검증한다. 분석 도구에서 경로를 생략하면 로컬 설정 또는 기본 예제를 읽는다."""
+    """path의 설정을 검증한다. 분석 도구에서 경로를 생략하면 로컬 설정을 읽고 파일이 없으면 기본값을 적용한다."""
     try:
         source = (RUN_CONFIG if path is None else path).read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         if path is not None:
             raise
-        source = DEFAULT_RUN_CONFIG.read_text(encoding="utf-8-sig")
+        return parse_run_config(DEFAULT_RUN_CONFIG)
     config = json.loads(source, object_pairs_hook=unique_json_keys)
     return parse_run_config(config)
 
@@ -55,10 +79,10 @@ def load_startup_config(path: Path) -> RunConfig | None:
     try:
         return load_run_config(path)
     except FileNotFoundError:
-        default = DEFAULT_RUN_CONFIG.read_bytes()
+        default = json.dumps(DEFAULT_RUN_CONFIG, ensure_ascii=False, indent=4) + "\n"
 
     try:
-        with path.open("xb") as stream:
+        with path.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(default)
     except FileExistsError:
         return load_run_config(path)
@@ -108,4 +132,4 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages, analyze_performance)
+                     stages.copy(), analyze_performance)
