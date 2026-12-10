@@ -231,7 +231,9 @@ class WebViewer:
         self._bad     = 0
         self._comparison_rows = 0
         self._comparison_bad  = 0
-        self._lock    = threading.Lock()
+        self._updates = threading.Condition()
+        revision = time.monotonic_ns() // 1000
+        self._graph_revision = self._performance_revision = revision
         self._server  = None
         self._thread  = None
 
@@ -258,7 +260,9 @@ class WebViewer:
             comparison (tuple | None) — 예측 미적용 x, y, 마스터 거리 [m]
             view (dict | None) — 후속 처리 표시 상태
         """
-        with self._lock:
+        with self._updates:
+            self._graph_revision += 1
+            self._updates.notify_all()
             if not math.isfinite(wall):
                 self._bad += 1
                 return
@@ -284,7 +288,7 @@ class WebViewer:
         if parsed is None:
             return
         kind, anchor, record = parsed
-        with self._lock:
+        with self._updates:
             if kind == 'cir':
                 self._cir[anchor] = record
             elif kind == 'signal':
@@ -293,11 +297,17 @@ class WebViewer:
                 self._anchor_imu[anchor].append(record)
             else:
                 self._imu[anchor].append(record)
+            self._graph_revision += 1
+            self._updates.notify_all()
 
     def publish_performance(self, snapshot: dict) -> None:
         """snapshot (dict)의 최신 누적 성능 집계를 뷰어에 전달한다."""
-        with self._lock:
+        with self._updates:
+            if self._performance == snapshot:
+                return
             self._performance = snapshot
+            self._performance_revision += 1
+            self._updates.notify_all()
 
     def selected_recording(self, query, *, refresh=False):
         """브라우저의 query (dict)에서 선택한 기록을 찾는다. refresh (bool)는 파일 변경을 확인한다."""
@@ -333,13 +343,34 @@ class WebViewer:
             options['include_anchor_imu'] = True
         elif query.get('imu') == ['local']:
             options['include_local_imu'] = True
-        if playback is not None:
-            state = playback.snapshot(seconds, **options)
-        else:
-            with self._lock:
+        if playback is None:
+            return self.live_snapshot(query, options)
+        if query.get('next_update') == ['1']:
+            options['next_update'] = True
+        state = playback.snapshot(seconds, **options)
+        if 'include_performance' in options:
+            state['performance'] = performance_record(state.get('performance'))
+        return dict(state, span=self._span, trail=self._trail)
+
+    def live_snapshot(self, query: dict, options: dict) -> dict | None:
+        """after(그래프 번호)와 performance_after(성능 번호) 이후 바뀐 데이터만 반환한다."""
+        incremental = self.live and 'after' in query
+        after = int(query['after'][0]) if incremental else -1
+        metrics_after = int(query.get('performance_after', ['-1'])[0]) if incremental else -1
+        include_metrics = 'include_performance' in options
+        state = {}
+        with self._updates:
+            if incremental and not self._updates.wait_for(
+                lambda: after != self._graph_revision or
+                        (include_metrics and metrics_after != self._performance_revision),
+                timeout=1,
+            ):
+                return None
+            if after != self._graph_revision:
                 now = time.time() if self.live else 0
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
-                             cir=self._cir.copy(), signal=self._signal.copy(), server_time=now)
+                             cir=self._cir.copy(), signal=self._signal.copy(), server_time=now,
+                             span=self._span, trail=self._trail)
                 if 'include_anchor_imu' in options:
                     state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._imu.items()
                                               if samples}
@@ -354,11 +385,15 @@ class WebViewer:
                 if 'include_comparison' in options:
                     state.update(comparison=list(self._comparison), comparison_rows=self._comparison_rows,
                                  comparison_bad=self._comparison_bad)
-                if 'include_performance' in options:
-                    state['performance'] = self._performance
-        if 'include_performance' in options:
-            state['performance'] = performance_record(state.get('performance'))
-        return dict(state, span=self._span, trail=self._trail)
+                if incremental:
+                    state['graph_revision'] = self._graph_revision
+            if include_metrics and metrics_after != self._performance_revision:
+                state['performance'] = self._performance
+                if incremental:
+                    state['performance_revision'] = self._performance_revision
+        if 'performance' in state:
+            state['performance'] = performance_record(state['performance'])
+        return state
 
     def start(self):
         """HTTP 서버를 열고 백그라운드에서 요청을 받는다."""
@@ -496,6 +531,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     if not math.isfinite(seconds):
                         raise ValueError
                     result = viewer.snapshot(seconds, query=query)
+                    if result is None:
+                        self.send_response(204)
+                        self.send_header('Cache-Control', 'no-store')
+                        self.end_headers()
+                        return
                 elif url.path == '/controls' and viewer.controls is not None:
                     result = dict(ports=viewer.controls.snapshot(), code_required=self.control_code_required())
                 else:

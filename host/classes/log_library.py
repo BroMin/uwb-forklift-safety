@@ -234,7 +234,7 @@ class LogPlayback:
         return None
 
     def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
-                 include_anchor_imu: bool = False, include_local_imu: bool = False):
+                 include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -243,6 +243,7 @@ class LogPlayback:
             include_performance (bool) — 직전 성능 집계도 포함할지 여부
             include_anchor_imu (bool) — 앵커별로 수신한 태그 가속도를 포함할지 여부
             include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
+            next_update (bool) — 다음으로 표시 데이터가 바뀌는 재생 시각도 반환할지 여부
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -311,6 +312,22 @@ class LogPlayback:
         view_end = bisect_right(self.views, wall, key=itemgetter(0))
         if view_end:
             state['view'] = self.views[view_end - 1][1]
+        if next_update:
+            events = [self.points, self.views, *self.cir.values(), *self.signal.values()]
+            if include_comparison:
+                events.append(self.comparison)
+            times = [self.bad_times, self.comparison_bad_times] if include_comparison else [self.bad_times]
+            imu_series = self.imu.values() if include_anchor_imu else (self.imu[anchor],)
+            if include_local_imu:
+                imu_series = (*imu_series, *self.anchor_imu.values())
+            next_times = [rows[index][0] for rows in events
+                          if (index := bisect_right(rows, wall, key=itemgetter(0))) < len(rows)]
+            next_times.extend(rows[index] for rows in times if (index := bisect_right(rows, wall)) < len(rows))
+            next_times.extend(rows[index]['wall_s'] for rows in imu_series
+                              if (index := bisect_right(rows, wall, key=itemgetter('wall_s'))) < len(rows))
+            state['next_frame'] = min(next_times) - self.start_time if next_times else None
+            next_counter = self.counter_offsets[counter_end:counter_end + 1] if include_performance else []
+            state['next_performance'] = next_counter[0][0] - self.start_time if next_counter else None
         return state
 
 

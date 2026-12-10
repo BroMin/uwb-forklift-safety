@@ -831,7 +831,10 @@ const playback=document.getElementById('playback'), seek=document.getElementById
 const play=document.getElementById('play'), speed=document.getElementById('speed');
 const clock=document.getElementById('clock'), notice=document.getElementById('notice');
 let cursor=0, since=performance.now(), rate=1, playing=false;
-let timer, request;
+const DATA_INTERVAL_MS=10;
+let timer, request, nextRequestAt=0;
+let graphRevision=-1, performanceRevision=-1;
+let nextReplayFrame=-Infinity, nextReplayPerformance=-Infinity;
 
 function elapsed(){
   return Math.min(duration,cursor+(playing?(performance.now()-since)*rate/1000:0));
@@ -847,10 +850,15 @@ function showControls(t){
   clock.textContent=formatTime(t)+' / '+formatTime(duration);
   play.textContent=playing?'일시정지':(duration>0 && t>=duration?'처음부터 재생':'재생');
 }
+function scheduleTick(delay=0){
+  timer=setTimeout(tick,Math.ceil(Math.max(delay,nextRequestAt-performance.now())));
+}
 function refresh(){
   clearTimeout(timer);
   request?.abort();
-  tick();
+  request=null;
+  nextReplayFrame=nextReplayPerformance=-Infinity;
+  scheduleTick();
 }
 function drawPerformance(snapshot){
   const anchors=Object.keys(A);
@@ -873,6 +881,7 @@ for(const panel of metricsPanels){
   panel.ontoggle=()=>{
     if(!panel.open)return;
     metricsMessage(panel,'성능 지표 읽는 중');
+    performanceRevision=-1;
     refresh();
   };
 }
@@ -922,7 +931,10 @@ for(const {canvas} of cirPanels)cirResize.observe(canvas);
 predicted.toggle.onchange=drawPositions;
 unpredicted.toggle.onchange=()=>{
   drawPositions();
-  if(unpredicted.toggle.checked)refresh();
+  if(unpredicted.toggle.checked){
+    graphRevision=-1;
+    refresh();
+  }
 };
 if(duration!==null){
   document.title='UWB 로그 재생';
@@ -971,43 +983,67 @@ function drawLatestGraphs(){
 }
 
 async function tick(){
-  //[1]: 현재 재생 위치와 요청 세대 고정
-  const active=new AbortController();
-  request=active;
+  //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
   const replay=duration!==null;
   const t=replay?elapsed():0;
+  const showMetrics=metricsPanels.some(panel=>panel.open);
+  const fetchFrame=!replay || t>=nextReplayFrame;
+  const fetchMetrics=showMetrics && (!replay || t>=nextReplayPerformance);
   if(replay){
     if(t>=duration){cursor=duration;playing=false;}
     showControls(t);
+    if(!fetchFrame && !fetchMetrics){
+      const next=Math.min(nextReplayFrame,showMetrics?nextReplayPerformance:Infinity);
+      if(playing)scheduleTick(Math.min(250,(next-t)*1000/rate));
+      return;
+    }
   }
+
+  //[2]: 한 요청의 완료를 기다리고 데이터 요청 사이에 최소 10ms 확보
+  const active=new AbortController();
+  request=active;
+  nextRequestAt=performance.now()+DATA_INTERVAL_MS;
   let retry=false;
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
-    if(metricsPanels.some(panel=>panel.open))url.searchParams.set('performance','1');
+    if(fetchMetrics)url.searchParams.set('performance','1');
     if(replay){
       if(selectedId!==null)url.searchParams.set('log',selectedId);
       url.searchParams.set('t',t);
+      url.searchParams.set('next_update','1');
+    }else{
+      url.searchParams.set('after',graphRevision);
+      if(fetchMetrics)url.searchParams.set('performance_after',performanceRevision);
     }
     const response=await fetch(url,{cache:'no-store',signal:active.signal});
+    if(request!==active)return;
     if(!response.ok)throw new Error(response.status);
+    notice.textContent='';
+    if(response.status===204)return;
     const j=await response.json();
     if(request!==active)return;
-    //[2]: 표시를 멈췄을 때도 새 프레임과 요약을 갱신
-    latestFrame=j;
-    if(graphsPaused)drawPositionSummary();
-    else drawLatestGraphs();
-    drawPerformance(j.performance);
-    notice.textContent='';
+
+    //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
+    if(replay)nextReplayFrame=j.next_frame??Infinity;
+    if(replay?fetchFrame:j.graph_revision!==undefined){
+      if(!replay)graphRevision=j.graph_revision;
+      latestFrame=j;
+      if(graphsPaused)drawPositionSummary();
+      else drawLatestGraphs();
+    }
+    if(replay?fetchMetrics:j.performance_revision!==undefined){
+      if(replay)nextReplayPerformance=j.next_performance??Infinity;
+      else performanceRevision=j.performance_revision;
+      drawPerformance(j.performance);
+    }
   }catch(error){
     if(request!==active || active.signal.aborted)return;
     notice.textContent='웹 서버 연결을 확인하는 중입니다.';
     retry=true;
   }finally{
-    if(request===active && (!replay || playing || retry)){
-      timer=setTimeout(tick,retry?1000:250);
-    }
+    if(request===active && (!replay || playing || retry))scheduleTick(retry?1000:0);
   }
 }
 tick();

@@ -82,6 +82,12 @@ class SessionLoggerTests(unittest.TestCase):
             self.assertEqual(past['elapsed_ms'], {'first_report': 1.25})
             self.assertEqual(past['durations']['positioning.solve']['count'], 1)
             self.assertIsNone(viewer.snapshot(0., query=query)['performance'])
+            next_query = dict(query, next_update=['1'])
+            expected = ((0., 1.), (1., 3.), (3., None))
+            for seconds, next_performance in expected:
+                state = viewer.snapshot(seconds, query=next_query)
+                self.assertIsNone(state['next_frame'])
+                self.assertEqual(state['next_performance'], next_performance)
 
     def test_comparison_is_saved_for_the_same_blink_and_optional_in_playback_and_csv(self):
         config = parse_run_config(DEFAULT_RUN_CONFIG)

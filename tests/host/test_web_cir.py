@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+from threading import Timer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -90,6 +91,40 @@ class WebViewerTests(unittest.TestCase):
                 self.assertEqual(invalid.exception.code, 400)
                 invalid.exception.close()
                 viewer.close()
+
+    def test_live_http_waits_for_changes_and_sends_metrics_separately(self):
+        viewer = WebViewer(CONFIG, port=0)
+        viewer.start()
+        self.addCleanup(viewer.close)
+        url = f"http://127.0.0.1:{viewer.port}/data?performance=1"
+        with urlopen(url + "&after=-1&performance_after=-1", timeout=3) as response:
+            initial = json.load(response)
+        graph = initial['graph_revision']
+        metrics = initial['performance_revision']
+        current = f"{url}&after={graph}&performance_after={metrics}"
+        with urlopen(current, timeout=3) as response:
+            self.assertEqual(response.status, 204)
+            self.assertEqual(response.read(), b'')
+
+        snapshot = {'checkpoints_ns': {'program_start': 0, 'first_fix': 1_000_000}}
+        update = Timer(0.05, viewer.publish_performance, args=(snapshot,))
+        self.addCleanup(update.cancel)
+        update.start()
+        with urlopen(current, timeout=3) as response:
+            metric_update = json.load(response)
+        self.assertEqual(set(metric_update), {'performance', 'performance_revision'})
+        self.assertEqual(metric_update['performance']['elapsed_ms'], {'first_fix': 1})
+        self.assertGreater(metric_update['performance_revision'], metrics)
+
+        metrics = metric_update['performance_revision']
+        current = f"{url}&after={graph}&performance_after={metrics}"
+        viewer.publish_performance(snapshot)
+        viewer.publish_sensor(sensor_row('RX1', 3))
+        with urlopen(current, timeout=3) as response:
+            sensor_update = json.load(response)
+        self.assertNotIn('performance', sensor_update)
+        self.assertGreater(sensor_update['graph_revision'], graph)
+        self.assertEqual(sensor_update['cir']['RX1']['blink_seq'], 3)
 
     def test_viewer_options(self):
         parser = argparse.ArgumentParser(exit_on_error=False)

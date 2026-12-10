@@ -55,6 +55,8 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual(rewind['cir']['RX1']['blink_seq'], 1)
             self.assertEqual(rewind['bad'], 0)
             self.assertEqual(playback.snapshot(-100)['rows'], 0)
+            for seconds, next_frame in ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 7), (7, None)):
+                self.assertEqual(playback.snapshot(seconds, next_update=True)['next_frame'], next_frame)
 
     def test_csv_only_and_empty_sensor_only_logs(self):
         with TemporaryDirectory() as directory:

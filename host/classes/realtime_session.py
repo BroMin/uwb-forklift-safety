@@ -365,14 +365,14 @@ class RealtimeSession:
                                                daemon=True)
             self.tag_thread.start()
 
-        #[2]: 50 ms마다 좌표 반영, 0.3초마다 파일과 터미널 상태 갱신
-        started = last_refresh = time.time()
+        #[2]: 10 ms마다 새 좌표 확인, 0.3초마다 파일과 터미널 상태 갱신
+        started = last_refresh = time.monotonic()
         while True:
-            time.sleep(0.05)
+            time.sleep(0.01)
             self.publish_fixes(show=not self.quiet)
             if not any(thread.is_alive() for thread in self.readers):
                 raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
-            now = time.time()
+            now = time.monotonic()
             if now - last_refresh >= 0.3:
                 if self.logger is not None or self.performance is not None:
                     self.save_counters()
