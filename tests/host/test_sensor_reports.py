@@ -20,7 +20,7 @@ from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
-from host.common.config import load_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
 from host.common.sensors import (
     MAX_REPORT_BYTES, parse_cir_report, parse_tag_accel, serial_report_lines,
 )
@@ -99,7 +99,7 @@ class SensorReportTests(unittest.TestCase):
         edge = base64.b64encode(bytes(range(6)) * 33).decode('ascii')
         self.assertIsNotNone(parse_cir_report(f'CIR2: 01 0102030405 33 983 64960 -7450 -8125 {edge}'))
         with TemporaryDirectory() as directory:
-            config = load_run_config()
+            config = load_run_config(DEFAULT_RUN_CONFIG)
             viewer = WebViewer(config)
             with closing(Logger(directory, config, on_sensor=viewer.publish_sensor)) as log:
                 self.assertTrue(log.record_cir('RX2', report))
@@ -132,7 +132,7 @@ class SensorReportTests(unittest.TestCase):
         connection = SimulatedSerial(stop, [payload[:30], payload[30:]])
         monitor = PortMonitor()
         tracker = Mock(master="RX1")
-        viewer = WebViewer(load_run_config())
+        viewer = WebViewer(load_run_config(DEFAULT_RUN_CONFIG))
         sensors = realtime_session.SensorLog(on_sensor=viewer.publish_sensor)
         with patch.object(realtime_session, "open_serial_port", return_value=connection), redirect_stdout(io.StringIO()):
             realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM2", "RX2",
@@ -160,7 +160,7 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(latest["ports"]["RX2"]["rx"], (2., 0., 2.))
 
     def test_live_viewer_and_sensor_log_receive_the_same_signed_cir_from_each_anchor(self):
-        config = load_run_config()
+        config = load_run_config(DEFAULT_RUN_CONFIG)
         roles = (config.master, *config.slaves)
         viewer = WebViewer(config)
         raw = b"".join(value.to_bytes(3, "little", signed=True) for value in (-3, 4, 5, -12))
@@ -186,7 +186,7 @@ class SensorReportTests(unittest.TestCase):
     def test_realtime_passes_all_anchor_reports_to_tracker_and_sensor_log(self):
         trackers = {name: Mock(master="RX1") for name in ("RX1", "RX2", "RX3", "RX4")}
         serial_api = SimpleNamespace(SerialException=OSError)
-        config = load_run_config()
+        config = load_run_config(DEFAULT_RUN_CONFIG)
         viewer = WebViewer(config)
         expected_reports = []
         expected_axes = {}
@@ -237,7 +237,7 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual([(row['anchor'], int(row['ax_mg'])) for row in exported], [('RX2', -99), ('RX4', -97)])
 
     def test_realtime_without_log_files_keeps_coordinates_and_sensors_on_web(self):
-        config = replace(load_run_config(), save_logs=False)
+        config = replace(load_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
         roles = (config.master, *config.slaves)
         args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
         tracker = Mock(master=config.master, roles=roles, slaves=config.slaves,
@@ -270,7 +270,7 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(port.commands, [b"CIR 1\r", b"CIR 0\r"])
 
     def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
-        cfg = load_run_config()
+        cfg = load_run_config(DEFAULT_RUN_CONFIG)
         tr = Mock(master='RX1')
         stop = Event()
         status = b'{"Info":{\r\n"Device":"DWM3001CDK","Current App":"LISTENER",\r\n"Version":"1.1.0","Sync Master":true}}'

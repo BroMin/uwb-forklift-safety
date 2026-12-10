@@ -15,7 +15,7 @@ if not __package__:
 
 from host.classes.log_library import LogLibrary, LogPlayback
 from host.classes.web_viewer import WebViewer, add_viewer_options
-from host.common.config import load_run_config
+from host.common.config import RUN_CONFIG, RunConfig, load_startup_config
 from host.common.constants import LOG_DIR
 
 
@@ -47,8 +47,8 @@ def select_recording(library: LogLibrary, path: Path | None) -> tuple[str | None
         return None, None
 
 
-def start_viewer(args: argparse.Namespace) -> WebViewer:
-    """args의 로그 경로와 화면 옵션으로 재생용 웹 서버를 시작한다."""
+def start_viewer(args: argparse.Namespace, config: RunConfig) -> WebViewer:
+    """args의 로그 경로와 config의 기본 앵커 배치로 재생용 웹 서버를 시작한다."""
     #[1]: 로그 폴더와 초기 재생 기록
     path = args.log or args.csv
     if path is not None:
@@ -58,7 +58,7 @@ def start_viewer(args: argparse.Namespace) -> WebViewer:
     selected, playback = select_recording(library, path)
 
     #[2]: 선택한 기록으로 웹 서버 시작
-    viewer = WebViewer(load_run_config(), port=args.port, span=args.span, trail=args.trail,
+    viewer = WebViewer(config, port=args.port, span=args.span, trail=args.trail,
                        true_xy=args.true_xy, library=library, playback=playback,
                        recording_id=selected, live=False)
     viewer.start()
@@ -85,7 +85,10 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     try:
-        viewer = start_viewer(args)
+        config = load_startup_config(RUN_CONFIG)
+        if config is None:
+            return
+        viewer = start_viewer(args, config)
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f'로그 재생 시작 실패: {error}\n')
     wait_for_exit(viewer)

@@ -12,13 +12,13 @@ from unittest.mock import Mock, mock_open, patch
 
 import numpy as np
 
-from host import realtime
+from host import realtime, view_log
 from host.analysis import replay, twr_test
 from host.classes import realtime_session
 from host.classes.tracker import Tracker
 from host.common import serial as serial_ports
 from host.common.binlog import read_log_header
-from host.common.config import load_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
 from host.common.constants import CNT_M
 from host.common.positioning import make_xy_solver
 from host.stages.defaults import StatModeCheck
@@ -116,6 +116,27 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(metadata["devices"]["RX1"]["j20_serial"], "C9271905EE87")
         self.assertEqual(metadata["devices"]["TAG"]["port"], "COM7")
         self.assertIn("[LAB-TAG] J20 S/N C3C960C24C28 | COM7", output.getvalue())
+
+    def test_cli_creates_run_config_and_only_starts_on_second_run(self):
+        for cli, startup in ((realtime, "start_realtime"), (view_log, "start_viewer")):
+            with (self.subTest(cli=cli.__name__), TemporaryDirectory() as directory,
+                  patch.object(sys, "argv", [cli.__name__]), patch.object(cli, startup) as start,
+                  redirect_stdout(io.StringIO()) as output):
+                path = Path(directory) / "run.config"
+                with patch.object(cli, "RUN_CONFIG", path):
+                    cli.main()
+                    start.assert_not_called()
+                    self.assertEqual(path.read_bytes(), DEFAULT_RUN_CONFIG.read_bytes())
+                    self.assertIn("다시 실행", output.getvalue())
+
+                    edited = json.loads(path.read_text(encoding="utf-8"))
+                    edited["device_group"] = "PI5"
+                    path.write_text(json.dumps(edited), encoding="utf-8")
+                    with patch.object(view_log, "wait_for_exit"):
+                        cli.main()
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args[1].device_group, "PI5")
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), edited)
 
     def test_run_config_rejects_invalid_settings(self):
         for data in ('{"device_group":" "}', '{"save_logs":true,"save_logs":false,"device_group":"PI4"}'):

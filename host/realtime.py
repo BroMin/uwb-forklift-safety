@@ -17,7 +17,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.classes.web_viewer import add_viewer_options
-from host.common.config import RUN_CONFIG, load_run_config
+from host.common.config import RUN_CONFIG, load_startup_config
 from host.common.constants import PI_GROUPS
 from host.stages.pipeline import start_realtime
 
@@ -41,9 +41,12 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     try:
-        config = load_run_config(RUN_CONFIG)
+        config = load_startup_config(RUN_CONFIG)
     except (OSError, ValueError, np.linalg.LinAlgError) as error:
         parser.exit(1, f'실행 설정 읽기 실패 ({RUN_CONFIG}): {error}\n')
+    if config is None:
+        return
+
     #[2]: 실시간 수신·기록·표시
     try:
         start_realtime(args, config, started_ns)

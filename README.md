@@ -104,7 +104,9 @@ UART 전송이 25 패킷 지연되어도 결과가 0.5 cm 밖에 안 변하는 �
 
 ```
 scan_update_modules.py  J9·J20 시리얼 목록, 등록 모듈 확인, J20 진단·실행 모드 전환
-run.config              실시간 측위 포트와 그룹, 앵커 배치·역할, 보정값
+realtime.sh, view_log.sh, binlog_to_csv.sh, update_firmware.sh  실행 스크립트
+run.config.example      실시간 측위와 로그 재생의 기본 설정
+run.config              각 기기에서 생성하고 편집하는 로컬 실행 설정
 host/                   호스트 스크립트 (Raspberry Pi)
 firmware/               Qorvo DW3_QM33_SDK 1.1.1 수정 파일·업데이트 스크립트
 scripts/                빌드·플래시 셸 스크립트
@@ -176,7 +178,7 @@ JSON이 없으면 첫 실행 시 소스의 기본값으로 생성하고, 이미 
 저장소 루트에서 실행한다.
 
 ```bash
-python3 firmware/update_firmware.py
+./update_firmware.sh
 ```
 
 처음 생성된 JSON의 `DIRECTORY_SDK`를 해당 기기의 원본 SDK 루트 폴더 또는 ZIP
@@ -345,7 +347,12 @@ python3 scan_update_modules.py --port /dev/ttyACM0 --seconds 5
 
 ### 3. 실시간 측위
 
-`host/realtime.py`는 저장소 루트의 `run.config`를 읽는다. 기본 설정은 다음과 같다.
+`./realtime.sh` 또는 `./view_log.sh`를 실행하면 저장소 루트의 `run.config`를 읽는다. 파일이 없으면
+[기본 예제](run.config.example)로 생성하고 재실행 안내를 출력한 뒤 종료한다. `run.config`를 확인하고
+다시 실행하면 편집한 설정을 읽는다. `run.config`는 각 기기에만 저장한다. 기존 버전에서 업데이트할 때
+사용 중인 설정값이 있으면 `git pull` 전에 별도로 복사해 둔다.
+
+기본 설정의 주요 항목은 다음과 같다.
 
 ```json
 {
@@ -428,7 +435,7 @@ CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표�
 보조 마커를 표시하는 예제 모듈을 쓸 수 있다. 화면 상태의 변경은 `view` 레코드로 저장한다.
 
 ```bash
-python3 host/realtime.py --k -0.5885 --delta -0.268
+./realtime.sh --k -0.5885 --delta -0.268
 ```
 
 측위를 시작하면 같은 프로세스에서 웹 서버가 열린다. 브라우저에서
@@ -459,7 +466,7 @@ CIR 그래프는 표본 번호 축만 확대·이동한다. **X축 연동**을 �
 Pi 주소로 직접 접속할 때는 실행 터미널에 표시된 장치 제어 코드를 입력한다.
 
 ```bash
-python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
+./realtime.sh --span 4 --true 1.2,0 --port 8000
 ```
 
 ### 기록한 실행 재생
@@ -474,8 +481,8 @@ python3 host/realtime.py --span 4 --true 1.2,0 --port 8000
 이전 로그의 미수집 항목은 빈 값으로 표시된다. 후속 처리 표시 상태도 기록 시각을 따라 재생된다.
 
 ```bash
-python3 host/view_log.py
-python3 host/view_log.py data/logs/uwb_YYYYMMDD_HHMMSS_ffffff.binlog
+./view_log.sh
+./view_log.sh data/logs/uwb_YYYYMMDD_HHMMSS_ffffff.binlog
 ```
 
 `view_log.py`의 로그 목록에서 재생할 실행을 선택한다. 목록을 새로고침하면
@@ -504,8 +511,8 @@ python3 -m host.analysis.replay data/logs/uwb_YYYYMMDD_HHMMSS_ffffff.binlog --de
 경로를 주면 바로 변환한다. 시간 범위는 **첫 레코드 기준 초 단위**이며 양 끝을 포함한다.
 
 ```bash
-python3 host/binlog_to_csv.py
-python3 host/binlog_to_csv.py --file uwb_YYYYMMDD_HHMMSS_ffffff.binlog \
+./binlog_to_csv.sh
+./binlog_to_csv.sh --file uwb_YYYYMMDD_HHMMSS_ffffff.binlog \
   --kind cir imu --anchor RX1 RX2 --start 10 --end 20 --output sample.csv
 ```
 
@@ -544,9 +551,9 @@ JSON에는 `RX1`~`RX4`, `TAG` 중 필요한 역할 키 아래에 장치 설정 �
 `wall`은 호스트와 동기화된 Unix 시각 [s]이고 좌표 단위는 미터다.
 
 ```bash
-python3 host/realtime.py --device-metadata ./device_snapshot.json
-python3 host/binlog_to_csv.py --file uwb_실행시각.binlog --metadata
-python3 host/binlog_to_csv.py --file uwb_실행시각.binlog --kind ground_truth device counters
+./realtime.sh --device-metadata ./device_snapshot.json
+./binlog_to_csv.sh --file uwb_실행시각.binlog --metadata
+./binlog_to_csv.sh --file uwb_실행시각.binlog --kind ground_truth device counters
 ```
 
 CSV의 `recorded_mono_ns`는 호스트에서 레코드를 기록한 순서를 분석하는 데 쓴다.
@@ -559,7 +566,7 @@ J20으로 연결한 앵커를 `LISTENER`로 실행하고 태그를 `SIMPLETX`로
 연결된 RX1~RX4에서 CIR 수집을 켜고 정상 종료 시 끈다.
 
 ```bash
-python3 host/realtime.py
+./realtime.sh
 ```
 
 웹 화면에서는 마스터가 받은 태그 가속도를 가운데 맨 위에서 보고, 아래의 RX1~RX4 패널에서

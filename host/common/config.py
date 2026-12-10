@@ -10,6 +10,7 @@ from .serial import unique_json_keys
 
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
+DEFAULT_RUN_CONFIG = RUN_CONFIG.with_name("run.config.example")
 
 
 @dataclass(frozen=True)
@@ -37,10 +38,32 @@ def finite_number(value):
         return False
 
 
-def load_run_config(path=RUN_CONFIG):
-    """파일을 읽고 앵커 역할, 수치 항목과 저장 설정을 검증한다."""
-    config = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
+def load_run_config(path: Path | None = None) -> RunConfig:
+    """path의 설정을 검증한다. 분석 도구에서 경로를 생략하면 로컬 설정 또는 기본 예제를 읽는다."""
+    try:
+        source = (RUN_CONFIG if path is None else path).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        if path is not None:
+            raise
+        source = DEFAULT_RUN_CONFIG.read_text(encoding="utf-8-sig")
+    config = json.loads(source, object_pairs_hook=unique_json_keys)
     return parse_run_config(config)
+
+
+def load_startup_config(path: Path) -> RunConfig | None:
+    """path의 실행 설정을 읽는다. 파일을 새로 만들면 재실행을 안내하고 None을 반환한다."""
+    try:
+        return load_run_config(path)
+    except FileNotFoundError:
+        default = DEFAULT_RUN_CONFIG.read_bytes()
+
+    try:
+        with path.open("xb") as stream:
+            stream.write(default)
+    except FileExistsError:
+        return load_run_config(path)
+    print(f"기본 실행 설정을 생성했습니다 ({path}). 설정을 확인한 뒤 프로그램을 다시 실행하세요.")
+    return None
 
 
 def parse_run_config(config: dict) -> RunConfig:

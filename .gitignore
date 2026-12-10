@@ -8,7 +8,12 @@
 !.gitignore
 !/.gitattributes
 !/scan_update_modules.py
-!/run.config
+/run.config
+!/run.config.example
+!/realtime.sh
+!/view_log.sh
+!/binlog_to_csv.sh
+!/update_firmware.sh
 
 !archive/.gitkeep
 !archive/**
