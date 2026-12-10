@@ -1,6 +1,8 @@
+from contextlib import ExitStack
 import json
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -28,6 +30,56 @@ class DeviceControlTests(unittest.TestCase):
                 self.assertEqual(controller.snapshot(), {'TAG': desired})
         self.assertEqual(sent, [b'TAGCFG 0 1\r', b'TAGCFG 1 10000\r'])
         self.assertEqual(controller.snapshot(), {})
+
+    def test_global_cir_window_reaches_each_anchor_even_with_capture_off(self):
+        controller = DeviceControl()
+        commands = {}
+
+        def open_port(name):
+            def reply(command):
+                commands[name] = command
+                controller.ports[name].observe('CIRWIN: 0 1016')
+                return True
+            return controller.connect(name, reply)
+
+        with ExitStack() as stack:
+            for name in ('RX1', 'RX2', 'RX3', 'RX4'):
+                stack.enter_context(open_port(name)).observe('CIR: 0')
+            with self.assertRaises(ValueError):
+                controller.set(dict(role='CIR_WINDOW', before=32, after=1016))
+            self.assertEqual(commands, {})
+            self.assertEqual(controller.set(dict(role='CIR_WINDOW', before=0, after=1016)),
+                             dict(before=0, after=1016))
+            self.assertEqual(commands, dict.fromkeys(('RX1', 'RX2', 'RX3', 'RX4'), b'CIRWIN 0 1016\r'))
+            self.assertEqual(controller.snapshot()['RX4'], dict(cir=False, before=0, after=1016))
+
+    def test_wireless_tag_setting_waits_for_a_matching_blink_without_tag_j20(self):
+        controller = DeviceControl(master='RX3')
+        commands = []
+
+        def send(command):
+            commands.append(command)
+            return True
+
+        def receive_blink(condition, timeout):
+            self.assertEqual(timeout, 26)
+            self.assertFalse(condition())
+            controller.observe_tag_period(11, 10000)
+            self.assertFalse(condition())
+            controller.observe_tag_period(42, 99)
+            self.assertFalse(condition())
+            controller.observe_tag_period(42, 10000)
+            return condition()
+
+        with controller.connect('RX3', send) as relay:
+            controller.observe_tag_period(0, 75)
+            self.assertEqual(controller.snapshot()['TAG_WIRELESS'], dict(anchor='RX3', period_ms=75))
+            with (patch.object(relay.condition, 'wait_for', side_effect=receive_blink),
+                  patch('host.classes.device_control.secrets.randbits', return_value=42)):
+                self.assertEqual(controller.set(dict(role='TAG_WIRELESS', period_ms=10000)),
+                                 dict(anchor='RX3', period_ms=10000))
+            self.assertEqual(controller.snapshot()['TAG_WIRELESS']['period_ms'], 10000)
+        self.assertEqual(commands, [b'TAGPERIOD 0000002A 10000\r'])
 
     def test_http_requires_the_viewer_origin_and_a_code_for_direct_network_control(self):
         controller = DeviceControl()

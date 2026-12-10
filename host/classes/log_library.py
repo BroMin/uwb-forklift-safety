@@ -12,6 +12,7 @@ import re
 from threading import Lock
 
 from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
+from ..common.constants import I_MAC, I_SEQ
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from .web_viewer import IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, SENSOR_ANCHORS, normalize_view, sensor_log_record
@@ -65,6 +66,7 @@ class LogPlayback:
         self.imu = {name: [] for name in SENSOR_ANCHORS}
         self.anchor_imu = {name: [] for name in SENSOR_ANCHORS}
         self.cir = {name: [] for name in SENSOR_ANCHORS}
+        self.signal = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
         self.views = []
         self.config = None
@@ -103,7 +105,7 @@ class LogPlayback:
             self.config, metadata = read_log_header(stream)
             #[1]: 마스터 IMU만 저장한 로그에서는 다른 앵커의 LSTN에서 가속도를 복원
             recovered = {anchor: [] for anchor in SENSOR_ANCHORS} if metadata.get('imu_by_anchor') is not True else {}
-            optional = frozenset({'report'}) if recovered else frozenset()
+            optional = frozenset({'report'})
             for offset, record in read_records(stream, kinds={'fix', 'imu', 'anchor_imu', 'view'}, optional_kinds=optional):
                 if start is None:
                     start = end = record.wall
@@ -120,14 +122,16 @@ class LogPlayback:
                     recovered.pop(record.anchor, None)
                 elif record.kind == 'anchor_imu':
                     self.anchor_imu[record.anchor].append(sensor_fields(record))
-                elif (record.kind == 'report' and record.anchor in recovered and b'"LSTN":[' in record.payload):
+                elif record.kind == 'report' and b'"LSTN":[' in record.payload:
                     parsed = parse_listener_report(record.payload.decode('utf-8', errors='replace'))
                     if parsed is not None:
-                        ts, frame, _ = parsed
-                        axes = parse_tag_accel(frame)
-                        if axes is not None and 0 <= ts < 1 << 40:
+                        ts, frame, rsl, fsl = parsed
+                        if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) != TAG_MAC:
+                            continue
+                        self.signal[record.anchor].append((record.wall, frame[I_SEQ], rsl, fsl))
+                        if record.anchor in recovered and (axes := parse_tag_accel(frame)) is not None and 0 <= ts < 1 << 40:
                             recovered[record.anchor].append(dict(
-                                kind='imu', anchor=record.anchor, wall_s=record.wall, blink_seq=frame[2],
+                                kind='imu', anchor=record.anchor, wall_s=record.wall, blink_seq=frame[I_SEQ],
                                 rx_ts40=ts, tag_mac=TAG_MAC, xyz_mg=list(axes),
                             ))
                 elif record.kind == 'cir':
@@ -146,6 +150,8 @@ class LogPlayback:
         self.imu.update(recovered)
         for samples in (*self.imu.values(), *self.anchor_imu.values()):
             samples.sort(key=itemgetter('wall_s'))
+        for samples in self.signal.values():
+            samples.sort(key=itemgetter(0))
         self.counter_offsets.sort(key=itemgetter(0))
         self.views.sort(key=itemgetter(0))
         for records in self.cir.values():
@@ -275,6 +281,14 @@ class LogPlayback:
                 if counter_end:
                     performance = self._read_performance(stream, counter_end - 1)
 
+        signal = {}
+        for anchor, samples in self.signal.items():
+            end = bisect_right(samples, wall, key=itemgetter(0))
+            if end:
+                stamp, seq, rsl, fsl = samples[end - 1]
+                signal[anchor] = dict(wall_s=stamp, blink_seq=seq, rsl_dbm=rsl if -120 <= rsl < 0 else None,
+                                      fsl_dbm=fsl if -120 <= fsl < 0 else None)
+
         state = {
             'file':        self.filename,
             'server_time': wall,
@@ -283,6 +297,7 @@ class LogPlayback:
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
             'cir':         latest,
+            'signal':      signal,
         }
         if include_anchor_imu:
             state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self.imu.items() if samples}

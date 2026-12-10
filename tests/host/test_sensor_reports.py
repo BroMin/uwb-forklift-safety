@@ -22,7 +22,7 @@ from host.classes.web_viewer import WebViewer
 from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.sensors import (
-    MAX_REPORT_BYTES, parse_cir_report, parse_tag_accel, serial_report_lines,
+    MAX_REPORT_BYTES, parse_cir_report, parse_tag_accel, parse_tag_period, serial_report_lines,
 )
 
 
@@ -79,6 +79,18 @@ class SensorReportTests(unittest.TestCase):
             invalid[offset] = 256
             self.assertIsNone(parse_tag_accel(invalid))
 
+    def test_blink_period_extension_preserves_tag_acceleration_fields(self):
+        frame = tag_frame()
+        period = bytes.fromhex('A6 01 00 12 34 56 27 10')
+        extended = frame[:-2] + period + frame[-2:]
+        no_imu = frame[:21] + period + frame[-2:]
+        self.assertEqual(parse_tag_accel(extended), (-100, 4, 1000))
+        self.assertEqual(parse_tag_period(list(extended)), (0x123456, 10000))
+        self.assertEqual(parse_tag_period(no_imu), (0x123456, 10000))
+        self.assertIsNone(parse_tag_accel(no_imu))
+        self.assertIsNone(parse_tag_period(frame))
+        self.assertIsNone(parse_tag_period(b'\x00' + extended[1:]))
+
     def test_cir_has_exact_complex_sample_length(self):
         for count in (992, 1016):
             with self.subTest(count=count):
@@ -94,7 +106,8 @@ class SensorReportTests(unittest.TestCase):
         samples, first = 160, 750
         payload = base64.b64encode(bytes(range(6)) * samples).decode('ascii')
         report = f'CIR2: 7F 0102030405 {samples} {first-32} {first*64+16} -7450 -8125 {payload}'
-        self.assertIsNone(parse_cir_report(report.replace(' 718 ', ' 717 ')))
+        self.assertIsNotNone(parse_cir_report(report.replace(' 718 ', ' 717 ')))
+        self.assertIsNone(parse_cir_report(report.replace(' 718 ', ' 751 ')))
         self.assertIsNone(parse_cir_report(report.replace(' -7450 ', ' 7450 ')))
         edge = base64.b64encode(bytes(range(6)) * 33).decode('ascii')
         self.assertIsNotNone(parse_cir_report(f'CIR2: 01 0102030405 33 983 64960 -7450 -8125 {edge}'))
@@ -117,6 +130,27 @@ class SensorReportTests(unittest.TestCase):
             self.assertEqual((exported[0]['sample'], exported[-1]['sample']), ('718', '877'))
             self.assertEqual((exported[0]['first_path_sample'], exported[0]['rsl_dbm'], exported[0]['fsl_dbm']),
                              ('750.25', '-74.5', '-81.25'))
+
+    def test_signal_levels_reach_web_replay_and_csv_without_a_cir_capture(self):
+        frame = tag_frame()
+        report = 'JS0000{"LSTN":[%s],"TS40":"0x0102030405","O":0,"rsl":-73.5,"fsl":-81.25}' % (
+            ','.join(f'{byte:02X}' for byte in frame),
+        )
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        viewer = WebViewer(config)
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config, on_sensor=viewer.publish_sensor)) as log:
+                realtime_session.handle_anchor_report('RX1', report, Mock(master='RX1'), log, log)
+            playback = LogPlayback(log.path)
+            exported, rows = binlog_to_csv.convert(log.path, None, {'lstn'}, {'RX1'}, 0, 1)
+            with exported.open(encoding='utf-8', newline='') as source:
+                row, = csv.DictReader(source)
+            self.assertEqual(rows, 1)
+            self.assertEqual((row['rsl_dbm'], row['fsl_dbm']), ('-73.5', '-81.25'))
+            for state in (viewer.snapshot(), playback.snapshot(playback.duration)):
+                self.assertEqual(state['cir'], {})
+                power = state['signal']['RX1']
+                self.assertEqual((power['rsl_dbm'], power['fsl_dbm']), (-73.5, -81.25))
 
     def test_chunk_reader_recovers_from_oversize_report(self):
         stop = Event()
@@ -287,7 +321,7 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(comparison["comparison"], [(100.0, 2.0, 3.0, 4.0, -75.0)])
         self.assertEqual(live["cir"][config.master]["blink_seq"], 0x7F)
         self.assertEqual(live["latest_imu"]["xyz_mg"], [-100, 4, 1000])
-        self.assertEqual(port.commands, [b"CIR 1\r", b"CIR 0\r"])
+        self.assertEqual(port.commands, [b"CIR 1\r", b"CIRWIN\r", b"CIR 0\r"])
 
     def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
         cfg = parse_run_config(DEFAULT_RUN_CONFIG)

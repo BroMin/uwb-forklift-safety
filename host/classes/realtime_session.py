@@ -19,7 +19,7 @@ from ..common.constants import I_MAC, LOG_DIR, PI_GROUPS
 from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
 from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
-from ..common.sensors import TAG_MAC, SensorLog, cir_output, serial_report_lines
+from ..common.sensors import TAG_MAC, SensorLog, cir_output, parse_tag_period, serial_report_lines
 from ..common.serial import find_uwb_ports, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
@@ -27,7 +27,7 @@ from ..stages.defaults import BinaryRecording
 
 def handle_anchor_report(name: str, line: str, tracker: Tracker,
                          sensors: SensorLog, logger: Logger | None = None, *, received_ns=None,
-                         monitor: PortMonitor | None = None):
+                         monitor: PortMonitor | None = None, controls: DeviceControl | None = None):
     """앵커 보고 한 줄을 저장하고 CIR·동기 보정·측위·가속도 처리로 연결한다.
 
     입력
@@ -38,6 +38,7 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         logger (Logger | None) — 원시 보고 기록기
         received_ns (int | None) — 호스트가 보고를 읽은 단조 시각 [ns]
         monitor (PortMonitor | None) — 종류별 수신 보고 집계
+        controls (DeviceControl | None) — 무선으로 설정한 태그 주기의 확인 응답
     """
     if not line:
         return
@@ -66,10 +67,14 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         received = process_position_report(name, line, tracker, received_ns=received_ns)
         if received is None:
             return
-        _, frame = received
+        ts, frame, rsl, fsl = received
         if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) != TAG_MAC:
             return
-        has_imu = sensors.record_accel(name, *received, primary=name == tracker.master)
+        primary = name == tracker.master
+        if primary and controls is not None and (period := parse_tag_period(frame)) is not None:
+            controls.observe_tag_period(*period)
+        sensors.record_signal(name, frame[2], rsl, fsl)
+        has_imu = sensors.record_accel(name, ts, frame, primary=primary)
         if monitor is not None:
             monitor.blink_report(has_imu)
 
@@ -102,6 +107,8 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
     try:
         board = controls.connect(name, lambda command: request_status(connection, command, monitor=monitor)) if controls else nullcontext()
         with cir_output(connection, monitor=monitor), board as channel:
+            if channel is not None:
+                channel.send(b'CIRWIN\r')
             status = None
             if logger is not None:
                 status = collect_device_status(connection, name, logger, monitor=monitor,
@@ -113,7 +120,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                 if channel is not None:
                     channel.observe(line)
                 if performance is None:
-                    handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor)
+                    handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor, controls=controls)
                 else:
                     started = time.monotonic_ns()
                     if line and first_report:
@@ -125,7 +132,8 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                         performance.checkpoint(f'first_measurement.{name}', started)
                         performance.checkpoint('first_measurement', started)
                         first_measurement = False
-                    handle_anchor_report(name, line, tr, sensors, logger, received_ns=started, monitor=monitor)
+                    handle_anchor_report(name, line, tr, sensors, logger, received_ns=started,
+                                         monitor=monitor, controls=controls)
                     sampled = (sampled + 1) % 16
                     if sampled == 1:
                         performance.observe(timing, started, time.monotonic_ns())
@@ -221,7 +229,7 @@ class RealtimeSession:
         self.modes = modes or {}
         self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs else {}
         self.logger  = None
-        self.controls = DeviceControl()
+        self.controls = DeviceControl(config.master)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls)
         self.stop    = threading.Event()

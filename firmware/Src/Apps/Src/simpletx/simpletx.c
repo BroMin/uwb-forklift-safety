@@ -26,7 +26,10 @@
  *    idx 15~20 ≠ 0  →  동기 프레임 수신 성공
  * ------------------------------------------------------------------ */
 
-static uint8_t tx_frame[] = {
+#define TX_FCS_LEN     2U
+#define TX_LEGACY_LEN  23U
+#define TX_ACCEL_LEN   8U
+static uint8_t tx_frame[TX_LEGACY_LEN + TX_ACCEL_LEN + TAG_PERIOD_BYTES] = {
     0x41, 0x88, 0x00,             /* 0-2   FC, FC, SeqNum            */
     0x26, 0x00,                   /* 3-4   PAN ID                    */
     0xFF, 0xFF,                   /* 5-6   Broadcast                 */
@@ -35,16 +38,10 @@ static uint8_t tx_frame[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, /* 10-14 직전 blink 송신 시각 t1     */
     0x00,                         /* 15    들은 동기 프레임 SeqNum     */
     0x00, 0x00, 0x00, 0x00, 0x00, /* 16-20 그 동기 수신 시각 t4        */
-#ifdef BOARD_ACCEL_ENABLED
-    0xA5, 0x01,                   /* 21-22 가속도 확장 식별자와 버전 */
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 23-28 X/Y/Z, signed big-endian mg */
-#endif
-    0x00, 0x00                    /* FCS는 DW3000이 붙인다. */
+    /* 21 이후는 가속도와 현재 Blink 주기 확장. FCS는 DW3000이 붙인다. */
 };
-#define TX_FCS_LEN     2
-#define TX_LEGACY_LEN  23
 #ifdef BOARD_ACCEL_ENABLED
-#define TX_ACCEL_IDX   23
+#define TX_ACCEL_IDX   21
 #endif
 #define TX_SEQ_IDX     2
 #define TX_PSEQ_IDX    9
@@ -71,6 +68,7 @@ static uint8_t tx_frame[] = {
 #define RX_TIMEOUT_U   40000U
 #define UUS_PER_MS    975U
 #define HIGH_TS_PER_UUS 256U
+#define SYNC_REACQUIRE_MS 200U
 
 #define RX_ERR_BITS  (DWT_INT_RXPHE_BIT_MASK | DWT_INT_RXFCE_BIT_MASK \
                     | DWT_INT_RXFSL_BIT_MASK | DWT_INT_RXSTO_BIT_MASK \
@@ -125,12 +123,14 @@ static bool listen_for_sync(uint32_t start, uint16_t window)
     return dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_SUCCESS;
 }
 
-void simpletx_send_frame(uint32_t period_ms, bool include_imu)
+void simpletx_send_frame(tag_period_t *period, bool include_imu)
 {
     static uint8_t prev_seq = 0;
     static uint8_t prev_ts_be[5] = {0};
     static uint8_t sync_seq = 0;
     static uint8_t sync_ts_be[5] = {0};
+    static bool sync_window_started;
+    static uint32_t last_sync_or_probe;
 
     uint8_t  ts[5];
     uint8_t  rxbuf[RX_PEEK_LEN];
@@ -149,17 +149,21 @@ void simpletx_send_frame(uint32_t period_ms, bool include_imu)
     int16_t axes_mg[3];
     if (include_imu && board_accel_read(axes_mg))
     {
+        tx_frame[TX_ACCEL_IDX] = 0xA5;
+        tx_frame[TX_ACCEL_IDX + 1] = 0x01;
         for (unsigned int axis = 0; axis < 3; ++axis)
         {
             uint16_t value = (uint16_t)axes_mg[axis];
-            tx_frame[TX_ACCEL_IDX + 2 * axis] = (uint8_t)(value >> 8);
-            tx_frame[TX_ACCEL_IDX + 2 * axis + 1] = (uint8_t)value;
+            tx_frame[TX_ACCEL_IDX + 2 + 2 * axis] = (uint8_t)(value >> 8);
+            tx_frame[TX_ACCEL_IDX + 3 + 2 * axis] = (uint8_t)value;
         }
-        frame_len = sizeof(tx_frame);
+        frame_len += TX_ACCEL_LEN;
     }
 #else
     (void)include_imu;
 #endif
+    tag_period_write(tx_frame + frame_len - TX_FCS_LEN, period);
+    frame_len += TAG_PERIOD_BYTES;
     dwt_writetxdata(frame_len - TX_FCS_LEN, tx_frame, 0);
     dwt_writetxfctrl(frame_len, 0, 0);
 
@@ -192,13 +196,18 @@ void simpletx_send_frame(uint32_t period_ms, bool include_imu)
                          | RX_ERR_BITS);
     const uint32_t listen_start = dwt_readsystimestamphi32();
     const uint32_t used = (listen_start - frame_start) / HIGH_TS_PER_UUS;
-    const uint32_t budget = period_ms * UUS_PER_MS;
-    if (used >= budget)
+    const uint32_t budget = (uint32_t)period->period_ms * UUS_PER_MS;
+    const uint32_t remaining = used < budget ? budget - used : 0;
+    uint16_t window = remaining < RX_TIMEOUT_U ? (uint16_t)remaining : RX_TIMEOUT_U;
+    /* Keep Sync and wireless commands reachable when the requested Blink interval is very short. */
+    if (window < RX_TIMEOUT_U && (!sync_window_started ||
+        (listen_start - last_sync_or_probe) / HIGH_TS_PER_UUS >= SYNC_REACQUIRE_MS * UUS_PER_MS))
     {
-        return;
+        window = RX_TIMEOUT_U;
+        last_sync_or_probe = listen_start;
+        sync_window_started = true;
     }
-    const uint16_t window = (budget - used < RX_TIMEOUT_U) ? (uint16_t)(budget - used) : RX_TIMEOUT_U;
-    if (!listen_for_sync(listen_start, window))
+    if (!window || !listen_for_sync(listen_start, window))
     {
         return;
     }
@@ -220,6 +229,22 @@ void simpletx_send_frame(uint32_t period_ms, bool include_imu)
                 sync_ts_be[0]=ts[4]; sync_ts_be[1]=ts[3]; sync_ts_be[2]=ts[2];
                 sync_ts_be[3]=ts[1]; sync_ts_be[4]=ts[0];
                 sync_seq = rxbuf[RX_SEQ_IDX];
+                last_sync_or_probe = listen_start;
+                sync_window_started = true;
+                uint8_t ranging;
+                if (dwt_getframelength(&ranging) == RX_PEEK_LEN + TAG_PERIOD_BYTES + TX_FCS_LEN &&
+                    rxbuf[0] == 0x41 && rxbuf[1] == 0x88 && rxbuf[3] == 0x26 &&
+                    rxbuf[4] == 0x00 && rxbuf[5] == 0xFF && rxbuf[6] == 0xFF)
+                {
+                    uint8_t extension[TAG_PERIOD_BYTES];
+                    tag_period_t request;
+                    dwt_readrxdata(extension, sizeof(extension), RX_PEEK_LEN);
+                    if (tag_period_read(extension, &request) && request.request_id &&
+                        request.request_id != period->request_id)
+                    {
+                        *period = request;
+                    }
+                }
                 dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
                 break;
             }

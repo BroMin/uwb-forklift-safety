@@ -105,7 +105,9 @@ def csv_columns(kinds: set[str]) -> list[str]:
     if kinds.intersection(('imu', 'anchor_imu')):
         fields += ['ax_mg', 'ay_mg', 'az_mg']
     if 'cir' in kinds:
-        fields += ['sample', 'i', 'q', 'first_path_sample', 'rsl_dbm', 'fsl_dbm']
+        fields += ['sample', 'i', 'q', 'first_path_sample']
+    if kinds.intersection(('cir', 'lstn')):
+        fields += ['rsl_dbm', 'fsl_dbm']
     if kinds.intersection(('txts', 'lstn', 'raw')):
         fields += ['report']
     if 'txts' in kinds:
@@ -143,7 +145,7 @@ def report_row(line: str, kind: str, base: dict) -> dict:
     if kind == 'txts' and (match := TXTS_RE.search(line)):
         row.update(seq=int(match['seq'], 16), tx_ts40=int(match['ts'], 16))
     elif kind == 'lstn' and (match := LINE_RE.search(line)):
-        row['rx_ts40'] = int(match['ts'], 16)
+        row.update(rx_ts40=int(match['ts'], 16), rsl_dbm=float(match['rsl']), fsl_dbm=float(match['fsl']))
         parts = match['lstn'].split(',', 3)
         if len(parts) > 2:
             try:

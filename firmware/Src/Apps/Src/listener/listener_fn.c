@@ -54,6 +54,34 @@ REG_FN(f_cir)
     diag_printf("CIR: %d\r\n", listener_get_cir() ? 1 : 0);
     return CMD_FN_RET_OK;
 }
+
+REG_FN(f_cirwin)
+{
+    unsigned before, after;
+    char extra;
+    int fields = sscanf(text, "%*s %4u %4u %c", &before, &after, &extra);
+    if (fields > 0 && (fields != 2 || !listener_set_cir_window(before, after)))
+    {
+        return CMD_FN_RET_KO;
+    }
+    uint32_t window = listener_get_cir_window();
+    diag_printf("CIRWIN: %u %u\r\n", (unsigned)(window >> 16), (unsigned)(window & UINT16_MAX));
+    return CMD_FN_RET_OK;
+}
+
+REG_FN(f_tagperiod)
+{
+    unsigned long request_id;
+    unsigned period_ms;
+    char extra;
+    if (sscanf(text, "%*s %8lx %5u %c", &request_id, &period_ms, &extra) != 2 ||
+        request_id == 0 || period_ms == 0 || period_ms > TAG_PERIOD_MAX_MS)
+    {
+        return CMD_FN_RET_KO;
+    }
+    const tag_period_t period = {(uint32_t)request_id, (uint16_t)period_ms};
+    return listener_set_tag_period(&period) ? CMD_FN_RET_OK : CMD_FN_RET_KO;
+}
 #endif
 
 const char COMMENT_SYNCM[] = {"Enable/disable sync master TX. Usage: SYNCM 1"};
@@ -132,5 +160,7 @@ const struct command_s known_subcommands_listener[] __attribute__((section(".kno
     {"SYNCM", mAPP, f_syncm,  COMMENT_SYNCM},
 #ifdef USB_ENABLE
     {"CIR", mAPP, f_cir, COMMENT_CIR},
+    {"CIRWIN", mAPP, f_cirwin, "Read/set CIR window: CIRWIN <before> <from first path>"},
+    {"TAGPERIOD", mAPP, f_tagperiod, "Relay a tag period in Sync: TAGPERIOD <hex request ID> <ms>"},
 #endif
 };

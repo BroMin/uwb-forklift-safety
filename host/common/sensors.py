@@ -15,11 +15,11 @@ ACCEL_FRAME_LEN = 31
 ACCEL_HEADER_OFFSET = 21
 ACCEL_HEADER = b"\xa5\x01"
 ACCEL_AXES = Struct(">hhh")
+TAG_PERIOD = Struct(">BBIH")
 ANCHOR_IMU_LINE = re.compile(r"ANCHORIMU: ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (-?\d{1,5}) (-?\d{1,5}) (-?\d{1,5})")
 CIR_SAMPLE_BYTES = 6
 CIR_FULL_SAMPLES = (992, 1016)
-CIR_PRE_SAMPLES = 32
-CIR_POST_SAMPLES = 128
+CIR_MAX_SAMPLES = max(CIR_FULL_SAMPLES)
 CIR_LINE = re.compile(
     r"(CIR2?): ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{10}) (\d{1,4})"
     r"(?: (\d{1,4}) (\d{1,5}) (-?\d{1,5}) (-?\d{1,5}))? ([A-Za-z0-9+/]+)"
@@ -30,7 +30,7 @@ MAX_REPORT_BYTES = 8192
 
 def parse_tag_accel(frame: bytes | list[int]) -> tuple[int, int, int] | None:
     """태그 Blink의 frame에서 X/Y/Z 가속도 [mg]를 복원한다."""
-    if len(frame) != ACCEL_FRAME_LEN:
+    if len(frame) not in (ACCEL_FRAME_LEN, ACCEL_FRAME_LEN + TAG_PERIOD.size):
         return None
     try:
         frame = bytes(frame)
@@ -42,6 +42,20 @@ def parse_tag_accel(frame: bytes | list[int]) -> tuple[int, int, int] | None:
     if frame[ACCEL_HEADER_OFFSET:start] != ACCEL_HEADER:
         return None
     return ACCEL_AXES.unpack_from(frame, start)
+
+
+def parse_tag_period(frame: list[int]) -> tuple[int, int] | None:
+    """태그 Blink 끝의 무선 요청 ID와 적용된 주기 [ms]를 반환한다."""
+    if len(frame) not in (31, 39):
+        return None
+    try:
+        data = bytes(frame)
+    except ValueError:
+        return None
+    if data[:2] != b"\x41\x88" or data[3:9] != b"\x26\x00\xff\xff\x02\x00":
+        return None
+    marker, version, request_id, period_ms = TAG_PERIOD.unpack_from(data, len(data) - TAG_PERIOD.size - 2)
+    return (request_id, period_ms) if (marker, version) == (0xA6, 1) else None
 
 
 def parse_cir_report(line):
@@ -88,14 +102,12 @@ def valid_cir_geometry(samples: int, window: dict) -> bool:
     if not (0 <= index < 1 << 16 and -12000 <= rsl <= 0 and -12000 <= fsl <= 0):
         return False
     first = index // 64
-    return start == max(0, first - CIR_PRE_SAMPLES) and any(
-        first < limit and start + samples == min(limit, first + CIR_POST_SAMPLES) for limit in CIR_FULL_SAMPLES
-    )
+    return 0 <= start <= first < start + samples <= CIR_MAX_SAMPLES
 
 
 def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     """표본 수와 데이터 길이가 맞는 Base64를 원본 I/Q 바이트로 변환한다."""
-    if type(samples) is not int or not 1 <= samples <= max(CIR_FULL_SAMPLES) or not isinstance(payload, str):
+    if type(samples) is not int or not 1 <= samples <= CIR_MAX_SAMPLES or not isinstance(payload, str):
         return None
     if len(payload) != samples * CIR_SAMPLE_BYTES * 4 // 3:
         return None
@@ -202,6 +214,12 @@ class SensorLog:
             if primary:
                 self.latest_accel = time.monotonic(), frame[2], axes
         return True
+
+    def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float) -> None:
+        """LSTN에 들어 있는 태그 신호 세기 [dBm]를 실시간 뷰어에 전달한다."""
+        if self.on_sensor is not None:
+            self.on_sensor(dict(kind="signal", anchor=anchor, wall_s=time.time(), blink_seq=seq,
+                                rsl_dbm=rsl, fsl_dbm=fsl))
 
     def record_anchor_accel(self, anchor: str, report: str) -> bool:
         """anchor 자신의 가속도 보고 report를 검증하고 세 축 [mg]을 기록한다."""

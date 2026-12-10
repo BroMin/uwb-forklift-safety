@@ -99,8 +99,8 @@ b{font-weight:500;color:#fff}
 .device-options{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:0 12px 12px}
 .device-options label,.device-options form{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
 .device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid #3a3a30;border-radius:5px;margin:0;padding:4px 7px}
-.device-options :is(button,input[type=text],input[type=password]){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
-#tag-period{width:6ch}
+.device-options :is(button,select,input[type=number],input[type=text],input[type=password]){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+#tag-period,#cir-before,#cir-after{width:6ch}
 #control-message{color:#efbd6c}
 </style>
 </head>
@@ -126,9 +126,16 @@ b{font-weight:500;color:#fff}
 <details id=device-controls hidden>
   <summary>장치 설정 · J20</summary>
   <div class=device-options>
-    <fieldset id=cir-inputs><legend>CIR</legend></fieldset>
+    <fieldset id=cir-inputs><legend>CIR 수집</legend></fieldset>
+    <form id=cir-window>
+      <label>CIR 앞 <input id=cir-before type=number min=0 max=1015 value=32 required></label>
+      <label>뒤(첫 경로 포함) <input id=cir-after type=number min=1 max=1016 value=128 required>개</label>
+      <button id=apply-cir-window type=submit disabled>전체 적용</button>
+      <output id=cir-window-status class=graph-meta></output>
+    </form>
     <form id=tag-settings>
-      <label><input id=tag-imu type=checkbox checked disabled>태그 IMU</label>
+      <label>태그 제어 <select id=tag-transport><option value=uwb>무선</option><option value=j20>J20</option></select></label>
+      <label><input id=tag-imu type=checkbox checked disabled>태그 IMU · J20</label>
       <label>송신 주기 <input id=tag-period type=text inputmode=numeric maxlength=5 pattern="[0-9]{1,5}" value=75 disabled>ms</label>
       <button id=apply-tag type=submit disabled>적용</button>
       <output id=tag-settings-status class=graph-meta></output>
@@ -263,7 +270,6 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
 const cirSection=document.getElementById('cir');
 const cirSync=document.getElementById('cir-sync');
 const CIR_MAX_SAMPLES=1016;
-const CIR_PRE=32, CIR_POST=128;
 let lastCirView=null;
 const cirPanels=sensorAnchors.map(name=>{
   const panel=document.createElement('figure');
@@ -517,24 +523,35 @@ function showBlink(meta,row,clock,source=''){
 function drawCir(clock){
   const peak=Math.max(10,...cirPanels.map(panel=>panel.peak));
   const top=Math.ceil(peak/10)*10;
-  const received=cirPanels.filter(panel=>panel.row);
+  const captureOff=name=>sensorFrame.duration===undefined && deviceState[name]?.cir===false;
+  const received=cirPanels.filter(panel=>panel.row && !captureOff(panel.name));
   const sharedRelative=received.length>0 && received.every(panel=>Number.isInteger(panel.row.fp_index_q6));
-  for(const {canvas,meta,power,row,values,view} of cirPanels){
+  const sharedStarts=sharedRelative?received.map(panel=>panel.row.sample_start-Math.floor(panel.row.fp_index_q6/64)):[];
+  const sharedMin=sharedRelative?Math.min(...sharedStarts):0;
+  const sharedMax=sharedRelative?Math.max(...received.map((panel,i)=>sharedStarts[i]+panel.values.length-1)):CIR_MAX_SAMPLES-1;
+  const dbm=value=>Number.isFinite(value) && value<0?value.toFixed(2)+' dBm':'—';
+  for(const {name,canvas,meta,power,row,values,view} of cirPanels){
     const ctx=canvas.getContext('2d');
     const cropped=Number.isInteger(row?.fp_index_q6);
     const relative=cirSync.checked?sharedRelative:cropped;
-    const samples=cirSync.checked?CIR_MAX_SAMPLES:(values?.length??CIR_MAX_SAMPLES);
     const first=relative && cropped?Math.floor(row.fp_index_q6/64):0;
     const start=(row?.sample_start??0)-first;
-    const plot=view.chart(56,canvas.width-20,9,canvas.height-20,
-                          relative?-CIR_PRE:0,relative?CIR_POST-1:samples-1,0,top);
+    const minimum=cirSync.checked?sharedMin:start;
+    const maximum=cirSync.checked?sharedMax:start+(values?.length??CIR_MAX_SAMPLES)-1;
+    const plot=view.chart(56,canvas.width-20,9,canvas.height-20,minimum,Math.max(minimum+1,maximum),0,top);
     const {X,Y}=plot;
     ctx.clearRect(0,0,canvas.width,canvas.height);
     drawGrid(ctx,plot,x=>Math.round(x),y=>Math.round(y).toLocaleString());
     showBlink(meta,row,clock);
-    power.textContent=cropped?'RSL '+(row.rsl_cdbm/100).toFixed(2)+'dBm · FSL '+
-      (row.fsl_cdbm/100).toFixed(2)+'dBm':'RSL — · FSL —';
-    if(!values)continue;
+    const off=captureOff(name);
+    if(off){meta.textContent='CIR 꺼짐';meta.classList.remove('stale');}
+    const signal=sensorFrame.signal?.[name];
+    const rsl=signal?signal.rsl_dbm:row?.rsl_cdbm/100;
+    const fsl=signal?signal.fsl_dbm:row?.fsl_cdbm/100;
+    const different=signal && (off || signal.blink_seq!==row?.blink_seq);
+    const seq=different?' · Blink '+signal.blink_seq.toString(16).padStart(2,'0').toUpperCase():'';
+    power.textContent='RSL '+dbm(rsl)+' · FSL '+dbm(fsl)+seq;
+    if(off || !values)continue;
     clipPlot(ctx,plot);
     ctx.strokeStyle='#85B7EB';
     ctx.lineWidth=1.4;
@@ -594,7 +611,13 @@ const deviceControls=document.getElementById('device-controls');
 const controlsMessage=document.getElementById('control-message');
 const controlCode=document.getElementById('control-code');
 const controlCodeRow=document.getElementById('control-code-row');
+const windowForm=document.getElementById('cir-window');
+const cirBefore=document.getElementById('cir-before');
+const cirAfter=document.getElementById('cir-after');
+const windowApply=document.getElementById('apply-cir-window');
+const windowStatus=document.getElementById('cir-window-status');
 const tagForm=document.getElementById('tag-settings');
+const tagTransport=document.getElementById('tag-transport');
 const tagImu=document.getElementById('tag-imu');
 const tagPeriod=document.getElementById('tag-period');
 const tagApply=document.getElementById('apply-tag');
@@ -602,6 +625,7 @@ const tagStatus=document.getElementById('tag-settings-status');
 const pendingControls=new Set();
 let deviceState={};
 let tagDirty=false;
+let windowDirty=false;
 let controlPoll=0;
 const cirInputs=Object.fromEntries(sensorAnchors.map(anchor=>{
   const label=document.createElement('label');
@@ -623,14 +647,35 @@ function showDeviceSettings(){
       input.indeterminate=Boolean(state && state.cir===undefined);
     }
   }
-  const tag=deviceState.TAG;
-  tagImu.disabled=tagPeriod.disabled=tagApply.disabled=!tag || pendingControls.has('TAG');
-  if(tag?.period_ms!==undefined && !tagDirty){
-    tagImu.checked=tag.imu;
-    tagPeriod.value=String(tag.period_ms);
+  const anchors=sensorAnchors.map(name=>deviceState[name]).filter(Boolean);
+  const window=anchors[0];
+  const windowsKnown=anchors.length>0 && anchors.every(state=>state.before!==undefined);
+  const confirmed=windowsKnown && anchors.every(state=>state.before===window.before && state.after===window.after);
+  windowApply.disabled=cirBefore.disabled=cirAfter.disabled=!anchors.length || pendingControls.has('CIR_WINDOW');
+  if(confirmed && !windowDirty){
+    cirBefore.value=String(window.before);
+    cirAfter.value=String(window.after);
   }
-  tagStatus.textContent=tag?.period_ms!==undefined?tag.period_ms+'ms · IMU '+(tag.imu?'켜짐':'꺼짐'):
-    tag?'태그 설정 확인 중':'태그 J20 미연결';
+  windowStatus.textContent=confirmed?'':windowsKnown?'앵커별 구간 불일치':anchors.length?'현재 구간 확인 중':'앵커 J20 미연결';
+
+  const direct=deviceState.TAG;
+  const wireless=deviceState.TAG_WIRELESS;
+  const radioReady=Number.isInteger(wireless?.period_ms);
+  tagTransport.options[0].disabled=!radioReady;
+  tagTransport.options[1].disabled=!direct;
+  if(tagTransport.value==='uwb' && !radioReady && direct)tagTransport.value='j20';
+  if(tagTransport.value==='j20' && !direct)tagTransport.value='uwb';
+  const useUwb=tagTransport.value==='uwb';
+  const tag=useUwb?wireless:direct;
+  const busy=pendingControls.has('TAG') || pendingControls.has('TAG_WIRELESS');
+  tagTransport.disabled=busy || (!radioReady && !direct);
+  tagImu.disabled=busy || useUwb || !direct;
+  tagPeriod.disabled=tagApply.disabled=busy || (useUwb?!radioReady:!direct);
+  if(direct?.imu!==undefined && !tagDirty)tagImu.checked=direct.imu;
+  if(Number.isInteger(tag?.period_ms) && !tagDirty)tagPeriod.value=String(tag.period_ms);
+  tagStatus.textContent=useUwb?
+    (radioReady?wireless.anchor+' 경유 · '+wireless.period_ms+'ms':'태그 Blink 수신 대기'):
+    (direct?.period_ms!==undefined?direct.period_ms+'ms':'태그 J20 설정 확인 중');
 }
 
 async function refreshDeviceSettings(){
@@ -652,7 +697,8 @@ async function refreshDeviceSettings(){
 async function applyDeviceSettings(role,settings){
   pendingControls.add(role);
   showDeviceSettings();
-  controlsMessage.textContent=role+' 응답 확인 중';
+  const label=role==='CIR_WINDOW'?'CIR 구간':role.startsWith('TAG')?'태그':role;
+  controlsMessage.textContent=label+' 응답 확인 중';
   try{
     const response=await fetch('/controls',{
       method:'POST',headers:{'Content-Type':'application/json','X-UWB-Control':controlCode.value},
@@ -661,18 +707,36 @@ async function applyDeviceSettings(role,settings){
     const state=await response.json();
     if(!response.ok)throw Error(state.error??'설정을 적용하지 못했습니다.');
     ++controlPoll;
-    deviceState[role]=state;
-    if(role==='TAG')tagDirty=false;
-    controlsMessage.textContent=role+' 설정 적용';
+    if(role==='CIR_WINDOW'){
+      windowDirty=false;
+      for(const name of sensorAnchors)if(deviceState[name])Object.assign(deviceState[name],state);
+    }else{
+      deviceState[role]=state;
+      if(role.startsWith('TAG'))tagDirty=false;
+    }
+    controlsMessage.textContent=label+' 설정 적용';
   }catch(error){
     controlsMessage.textContent=error.message;
   }finally{
     pendingControls.delete(role);
     showDeviceSettings();
+    drawCir(sensorFrame.server_time);
     refreshDeviceSettings();
   }
 }
 
+cirBefore.oninput=cirAfter.oninput=()=>{windowDirty=true;};
+windowForm.onsubmit=event=>{
+  event.preventDefault();
+  const before=cirBefore.valueAsNumber, after=cirAfter.valueAsNumber;
+  if(!Number.isInteger(before) || !Number.isInteger(after) || before<0 || after<1 || before+after>CIR_MAX_SAMPLES){
+    controlsMessage.textContent='CIR 앞·뒤 합계를 '+CIR_MAX_SAMPLES+'개 이하로 입력하세요.';
+    return;
+  }
+  applyDeviceSettings('CIR_WINDOW',{before,after});
+};
+
+tagTransport.onchange=()=>{tagDirty=false;showDeviceSettings();};
 tagImu.onchange=tagPeriod.oninput=()=>{tagDirty=true;};
 tagForm.onsubmit=event=>{
   event.preventDefault();
@@ -682,7 +746,8 @@ tagForm.onsubmit=event=>{
     controlsMessage.textContent='송신 주기는 1~10,000ms 정수로 입력하세요.';
     return;
   }
-  applyDeviceSettings('TAG',{imu:tagImu.checked,period_ms:period});
+  if(tagTransport.value==='uwb')applyDeviceSettings('TAG_WIRELESS',{period_ms:period});
+  else applyDeviceSettings('TAG',{imu:tagImu.checked,period_ms:period});
 };
 if(duration===null){
   refreshDeviceSettings();

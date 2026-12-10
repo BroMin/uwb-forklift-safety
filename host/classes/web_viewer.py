@@ -90,6 +90,10 @@ def sensor_record(row):
                 or not valid_cir_payload(samples, payload)):
             return None
         record.update(rx_ts40=ts, iq48_base64=payload, **window)
+    elif kind == 'signal':
+        for name in ('rsl_dbm', 'fsl_dbm'):
+            power = row.get(name)
+            record[name] = power if type(power) in (int, float) and -120 <= power < 0 else None
     elif kind in ('imu', 'anchor_imu'):
         axes = row.get('xyz_mg')
         if (not isinstance(axes, (list, tuple)) or len(axes) != 3
@@ -199,6 +203,7 @@ class WebViewer:
         self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
         self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
         self._cir     = {}
+        self._signal  = {}
         self._performance = None
         self._view    = None
         self._rows    = 0
@@ -261,6 +266,8 @@ class WebViewer:
         with self._lock:
             if kind == 'cir':
                 self._cir[anchor] = record
+            elif kind == 'signal':
+                self._signal[anchor] = record
             elif kind == 'anchor_imu':
                 self._anchor_imu[anchor].append(record)
             else:
@@ -315,7 +322,7 @@ class WebViewer:
                     return dict(samples=recent, latest=samples[-1] if samples else None)
 
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
-                             cir=self._cir.copy(), server_time=now)
+                             cir=self._cir.copy(), signal=self._signal.copy(), server_time=now)
                 if 'include_anchor_imu' in options:
                     state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self._imu.items()
                                               if samples}

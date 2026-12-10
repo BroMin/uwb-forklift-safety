@@ -6,11 +6,13 @@ import secrets
 from threading import Condition, Lock
 
 from ..common.constants import ANCHOR_ROLES
+from ..common.sensors import CIR_MAX_SAMPLES
 
 
 TAG_MIN_PERIOD_MS = 1
 TAG_MAX_PERIOD_MS = 10_000
 TAG_REPLY = re.compile(r"TAGCFG: ([01]) (\d{1,5})")
+CIR_WINDOW_REPLY = re.compile(r"CIRWIN: (\d{1,4}) (\d{1,4})")
 
 
 class PortControl:
@@ -25,6 +27,7 @@ class PortControl:
         self.closed = False
         self.state = {}
         self.revision = 0
+        self.observed_at = {}
 
     def send(self, command: bytes) -> bool:
         """command의 쓰기를 직렬화하고 닫힌 포트에서는 전송을 거절한다."""
@@ -35,6 +38,11 @@ class PortControl:
         """제어 명령의 응답 한 줄에서 확인된 설정을 갱신한다."""
         if self.role != 'TAG' and line in ('CIR: 0', 'CIR: 1'):
             state = {'cir': line.endswith('1')}
+        elif self.role != 'TAG' and (match := CIR_WINDOW_REPLY.fullmatch(line)):
+            before, after = map(int, match.groups())
+            if after < 1 or before + after > CIR_MAX_SAMPLES:
+                return
+            state = {'before': before, 'after': after}
         elif self.role == 'TAG' and (match := TAG_REPLY.fullmatch(line)):
             imu, period = map(int, match.groups())
             if not TAG_MIN_PERIOD_MS <= period <= TAG_MAX_PERIOD_MS:
@@ -42,13 +50,20 @@ class PortControl:
             state = {'imu': bool(imu), 'period_ms': period}
         else:
             return
+        self.observe_state(state)
+
+    def observe_state(self, values: dict, *, periodic: bool = False) -> None:
+        """이번 응답으로 확인한 설정 항목의 값을 갱신한다."""
         with self.condition:
-            self.state = state
+            if periodic and all(self.state.get(key) == value for key, value in values.items()):
+                return
             self.revision += 1
+            self.state.update(values)
+            self.observed_at.update(dict.fromkeys(values, self.revision))
             self.condition.notify_all()
 
-    def apply(self, command: bytes, expected: dict) -> dict:
-        """command를 전송하고 이번 요청에 해당하는 확인 응답을 최대 2초 기다린다."""
+    def apply(self, command: bytes, expected: dict, *, timeout: float = 2) -> dict:
+        """command를 전송하고 해당 항목의 새 확인 응답을 timeout초까지 기다린다."""
         if not self.command_lock.acquire(blocking=False):
             raise RuntimeError('이 장치의 이전 설정을 확인 중입니다.')
         try:
@@ -58,8 +73,9 @@ class PortControl:
                 raise OSError('J20 명령을 전송하지 못했습니다.')
             with self.condition:
                 matched = self.condition.wait_for(
-                    lambda: self.closed or (self.revision > revision and self.state == expected),
-                    timeout=2,
+                    lambda: self.closed or all(self.observed_at.get(key, 0) > revision and self.state.get(key) == value
+                                               for key, value in expected.items()),
+                    timeout=timeout,
                 )
                 if self.closed:
                     raise OSError('J20 연결이 끊겼습니다.')
@@ -81,9 +97,11 @@ class PortControl:
 class DeviceControl:
     """현재 실행에서 열린 앵커·태그 포트의 설정을 관리한다."""
 
-    def __init__(self):
+    def __init__(self, master: str = 'RX1'):
         self.access_code = secrets.token_hex(8)
+        self.master = master
         self.lock = Lock()
+        self.window_lock = Lock()
         self.ports = {}
 
     @contextmanager
@@ -109,7 +127,45 @@ class DeviceControl:
             with port.condition:
                 if not port.closed:
                     states[role] = port.state.copy()
+        if self.master in states:
+            state = states[self.master]
+            states['TAG_WIRELESS'] = dict(anchor=self.master, period_ms=state.pop('tag_period_ms', None))
+            state.pop('tag_request_id', None)
         return states
+
+    def observe_tag_period(self, request_id: int, period_ms: int) -> None:
+        """동기 마스터가 받은 Blink에서 태그가 적용한 주기와 요청 ID를 확인한다."""
+        if TAG_MIN_PERIOD_MS <= period_ms <= TAG_MAX_PERIOD_MS:
+            with self.lock:
+                relay = self.ports.get(self.master)
+                tag = self.ports.get('TAG')
+            if relay is not None:
+                relay.observe_state(dict(tag_request_id=request_id, tag_period_ms=period_ms), periodic=True)
+            if tag is not None:
+                tag.observe_state(dict(period_ms=period_ms), periodic=True)
+
+    def apply_cir_window(self, before: int, after: int) -> dict:
+        """연결된 모든 앵커에 공통 CIR 창을 적용하고 응답 실패를 모은다."""
+        if not self.window_lock.acquire(blocking=False):
+            raise RuntimeError('앞서 요청한 CIR 창을 적용 중입니다.')
+        try:
+            with self.lock:
+                ports = {name: self.ports[name] for name in sorted(ANCHOR_ROLES) if name in self.ports}
+            if not ports:
+                raise OSError('연결된 앵커가 없습니다.')
+            command = f'CIRWIN {before} {after}\r'.encode('ascii')
+            expected = dict(before=before, after=after)
+            failed = []
+            for name, port in ports.items():
+                try:
+                    port.apply(command, expected)
+                except (OSError, RuntimeError):
+                    failed.append(name)
+            if failed:
+                raise OSError(f"CIR 창 적용을 확인하지 못했습니다 ({', '.join(failed)}).")
+            return expected
+        finally:
+            self.window_lock.release()
 
     def set(self, request: dict) -> dict:
         """브라우저 입력에서 허용된 제어 명령 하나를 만들어 적용한다."""
@@ -119,6 +175,28 @@ class DeviceControl:
         if not isinstance(role, str):
             raise ValueError('제어 장치를 선택하세요.')
         desired = {name: value for name, value in request.items() if name != 'role'}
+        if role == 'CIR_WINDOW':
+            before, after = desired.get('before'), desired.get('after')
+            if (set(desired) != {'before', 'after'} or type(before) is not int or type(after) is not int
+                    or before < 0 or after < 1 or before + after > CIR_MAX_SAMPLES):
+                raise ValueError(f'CIR 창은 앞 0개 이상, 뒤 1개 이상, 합계 {CIR_MAX_SAMPLES}개 이하여야 합니다.')
+            return self.apply_cir_window(before, after)
+        if role == 'TAG_WIRELESS':
+            period_ms = desired.get('period_ms')
+            if (set(desired) != {'period_ms'} or type(period_ms) is not int
+                    or not TAG_MIN_PERIOD_MS <= period_ms <= TAG_MAX_PERIOD_MS):
+                raise ValueError('태그 주기는 1~10000 ms 정수여야 합니다.')
+            with self.lock:
+                relay = self.ports.get(self.master)
+            if relay is None:
+                raise OSError(f'동기 마스터 {self.master}의 J20 포트가 연결되어 있지 않습니다.')
+            request_id = secrets.randbits(32) or 1
+            command = f'TAGPERIOD {request_id:08X} {period_ms}\r'.encode('ascii')
+            try:
+                relay.apply(command, dict(tag_request_id=request_id, tag_period_ms=period_ms), timeout=26)
+            except TimeoutError as error:
+                raise TimeoutError('태그가 주기 적용을 확인한 Blink를 받지 못했습니다.') from error
+            return dict(anchor=self.master, period_ms=period_ms)
         if role in ANCHOR_ROLES and set(desired) == {'cir'} and type(desired['cir']) is bool:
             command = f"CIR {int(desired['cir'])}\r"
         elif (role == 'TAG' and set(desired) == {'imu', 'period_ms'} and type(desired['imu']) is bool

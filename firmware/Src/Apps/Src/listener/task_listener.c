@@ -33,24 +33,26 @@
 #include "qplatform.h"
 #include "qpwr.h"
 
+#include "qtime.h"
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
 #include "board_accel.h"
-#include "qtime.h"
 #endif
 
 static task_signal_t listenerTask;
 
 #ifdef USB_ENABLE
 #define CIR_SAMPLE_BYTES 6
-#define CIR_SAMPLES_BEFORE 32U
-#define CIR_SAMPLES_FROM_FP 128U
+#define CIR_MAX_SAMPLES DWT_CIR_LEN_IP_PRF64
 #define CIR_HEADER_BYTES 64
-#define CIR_BASE64_BYTES (4 * ((CIR_SAMPLES_BEFORE + CIR_SAMPLES_FROM_FP) * CIR_SAMPLE_BYTES / 3))
+#define CIR_BASE64_BYTES (4 * (CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES / 3))
+#define TAG_RELAY_TIMEOUT_US 24000000U
 
 /* One pending capture per board. Report processing runs outside the radio ISR. */
 static volatile enum {CIR_IDLE, CIR_PENDING, CIR_REPORTING} cir_state;
 static volatile uint32_t cir_session;
 static uint32_t cir_capture_session;
+static volatile uint32_t cir_window = (32U << 16) | 128U;
+static uint32_t cir_capture_window;
 static uint8_t cir_seq;
 static uint8_t cir_ts[5];
 static uint16_t cir_fp_index_q6;
@@ -70,10 +72,25 @@ bool listener_get_cir(void)
     return cir_session != 0 && cir_session == usb_report_session();
 }
 
+bool listener_set_cir_window(unsigned before, unsigned after)
+{
+    if (before >= CIR_MAX_SAMPLES || after == 0 || after > CIR_MAX_SAMPLES - before)
+    {
+        return false;
+    }
+    cir_window = (before << 16) | after;
+    return true;
+}
+
+uint32_t listener_get_cir_window(void)
+{
+    return cir_window;
+}
+
 static bool is_tag_blink(const rx_listener_pckt_t *packet)
 {
     const uint8_t *data = packet->msg.data;
-    return (packet->rxDataLen == 23 || packet->rxDataLen == 31) &&
+    return (packet->rxDataLen == 23 || packet->rxDataLen == 31 || packet->rxDataLen == 39) &&
            data[0] == 0x41 && data[1] == 0x88 &&
            data[3] == 0x26 && data[4] == 0x00 &&
            data[5] == 0xFF && data[6] == 0xFF &&
@@ -121,6 +138,7 @@ bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_inde
     }
 
     cir_capture_session = cir_session;
+    cir_capture_window = cir_window;
     cir_seq = packet->msg.data[2];
     memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
     cir_fp_index_q6 = fp_index_q6;
@@ -148,8 +166,10 @@ static uint16_t read_pending_cir(void)
         const uint16_t first_path = cir_fp_index_q6 / 64U;
         if (first_path < limit)
         {
-            cir_first_sample = first_path > CIR_SAMPLES_BEFORE ? first_path - CIR_SAMPLES_BEFORE : 0;
-            const uint16_t end = MIN(limit, first_path + CIR_SAMPLES_FROM_FP);
+            const uint16_t before = cir_capture_window >> 16;
+            const uint16_t from_first = cir_capture_window & UINT16_MAX;
+            cir_first_sample = first_path > before ? first_path - before : 0;
+            const uint16_t end = MIN(limit, first_path + from_first);
             samples = end - cir_first_sample;
             if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, cir_first_sample, samples) != DWT_SUCCESS)
             {
@@ -204,7 +224,10 @@ static void report_pending_cir(uint16_t samples)
             memcpy(line, header, header_size);
             payload[4 * groups] = '\r';
             payload[4 * groups + 1] = '\n';
-            try_queue_usb_report(line, header_size + 4 * groups + 2);
+            if (cir_capture_session == cir_session && listener_get_cir())
+            {
+                try_queue_usb_report(line, header_size + 4 * groups + 2);
+            }
         }
     }
     cir_state = CIR_IDLE;
@@ -229,6 +252,44 @@ volatile bool g_listener_active = false;
 
 volatile bool g_sync_master = false;
 
+#ifdef USB_ENABLE
+static tag_period_t tag_relay;
+static uint32_t tag_relay_session;
+static uint32_t tag_relay_started_us;
+
+bool listener_set_tag_period(const tag_period_t *period)
+{
+    const uint32_t session = usb_report_session();
+    const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
+    unsigned int lock = qirq_lock();
+    const bool accepted = session && g_sync_master;
+    if (accepted)
+    {
+        tag_relay = *period;
+        tag_relay_session = session;
+        tag_relay_started_us = now_us;
+    }
+    qirq_unlock(lock);
+    return accepted;
+}
+
+static void finish_tag_relay(const rx_listener_pckt_t *packet)
+{
+    tag_period_t reply;
+    if (packet->rxDataLen < 23 + TAG_PERIOD_BYTES || !is_tag_blink(packet) ||
+        !tag_period_read(packet->msg.data + packet->rxDataLen - 2 - TAG_PERIOD_BYTES, &reply))
+    {
+        return;
+    }
+    unsigned int lock = qirq_lock();
+    if (tag_relay.request_id == reply.request_id && tag_relay.period_ms == reply.period_ms)
+    {
+        tag_relay.request_id = 0;
+    }
+    qirq_unlock(lock);
+}
+#endif
+
 /* qsignal_wait 타임아웃(ms). 수신이 전혀 없을 때의 동기 주기가 된다. */
 #define SYNC_WAIT_MS   20
 /* 수신이 활발할 때: 몇 패킷마다 동기를 보낼지 */
@@ -236,14 +297,14 @@ volatile bool g_sync_master = false;
 /* TXFRS 대기 가드 — 무한 루프로 보드가 굳는 것을 방지 */
 #define SYNC_TX_GUARD  200000
 
-static uint8_t sync_frame[] = {
+#define SYNC_FRAME_LEN 11U
+static uint8_t sync_frame[SYNC_FRAME_LEN + TAG_PERIOD_BYTES] = {
     0x41, 0x88, 0x00,        /* 0-2  FC, FC, SeqNum        */
     0x26, 0x00,              /* 3-4  PAN ID                */
     0xFF, 0xFF,              /* 5-6  Broadcast             */
     0x01, 0x00,              /* 7-8  Source MAC = 0x0001   */
     0x00, 0x00               /* 9-10 FCS                   */
 };
-#define SYNC_FRAME_LEN sizeof(sync_frame)
 
 /**
  * @brief 동기 프레임 1회 송신 후 실제 송신 시각을 UART 로 보고한다.
@@ -259,6 +320,7 @@ static void sync_tx_once(void)
     bool     ok;
     char     line[48];
     int      n;
+    uint16_t length = SYNC_FRAME_LEN;
 
     unsigned int lock = qirq_lock();
 
@@ -268,11 +330,24 @@ static void sync_tx_once(void)
         qirq_unlock(lock);
         return;
     }
+    if (tag_relay.request_id)
+    {
+        const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
+        if (tag_relay_session == usb_report_session() && now_us - tag_relay_started_us < TAG_RELAY_TIMEOUT_US)
+        {
+            tag_period_write(sync_frame + SYNC_FRAME_LEN - 2, &tag_relay);
+            length += TAG_PERIOD_BYTES;
+        }
+        else
+        {
+            tag_relay.request_id = 0;
+        }
+    }
 #endif
     dwt_forcetrxoff();
     sync_frame[2] = seq;
-    dwt_writetxdata(SYNC_FRAME_LEN - 2, sync_frame, 0);
-    dwt_writetxfctrl(SYNC_FRAME_LEN, 0, 0);
+    dwt_writetxdata(length - 2, sync_frame, 0);
+    dwt_writetxfctrl(length, 0, 0);
     dwt_starttx(DWT_START_TX_IMMEDIATE);
 
     while (!(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) && --guard)
@@ -450,6 +525,12 @@ static void ListenerTask(void *arg)
                                      pRx_listener_Pckt->rsl100,
                                      pRx_listener_Pckt->fsl100);
 
+#ifdef USB_ENABLE
+            if (g_sync_master)
+            {
+                finish_tag_relay(pRx_listener_Pckt);
+            }
+#endif
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
             report_anchor_accel(pRx_listener_Pckt);
 #endif
@@ -536,6 +617,9 @@ void listener_terminate(void)
     g_sync_master = false;
 #ifdef USB_ENABLE
     listener_set_cir(false);
+    unsigned int lock = qirq_lock();
+    tag_relay.request_id = 0;
+    qirq_unlock(lock);
 #endif
 
     enum qerr r = qplatform_deinit();
@@ -576,7 +660,7 @@ void listener_helper(void const *argument)
 }
 
 #ifdef USB_ENABLE
-#define LISTENER_SUBCOMMAND_COUNT 3
+#define LISTENER_SUBCOMMAND_COUNT 5
 #else
 #define LISTENER_SUBCOMMAND_COUNT 2
 #endif

@@ -1,5 +1,6 @@
 """UWB 보고의 장치 시각과 패킷 번호를 해석한다."""
 
+from math import isfinite
 import re
 
 from .constants import SEQ_WRAP, WRAP
@@ -8,26 +9,27 @@ from .constants import SEQ_WRAP, WRAP
 #[1]: LSTN 수신 보고와 TXTS 송신 시각 형식
 LINE_RE = re.compile(r'JS[0-9A-Fa-f]{4}\{"LSTN":\[(?P<lstn>[^\]]+)\].*?'
                      r'"TS40":"0x(?P<ts>[0-9A-Fa-f]+)".*?'
-                     r'"O":(?P<o>-?\d+),"rsl":(?P<rsl>-?[\d.]+),"fsl":(?P<fsl>-?[\d.]+)')
+                     r'"O":(?P<o>-?\d+),"rsl":(?P<rsl>-?\d+(?:\.\d+)?),"fsl":(?P<fsl>-?\d+(?:\.\d+)?)')
 TXTS_RE = re.compile(r'TXTS:\s+(?P<seq>[0-9A-Fa-f]{2})\s+0x(?P<ts>[0-9A-Fa-f]{10})')
 
 
-def parse_listener_report(line: str) -> tuple[int, list[int], float] | None:
-    """LSTN 보고 line에서 수신 시각 [count], 프레임 바이트, 신호 세기 [dBm]를 읽는다."""
+def parse_listener_report(line: str) -> tuple[int, list[int], float, float] | None:
+    """LSTN 보고 line에서 수신 시각 [count], 프레임 바이트와 RSL·FSL [dBm]을 읽는다."""
     match = LINE_RE.search(line)
     if not match:
         return None
     try:
         frame = [int(byte, 16) for byte in match['lstn'].split(',')]
-        if len(frame) >= 11:
-            return int(match['ts'], 16), frame, float(match['rsl'])
+        rsl, fsl = float(match['rsl']), float(match['fsl'])
+        if len(frame) >= 11 and isfinite(rsl) and isfinite(fsl):
+            return int(match['ts'], 16), frame, rsl, fsl
     except ValueError:
         pass
     return None
 
 
 def process_position_report(name, line, tracker, *, received_ns=None):
-    """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 (수신 시각, 프레임)을 반환한다.
+    """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 수신 시각, 프레임, RSL과 FSL을 반환한다.
 
     입력
         name (str)        — 보고를 받은 앵커 이름
@@ -46,12 +48,12 @@ def process_position_report(name, line, tracker, *, received_ns=None):
     report = parse_listener_report(line)
     if report is None:
         return None
-    ts, frame, rsl = report
+    ts, frame, rsl, _ = report
     observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl)
     if received_ns is not None:
         observation['received_ns'] = received_ns
     tracker.on_lstn(**observation)
-    return ts, frame
+    return report
 
 
 def read_timestamp(data):

@@ -13,7 +13,7 @@ from zlib import crc32
 from .config import RunConfig, parse_run_config
 from .protocol import LINE_RE, TXTS_RE
 from .sensors import (
-    CIR_FULL_SAMPLES, CIR_POST_SAMPLES, CIR_PRE_SAMPLES, CIR_SAMPLE_BYTES, CIR_WINDOW_KEYS,
+    CIR_FULL_SAMPLES, CIR_MAX_SAMPLES, CIR_SAMPLE_BYTES, CIR_WINDOW_KEYS,
     MAX_REPORT_BYTES, TAG_MAC, valid_cir_geometry,
 )
 
@@ -150,7 +150,7 @@ def valid_record_size(kind: str, anchor: int, size: int) -> bool:
     if kind == 'cir':
         cropped = size - CIR_HEADER.size - CIR_WINDOW.size
         return size in CIR_FULL_SIZES or (cropped % CIR_SAMPLE_BYTES == 0 and
-               CIR_PRE_SAMPLES + 1 <= cropped // CIR_SAMPLE_BYTES <= CIR_PRE_SAMPLES + CIR_POST_SAMPLES)
+               1 <= cropped // CIR_SAMPLE_BYTES <= CIR_MAX_SAMPLES)
     return size > 0
 
 

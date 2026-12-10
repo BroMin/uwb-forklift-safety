@@ -13,6 +13,7 @@
 #include "deca_dbg.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "qirq.h"
 #include <stdio.h>
 #include <string.h>
 #ifdef BOARD_ACCEL_ENABLED
@@ -21,7 +22,6 @@
 
 #define SIMPLETX_TASK_STACK_SIZE 2048
 #define TX_INTERVAL_MS 75U
-#define TX_INTERVAL_MAX_MS 10000U
 #define TX_SLEEP_SLICE_MS 20U
 #ifdef BOARD_ACCEL_ENABLED
 #define TAG_IMU_DEFAULT 1U
@@ -34,6 +34,7 @@ static uint8_t *simpletx_stack = NULL;
 static volatile int simpletx_exit = 0;
 /* Period and IMU enable are read together by the TX task. */
 static volatile uint32_t tag_settings = (TX_INTERVAL_MS << 1) | TAG_IMU_DEFAULT;
+static uint32_t tag_period_request_id;
 
 static void SimpleTXTask(void *arg)
 {
@@ -44,7 +45,8 @@ static void SimpleTXTask(void *arg)
     const uint32_t tick_rate = configTICK_RATE_HZ;
     while (!simpletx_exit) {
         const uint32_t settings = tag_settings;
-        const uint32_t period_ms = settings >> 1;
+        const uint32_t request_id = tag_period_request_id;
+        tag_period_t period = {request_id, (uint16_t)(settings >> 1)};
         const bool use_imu = (settings & 1U) != 0;
 #ifdef BOARD_ACCEL_ENABLED
         if (use_imu != imu_started)
@@ -55,10 +57,19 @@ static void SimpleTXTask(void *arg)
         }
 #endif
         const uint32_t started = (uint32_t)qtime_get_uptime_ticks();
-        simpletx_send_frame(period_ms, use_imu);
+        simpletx_send_frame(&period, use_imu);
+        if (period.request_id != request_id)
+        {
+            unsigned int lock = qirq_lock();
+            tag_period_request_id = period.request_id;
+            tag_settings = ((uint32_t)period.period_ms << 1) | (tag_settings & 1U);
+            qirq_unlock(lock);
+        }
         /* Bound sleep slices so a setting change or STOP wakes promptly. */
+        const uint32_t effective_settings = tag_settings;
+        const uint32_t period_ms = effective_settings >> 1;
         bool slept = false;
-        while (!simpletx_exit && tag_settings == settings)
+        while (!simpletx_exit && tag_settings == effective_settings)
         {
             const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - started;
             const uint32_t elapsed_ms = elapsed_ticks * 1000U / tick_rate;
@@ -121,7 +132,7 @@ REG_FN(f_tagcfg)
         unsigned imu, period_ms;
         char extra;
         if (strpbrk(args, " \t") == NULL || sscanf(args, "%1u %5u %c", &imu, &period_ms, &extra) != 2 ||
-            imu > TAG_IMU_DEFAULT || period_ms < 1 || period_ms > TX_INTERVAL_MAX_MS)
+            imu > TAG_IMU_DEFAULT || period_ms < 1 || period_ms > TAG_PERIOD_MAX_MS)
             return CMD_FN_RET_KO;
         tag_settings = (period_ms << 1) | imu;
     }
