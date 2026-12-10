@@ -1,6 +1,6 @@
 """기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·센서·성능 지표를 복원한다."""
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import OrderedDict
 import csv
 import json
@@ -15,7 +15,7 @@ from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fi
 from ..common.constants import I_MAC, I_SEQ
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
-from .web_viewer import IMU_MAX_POINTS, IMU_WINDOW_S, LIMIT_M, SENSOR_ANCHORS, normalize_view, sensor_log_record
+from .web_viewer import LIMIT_M, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record
 
 
 def matching_sensor_log(csv_path):
@@ -252,11 +252,6 @@ class LogPlayback:
             wall = self.end_time
         n_points  = bisect_right(self.points, wall, key=itemgetter(0))
 
-        def imu_window(samples):
-            end = bisect_right(samples, wall, key=itemgetter('wall_s'))
-            begin = bisect_left(samples, wall - IMU_WINDOW_S, hi=end, key=itemgetter('wall_s'))
-            return dict(samples=samples[max(begin, end - IMU_MAX_POINTS):end], latest=samples[end - 1] if end else None)
-
         #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
         latest = {}
         performance = None
@@ -300,13 +295,13 @@ class LogPlayback:
             'signal':      signal,
         }
         if include_anchor_imu:
-            state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self.imu.items() if samples}
+            state['imu_by_anchor'] = {anchor: imu_window(samples, wall) for anchor, samples in self.imu.items() if samples}
         else:
             anchor = self.config.master if self.config else next((name for name in self.imu if self.imu[name]), 'RX1')
-            primary = imu_window(self.imu[anchor])
+            primary = imu_window(self.imu[anchor], wall)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
-            state['anchor_imu'] = {anchor: imu_window(samples) for anchor, samples in self.anchor_imu.items() if samples}
+            state['anchor_imu'] = {anchor: imu_window(samples, wall) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - self.point_limit):end],

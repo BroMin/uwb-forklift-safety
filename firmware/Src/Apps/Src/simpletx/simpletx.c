@@ -5,6 +5,9 @@
 #include "driver_app_config.h"
 #include "qplatform.h"
 #include "qirq.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "qtime.h"
 #include <string.h>
 #ifdef BOARD_ACCEL_ENABLED
 #include "board_accel.h"
@@ -13,7 +16,7 @@
 /* ------------------------------------------------------------------
  * 방식 B 태그
  *
- * blink 송신 후 수신을 켜서 마스터(RX1)의 동기 프레임을 한 번 듣는다.
+ * Blink 직후와 긴 주기의 대기 중에 마스터의 동기 프레임을 듣는다.
  * 자기 송신 시각 t1 과 동기 프레임 수신 시각 t4 를 다음 blink 에 실어
  * 보고하면, 호스트가 태그 시계를 마스터 시계에 묶어 절대 거리를 낸다.
  *
@@ -63,7 +66,7 @@ static uint8_t tx_frame[TX_LEGACY_LEN + TX_ACCEL_LEN + TAG_PERIOD_BYTES] = {
 #define RX_GUARD       16000
 
 /* 마스터의 20ms 대기는 Blink와 센서 보고 처리 뒤에 시작한다.
- * Sync 수신 창에는 그 처리 시간까지 포함하고, 설정한 Blink 주기를 넘지 않는다.
+ * Sync 수신 창에는 이 처리 시간까지 포함한다.
  * 타임아웃 단위 약 1.026 us. 장치 시각 상위 32비트에서 단위당 256 count. */
 #define RX_TIMEOUT_U   40000U
 #define UUS_PER_MS    975U
@@ -123,19 +126,103 @@ static bool listen_for_sync(uint32_t start, uint16_t window)
     return dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_SUCCESS;
 }
 
+static uint8_t sync_seq;
+static uint8_t sync_ts_be[5];
+static bool sync_window_started;
+static uint32_t last_sync_or_probe;
+
+static void receive_sync(tag_period_t *period, uint32_t listen_start, uint16_t window, bool idle)
+{
+    if (!window)
+    {
+        return;
+    }
+    dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK | RX_ERR_BITS);
+    if (!listen_for_sync(listen_start, window))
+    {
+        return;
+    }
+
+    uint8_t rxbuf[RX_PEEK_LEN];
+    uint8_t ts[5];
+    uint32_t guard = RX_GUARD;
+    const uint32_t idle_start = idle ? (uint32_t)qtime_get_uptime_ticks() : 0U;
+    while (--guard)
+    {
+        const uint32_t st = dwt_readsysstatuslo();
+
+        if (st & DWT_INT_RXFCG_BIT_MASK)
+        {
+            /* seq 와 MAC 까지만 읽는다. 프레임 길이를 몰라도 안전. */
+            dwt_readrxdata(rxbuf, RX_PEEK_LEN, 0);
+
+            if (((uint16_t)rxbuf[RX_MAC_IDX]
+                 | ((uint16_t)rxbuf[RX_MAC_IDX + 1] << 8)) == SYNC_MAC)
+            {
+                dwt_readrxtimestamp(ts, DWT_COMPAT_NONE);
+                sync_ts_be[0]=ts[4]; sync_ts_be[1]=ts[3]; sync_ts_be[2]=ts[2];
+                sync_ts_be[3]=ts[1]; sync_ts_be[4]=ts[0];
+                sync_seq = rxbuf[RX_SEQ_IDX];
+                last_sync_or_probe = listen_start;
+                sync_window_started = true;
+                uint8_t ranging;
+                if (dwt_getframelength(&ranging) == RX_PEEK_LEN + TAG_PERIOD_BYTES + TX_FCS_LEN &&
+                    rxbuf[0] == 0x41 && rxbuf[1] == 0x88 && rxbuf[3] == 0x26 &&
+                    rxbuf[4] == 0x00 && rxbuf[5] == 0xFF && rxbuf[6] == 0xFF)
+                {
+                    uint8_t extension[TAG_PERIOD_BYTES];
+                    tag_period_t request;
+                    dwt_readrxdata(extension, sizeof(extension), RX_PEEK_LEN);
+                    if (tag_period_read(extension, &request) && request.request_id &&
+                        request.request_id != period->request_id)
+                    {
+                        *period = request;
+                    }
+                }
+                dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
+                break;
+            }
+
+            /* 다른 태그의 blink → 버리고 계속 듣는다 */
+            dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
+            if (!listen_for_sync(listen_start, window))
+                break;
+        }
+
+        else if (st & DWT_INT_RXFTO_BIT_MASK)
+            break;
+        /* 수신 오류 → 클리어하고 재무장 */
+        else if (st & RX_ERR_BITS)
+        {
+            dwt_writesysstatuslo(RX_ERR_BITS);
+            if (!listen_for_sync(listen_start, window))
+                break;
+        }
+        if (idle)
+        {
+            if ((uint32_t)qtime_get_uptime_ticks() - idle_start >= pdMS_TO_TICKS(SIMPLETX_IDLE_LISTEN_MS))
+            {
+                break;
+            }
+            qtime_msleep_yield(1);
+        }
+    }
+
+    dwt_forcetrxoff();
+}
+
+void simpletx_listen_while_idle(tag_period_t *period)
+{
+    receive_sync(period, dwt_readsystimestamphi32(), RX_TIMEOUT_U, true);
+}
+
 void simpletx_send_frame(tag_period_t *period, bool include_imu)
 {
     static uint8_t prev_seq = 0;
     static uint8_t prev_ts_be[5] = {0};
-    static uint8_t sync_seq = 0;
-    static uint8_t sync_ts_be[5] = {0};
-    static bool sync_window_started;
-    static uint32_t last_sync_or_probe;
 
     uint8_t  ts[5];
-    uint8_t  rxbuf[RX_PEEK_LEN];
     uint32_t guard;
-    uint32_t st;
 
     /* ---------------- 송신 ---------------- */
     const uint32_t frame_start = dwt_readsystimestamphi32();
@@ -192,8 +279,6 @@ void simpletx_send_frame(tag_period_t *period, bool include_imu)
     tx_frame[TX_SEQ_IDX]++;
 
     /* ---------------- 수신: 동기 프레임 한 번 듣기 ---------------- */
-    dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK
-                         | RX_ERR_BITS);
     const uint32_t listen_start = dwt_readsystimestamphi32();
     const uint32_t used = (listen_start - frame_start) / HIGH_TS_PER_UUS;
     const uint32_t budget = (uint32_t)period->period_ms * UUS_PER_MS;
@@ -207,65 +292,5 @@ void simpletx_send_frame(tag_period_t *period, bool include_imu)
         last_sync_or_probe = listen_start;
         sync_window_started = true;
     }
-    if (!window || !listen_for_sync(listen_start, window))
-    {
-        return;
-    }
-
-    guard = RX_GUARD;
-    while (--guard)
-    {
-        st = dwt_readsysstatuslo();
-
-        if (st & DWT_INT_RXFCG_BIT_MASK)
-        {
-            /* seq 와 MAC 까지만 읽는다. 프레임 길이를 몰라도 안전. */
-            dwt_readrxdata(rxbuf, RX_PEEK_LEN, 0);
-
-            if (((uint16_t)rxbuf[RX_MAC_IDX]
-                 | ((uint16_t)rxbuf[RX_MAC_IDX + 1] << 8)) == SYNC_MAC)
-            {
-                dwt_readrxtimestamp(ts, DWT_COMPAT_NONE);
-                sync_ts_be[0]=ts[4]; sync_ts_be[1]=ts[3]; sync_ts_be[2]=ts[2];
-                sync_ts_be[3]=ts[1]; sync_ts_be[4]=ts[0];
-                sync_seq = rxbuf[RX_SEQ_IDX];
-                last_sync_or_probe = listen_start;
-                sync_window_started = true;
-                uint8_t ranging;
-                if (dwt_getframelength(&ranging) == RX_PEEK_LEN + TAG_PERIOD_BYTES + TX_FCS_LEN &&
-                    rxbuf[0] == 0x41 && rxbuf[1] == 0x88 && rxbuf[3] == 0x26 &&
-                    rxbuf[4] == 0x00 && rxbuf[5] == 0xFF && rxbuf[6] == 0xFF)
-                {
-                    uint8_t extension[TAG_PERIOD_BYTES];
-                    tag_period_t request;
-                    dwt_readrxdata(extension, sizeof(extension), RX_PEEK_LEN);
-                    if (tag_period_read(extension, &request) && request.request_id &&
-                        request.request_id != period->request_id)
-                    {
-                        *period = request;
-                    }
-                }
-                dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
-                break;
-            }
-
-            /* 다른 태그의 blink → 버리고 계속 듣는다 */
-            dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
-            if (!listen_for_sync(listen_start, window))
-                break;
-            continue;
-        }
-
-        if (st & DWT_INT_RXFTO_BIT_MASK)
-            break;
-        /* 수신 오류 → 클리어하고 재무장 */
-        if (st & RX_ERR_BITS)
-        {
-            dwt_writesysstatuslo(RX_ERR_BITS);
-            if (!listen_for_sync(listen_start, window))
-                break;
-        }
-    }
-
-    dwt_forcetrxoff();
+    receive_sync(period, listen_start, window, false);
 }

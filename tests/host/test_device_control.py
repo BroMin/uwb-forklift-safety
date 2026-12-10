@@ -31,6 +31,21 @@ class DeviceControlTests(unittest.TestCase):
         self.assertEqual(sent, [b'TAGCFG 0 1\r', b'TAGCFG 1 10000\r'])
         self.assertEqual(controller.snapshot(), {})
 
+    def test_cir_toggle_retries_and_accepts_the_echoed_usb_command(self):
+        controller = DeviceControl()
+        commands = []
+
+        def send(command):
+            commands.append(command)
+            if len(commands) == 2:
+                port.observe('CIR 0\rCIR: 0\r\n')
+            return True
+
+        with controller.connect('RX1', send) as port:
+            with patch.object(port.condition, 'wait_for', side_effect=lambda matches, timeout: matches()):
+                self.assertEqual(controller.set(dict(role='RX1', cir=False)), {'cir': False})
+        self.assertEqual(commands, [b'CIR 0\r', b'CIR 0\r'])
+
     def test_global_cir_window_reaches_each_anchor_even_with_capture_off(self):
         controller = DeviceControl()
         commands = {}
@@ -38,7 +53,7 @@ class DeviceControlTests(unittest.TestCase):
         def open_port(name):
             def reply(command):
                 commands[name] = command
-                controller.ports[name].observe('CIRWIN: 0 1016')
+                controller.ports[name].observe('CIRWIN 0 1016\rCIRWIN: 0 1016')
                 return True
             return controller.connect(name, reply)
 

@@ -64,6 +64,12 @@ def read_timestamp(data):
     return value
 
 
+def timestamp_near(value: int, reference: int) -> int:
+    """40비트 value와 같은 시각 중 reference에 가장 가까운 값을 반환한다."""
+    delta = (value - reference) % WRAP
+    return reference + (delta - WRAP if delta > WRAP // 2 else delta)
+
+
 def unwrapper():
     """40비트 카운터를 연속 시각 [count]으로 바꾸는 함수를 만든다."""
     st = {'prev': None, 'acc': 0}

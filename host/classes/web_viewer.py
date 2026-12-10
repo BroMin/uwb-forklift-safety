@@ -1,6 +1,7 @@
 """실시간 측위와 로그 재생의 좌표·센서·성능 지표 웹 뷰어."""
 
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import deque
 import csv
 import hmac
@@ -9,8 +10,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+from operator import itemgetter
 import sys
 from pathlib import Path
+from statistics import median
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -22,8 +25,26 @@ from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payl
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
 IMU_WINDOW_S   = 5
+IMU_HISTORY_S  = 40
+IMU_MIN_POINTS = 4
 IMU_MAX_POINTS = 160
 LIMIT_M        = 30.0
+
+
+def imu_window(samples: list[dict], wall: float) -> dict:
+    """wall [s]까지 최근 5초의 가속도를 읽고, 드물게 수신하면 최대 40초까지 살핀다."""
+    key = itemgetter('wall_s')
+    end = bisect_right(samples, wall, key=key)
+    recent = bisect_left(samples, wall - IMU_WINDOW_S, hi=end, key=key)
+    latest = samples[end - 1] if end else None
+    start = recent
+    if end >= 2 and end - recent < IMU_MIN_POINTS:
+        times = [key(sample) for sample in samples[max(0, end - IMU_MIN_POINTS):end]]
+        interval = median(b - a for a, b in zip(times, times[1:]))
+        if interval > IMU_WINDOW_S / IMU_MIN_POINTS and wall - times[-1] <= 1.6 * interval:
+            oldest = bisect_left(samples, wall - IMU_HISTORY_S, hi=end, key=key)
+            start = max(oldest, end - IMU_MIN_POINTS)
+    return dict(samples=samples[max(start, end - IMU_MAX_POINTS):end], latest=latest)
 
 
 def add_viewer_options(parser):
@@ -317,20 +338,16 @@ class WebViewer:
         else:
             with self._lock:
                 now = time.time() if self.live else 0
-                def imu_window(samples):
-                    recent = [sample for sample in samples if now - IMU_WINDOW_S <= sample['wall_s'] <= now]
-                    return dict(samples=recent, latest=samples[-1] if samples else None)
-
                 state = dict(pts=list(self._points), file=self.filename, rows=self._rows, bad=self._bad,
                              cir=self._cir.copy(), signal=self._signal.copy(), server_time=now)
                 if 'include_anchor_imu' in options:
-                    state['imu_by_anchor'] = {anchor: imu_window(samples) for anchor, samples in self._imu.items()
+                    state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._imu.items()
                                               if samples}
                 else:
-                    imu = imu_window(self._imu[self.config.master])
+                    imu = imu_window(list(self._imu[self.config.master]), now)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
-                    state['anchor_imu'] = {anchor: imu_window(samples) for anchor, samples in self._anchor_imu.items()
+                    state['anchor_imu'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._anchor_imu.items()
                                            if samples}
                 if self._view is not None:
                     state['view'] = self._view

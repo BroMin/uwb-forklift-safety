@@ -33,6 +33,8 @@
 #include "qplatform.h"
 #include "qpwr.h"
 
+#include "FreeRTOS.h"
+#include "task.h"
 #include "qtime.h"
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
 #include "board_accel.h"
@@ -45,7 +47,7 @@ static task_signal_t listenerTask;
 #define CIR_MAX_SAMPLES DWT_CIR_LEN_IP_PRF64
 #define CIR_HEADER_BYTES 64
 #define CIR_BASE64_BYTES (4 * (CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES / 3))
-#define TAG_RELAY_TIMEOUT_US 24000000U
+#define TAG_RELAY_TIMEOUT_MS 24000U
 
 /* One pending capture per board. Report processing runs outside the radio ISR. */
 static volatile enum {CIR_IDLE, CIR_PENDING, CIR_REPORTING} cir_state;
@@ -255,19 +257,18 @@ volatile bool g_sync_master = false;
 #ifdef USB_ENABLE
 static tag_period_t tag_relay;
 static uint32_t tag_relay_session;
-static uint32_t tag_relay_started_us;
+static uint32_t tag_relay_started_tick;
 
 bool listener_set_tag_period(const tag_period_t *period)
 {
     const uint32_t session = usb_report_session();
-    const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
     unsigned int lock = qirq_lock();
     const bool accepted = session && g_sync_master;
     if (accepted)
     {
         tag_relay = *period;
         tag_relay_session = session;
-        tag_relay_started_us = now_us;
+        tag_relay_started_tick = (uint32_t)qtime_get_uptime_ticks();
     }
     qirq_unlock(lock);
     return accepted;
@@ -332,8 +333,9 @@ static void sync_tx_once(void)
     }
     if (tag_relay.request_id)
     {
-        const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
-        if (tag_relay_session == usb_report_session() && now_us - tag_relay_started_us < TAG_RELAY_TIMEOUT_US)
+        /* Subtract tick counts directly. The SDK's 32-bit microsecond conversion wraps early. */
+        const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - tag_relay_started_tick;
+        if (tag_relay_session == usb_report_session() && elapsed_ticks < pdMS_TO_TICKS(TAG_RELAY_TIMEOUT_MS))
         {
             tag_period_write(sync_frame + SYNC_FRAME_LEN - 2, &tag_relay);
             length += TAG_PERIOD_BYTES;

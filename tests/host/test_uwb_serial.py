@@ -19,7 +19,7 @@ from host.classes.tracker import Tracker
 from host.common import serial as serial_ports
 from host.common.binlog import read_log_header
 from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
-from host.common.constants import CNT_M
+from host.common.constants import CNT_M, U, WRAP
 from host.common.positioning import make_xy_solver
 from host.stages.defaults import StatModeCheck
 
@@ -201,6 +201,46 @@ class J20HostTests(unittest.TestCase):
         self.assertAlmostEqual(distance, ranges[0])
         self.assertEqual(rsls, [-60, -61, -62, -63])
         np.testing.assert_allclose([x, y], point)
+
+    def test_slow_blinks_keep_a_valid_tag_clock_across_timestamp_wrap(self):
+        config = load_run_config(run_config())
+        roles = (config.master, *config.slaves)
+        anchors = np.array([config.anchor_positions_m[role] for role in roles])
+        point = np.array([0.7, 0.4])
+        flight = np.rint(np.linalg.norm(anchors - point, axis=1) / CNT_M).astype(int).tolist()
+        tag_clock_offset = 4_000
+        sync_step = round(0.02 / U)
+        sync_frame = bytearray.fromhex('41 88 00 26 00 FF FF 01 00')
+
+        for period_s in (0.5, 10):
+            with self.subTest(period_s=period_s):
+                tracker = Tracker(0.0, 0.0, config, make_xy_solver(anchors))
+                period = round(period_s / U)
+                next_sync, sync_index = WRAP - period, 0
+                for blink in range(9):
+                    tx = WRAP + blink * period + 4 * sync_step
+                    while next_sync < tx - sync_step:
+                        sync_frame[2] = sync_index % 256
+                        tracker.on_txts(sync_frame[2], next_sync % WRAP)
+                        for index, role in enumerate(config.slaves, 1):
+                            rx = next_sync + 2000 * index + round(tracker.tau[role])
+                            tracker.on_lstn(role, rx % WRAP, sync_frame, -65)
+                        sync_time, sync_seq = next_sync, sync_frame[2]
+                        next_sync += sync_step
+                        sync_index += 1
+
+                    t1 = (tx - period + tag_clock_offset) % WRAP if blink else 0
+                    t4 = (sync_time + flight[0] + tag_clock_offset) % WRAP
+                    frame = (bytes.fromhex('41 88') + bytes((blink,)) +
+                             bytes.fromhex('26 00 FF FF 02 00') + bytes(((blink - 1) % 256,)) +
+                             t1.to_bytes(5, 'big') + bytes((sync_seq,)) + t4.to_bytes(5, 'big'))
+                    for index, role in enumerate(roles):
+                        tracker.on_lstn(role, (tx + flight[index] + 2000 * index) % WRAP, frame, -65)
+
+                fixes = tracker.drain()
+                self.assertEqual([fix[1] for fix in fixes], [4, 5, 6, 7])
+                for _, _, x, y, *_ in fixes:
+                    np.testing.assert_allclose([x, y], point, atol=0.025)
 
     def test_comparison_uses_latest_measured_offset_before_the_same_blink(self):
         config = load_run_config(run_config())

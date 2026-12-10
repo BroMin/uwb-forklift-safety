@@ -10,7 +10,7 @@ from ..common.constants import (
     CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
 from ..common.positioning import latest_sync_offset, tof_cnt
-from ..common.protocol import read_timestamp, unwrapper
+from ..common.protocol import read_timestamp, timestamp_near, unwrapper
 from ..stages.defaults import WindowSynchronizer
 
 
@@ -62,7 +62,7 @@ class Tracker:
         self.uw     = defaultdict(unwrapper)
         self.model  = {name: [] for name in self.slaves}           # (수신 시각, 수신 시각 - 송신 시각)
         self.psync  = {name: deque(maxlen=400) for name in self.slaves}
-        self.uw_tag = unwrapper()                                  # 태그의 t1과 t4가 공유하는 카운터
+        self.tag_clock = None                    # (t4 원시값, 마스터의 Blink 수신 시각, 연속 t4)
         self.tmodel = []
         self.tsync  = deque(maxlen=400)
 
@@ -200,20 +200,29 @@ class Tracker:
         if t1 == 0 or t4 == 0:
             self.stat['tag_nodata'] += 1
             return
-        t1 = self.uw_tag(t1)
-        t4 = self.uw_tag(t4)
+        master_rx = self.tag[self.master][gb][0]
+        expected_t4 = t4
+        if self.tag_clock is not None:
+            _, previous_rx, previous_t4 = self.tag_clock
+            expected_t4 = previous_t4 + (master_rx - previous_rx)
 
-        #[2]: 직전 Blink의 송신 시각 반영
+        #[2]: 마스터가 받은 직전 Blink 시각으로 태그의 40비트 순환을 해제한다.
         prev_blink = gb - ((gb - lstn[I_PSEQ]) % SEQ_WRAP)
-        self.rep[prev_blink] = t1
-        self._maybe_fix(prev_blink)
-        if len(self.rep) > 800:
-            for old_blink in sorted(self.rep)[:400]:
-                self.rep.pop(old_blink, None)
+        previous = self.tag[self.master].get(prev_blink)
+        if previous is not None:
+            expected_t1 = expected_t4 - (master_rx - previous[0])
+            self.rep[prev_blink] = timestamp_near(t1, expected_t1)
+            self._maybe_fix(prev_blink)
+            if len(self.rep) > 800:
+                for old_blink in sorted(self.rep)[:400]:
+                    self.rep.pop(old_blink, None)
 
-        #[3]: 태그의 Sync 수신 시각 반영
-        self.tsync.append((t4, lstn[I_SSEQ]))
-        self.tsync = self._update_sync_model(self.tsync, self.tmodel)
+        #[3]: 새 Sync 표본의 시각차를 반영한다.
+        if self.tag_clock is None or t4 != self.tag_clock[0]:
+            continuous_t4 = timestamp_near(t4, expected_t4)
+            self.tag_clock = (t4, master_rx, continuous_t4)
+            self.tsync.append((continuous_t4, lstn[I_SSEQ]))
+            self.tsync = self._update_sync_model(self.tsync, self.tmodel)
 
     def _tpredict(self, r):
         """

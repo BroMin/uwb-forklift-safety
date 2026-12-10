@@ -43,7 +43,7 @@ class PlaybackTests(unittest.TestCase):
             end = playback.snapshot(30)
             self.assertEqual(end['server_time'], 107)
             self.assertEqual([p[0] for p in end['pts']], [101, 104])
-            self.assertEqual([row['blink_seq'] for row in end['imu']], [6, 4])
+            self.assertEqual([row['blink_seq'] for row in end['imu']], [2, 6, 4])
             self.assertEqual(end['bad'], 1)
             self.assertEqual({k: v['blink_seq'] for k,v in end['cir'].items()}, {'RX1': 5, 'RX2': 3})
 

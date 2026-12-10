@@ -23,6 +23,7 @@
 #define SIMPLETX_TASK_STACK_SIZE 2048
 #define TX_INTERVAL_MS 75U
 #define TX_SLEEP_SLICE_MS 20U
+#define IDLE_SYNC_INTERVAL_MS 200U
 #ifdef BOARD_ACCEL_ENABLED
 #define TAG_IMU_DEFAULT 1U
 #else
@@ -36,6 +37,19 @@ static volatile int simpletx_exit = 0;
 static volatile uint32_t tag_settings = (TX_INTERVAL_MS << 1) | TAG_IMU_DEFAULT;
 static uint32_t tag_period_request_id;
 
+static bool apply_wireless_period(const tag_period_t *period)
+{
+    if (period->request_id == tag_period_request_id)
+    {
+        return false;
+    }
+    unsigned int lock = qirq_lock();
+    tag_period_request_id = period->request_id;
+    tag_settings = ((uint32_t)period->period_ms << 1) | (tag_settings & 1U);
+    qirq_unlock(lock);
+    return true;
+}
+
 static void SimpleTXTask(void *arg)
 {
     (void)arg;
@@ -45,8 +59,7 @@ static void SimpleTXTask(void *arg)
     const uint32_t tick_rate = configTICK_RATE_HZ;
     while (!simpletx_exit) {
         const uint32_t settings = tag_settings;
-        const uint32_t request_id = tag_period_request_id;
-        tag_period_t period = {request_id, (uint16_t)(settings >> 1)};
+        tag_period_t period = {tag_period_request_id, (uint16_t)(settings >> 1)};
         const bool use_imu = (settings & 1U) != 0;
 #ifdef BOARD_ACCEL_ENABLED
         if (use_imu != imu_started)
@@ -58,24 +71,29 @@ static void SimpleTXTask(void *arg)
 #endif
         const uint32_t started = (uint32_t)qtime_get_uptime_ticks();
         simpletx_send_frame(&period, use_imu);
-        if (period.request_id != request_id)
-        {
-            unsigned int lock = qirq_lock();
-            tag_period_request_id = period.request_id;
-            tag_settings = ((uint32_t)period.period_ms << 1) | (tag_settings & 1U);
-            qirq_unlock(lock);
-        }
-        /* Bound sleep slices so a setting change or STOP wakes promptly. */
-        const uint32_t effective_settings = tag_settings;
-        const uint32_t period_ms = effective_settings >> 1;
+        apply_wireless_period(&period);
+        /* Wait from this Blink's start and listen for changes during long periods. */
+        uint32_t effective_settings = tag_settings;
+        uint32_t next_idle_listen_ms = IDLE_SYNC_INTERVAL_MS;
         bool slept = false;
         while (!simpletx_exit && tag_settings == effective_settings)
         {
             const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - started;
             const uint32_t elapsed_ms = elapsed_ticks * 1000U / tick_rate;
+            const uint32_t period_ms = effective_settings >> 1;
             if (elapsed_ms >= period_ms)
                 break;
             const uint32_t remaining = period_ms - elapsed_ms;
+            if (elapsed_ms >= next_idle_listen_ms && remaining >= SIMPLETX_IDLE_LISTEN_MS)
+            {
+                next_idle_listen_ms = elapsed_ms + IDLE_SYNC_INTERVAL_MS;
+                simpletx_listen_while_idle(&period);
+                if (apply_wireless_period(&period))
+                {
+                    effective_settings = tag_settings;
+                }
+                continue;
+            }
             qtime_msleep_yield(remaining < TX_SLEEP_SLICE_MS ? remaining : TX_SLEEP_SLICE_MS);
             slept = true;
         }

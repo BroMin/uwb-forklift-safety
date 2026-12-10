@@ -35,7 +35,8 @@ class PortControl:
             return not self.closed and self.write(command)
 
     def observe(self, line: str) -> None:
-        """제어 명령의 응답 한 줄에서 확인된 설정을 갱신한다."""
+        """응답 한 줄에서 SDK가 앞에 붙인 명령 에코를 걷어내고 확인된 설정을 갱신한다."""
+        line = line.strip().rsplit('\r', 1)[-1].strip()
         if self.role != 'TAG' and line in ('CIR: 0', 'CIR: 1'):
             state = {'cir': line.endswith('1')}
         elif self.role != 'TAG' and (match := CIR_WINDOW_REPLY.fullmatch(line)):
@@ -62,26 +63,28 @@ class PortControl:
             self.observed_at.update(dict.fromkeys(values, self.revision))
             self.condition.notify_all()
 
-    def apply(self, command: bytes, expected: dict, *, timeout: float = 2) -> dict:
-        """command를 전송하고 해당 항목의 새 확인 응답을 timeout초까지 기다린다."""
+    def apply(self, command: bytes, expected: dict, *, timeout: float = 2, retry: bool = False) -> dict:
+        """command를 보내고 새 응답을 timeout초까지 기다린다. retry로 같은 설정을 한 번 더 보낼 수 있다."""
         if not self.command_lock.acquire(blocking=False):
             raise RuntimeError('이 장치의 이전 설정을 확인 중입니다.')
         try:
             with self.condition:
                 revision = self.revision
-            if not self.send(command):
-                raise OSError('J20 명령을 전송하지 못했습니다.')
-            with self.condition:
-                matched = self.condition.wait_for(
-                    lambda: self.closed or all(self.observed_at.get(key, 0) > revision and self.state.get(key) == value
-                                               for key, value in expected.items()),
-                    timeout=timeout,
-                )
-                if self.closed:
-                    raise OSError('J20 연결이 끊겼습니다.')
-                if not matched:
-                    raise TimeoutError('장치의 설정 응답이 없습니다.')
-                return self.state.copy()
+            attempts = 2 if retry else 1
+            for _ in range(attempts):
+                if not self.send(command):
+                    raise OSError('J20 명령을 전송하지 못했습니다.')
+                with self.condition:
+                    matched = self.condition.wait_for(
+                        lambda: self.closed or all(self.observed_at.get(key, 0) > revision and self.state.get(key) == value
+                                                   for key, value in expected.items()),
+                        timeout=timeout / attempts,
+                    )
+                    if self.closed:
+                        raise OSError('J20 연결이 끊겼습니다.')
+                    if matched:
+                        return self.state.copy()
+            raise TimeoutError('장치의 설정 응답이 없습니다.')
         finally:
             self.command_lock.release()
 
@@ -158,7 +161,7 @@ class DeviceControl:
             failed = []
             for name, port in ports.items():
                 try:
-                    port.apply(command, expected)
+                    port.apply(command, expected, retry=True)
                 except (OSError, RuntimeError):
                     failed.append(name)
             if failed:
@@ -208,4 +211,4 @@ class DeviceControl:
             port = self.ports.get(role)
         if port is None:
             raise OSError('선택한 장치의 J20 포트가 연결되어 있지 않습니다.')
-        return port.apply(command.encode('ascii'), desired)
+        return port.apply(command.encode('ascii'), desired, retry=role in ANCHOR_ROLES)

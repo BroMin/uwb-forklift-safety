@@ -1,7 +1,9 @@
 """현재 실시간 동작을 제공하는 기본 실행 단계."""
 
+from bisect import bisect_right, insort_right
 from collections import deque
 from contextlib import closing
+from operator import itemgetter
 from threading import Lock
 import time
 
@@ -9,7 +11,7 @@ import numpy as np
 
 from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
 from ..classes.logger import Logger
-from ..common.constants import CLOCK_MAX_AGE_S, CLOCK_WINDOW, U
+from ..common.constants import CLOCK_HISTORY, CLOCK_MAX_AGE_S, CLOCK_WINDOW, U
 from ..common.positioning import fit_predict, make_xy_solver, solve_xy
 from ..common.serial import open_serial_port
 
@@ -73,20 +75,21 @@ class WindowSynchronizer(Synchronizer):
             for tx_time, tx_seq in reversed(tx):
                 if tx_seq != seq:
                     continue
-                model.append((rx_time, rx_time - tx_time))
-                if len(model) > 400:
-                    del model[:100]
+                sample = (rx_time, rx_time - tx_time)
+                if not model or rx_time >= model[-1][0]:
+                    model.append(sample)
+                else:
+                    insort_right(model, sample, key=itemgetter(0))
+                if len(model) > CLOCK_HISTORY:
+                    del model[:128]
                 break
             else:
                 unmatched.append((rx_time, seq))
-        model.sort(key=lambda sample: sample[0])
         return unmatched
 
     def predict(self, samples, timestamp):
         """대상 시각 직전의 Sync 표본에서 오프셋 [count]을 구한다."""
-        end = len(samples)
-        while end > 0 and samples[end - 1][0] > timestamp:
-            end -= 1
+        end = bisect_right(samples, timestamp, key=itemgetter(0))
         start = max(0, end - CLOCK_WINDOW)
         if end - start < 3 or (timestamp - samples[end - 1][0]) * U > CLOCK_MAX_AGE_S:
             return np.nan
