@@ -10,7 +10,8 @@ from threading import RLock
 import time
 
 
-TAG_MAC = 0x0002
+from .constants import SYNC_ID_BYTES, TAG_MAC
+
 ACCEL_FRAME_LEN = 31
 ACCEL_HEADER_OFFSET = 21
 ACCEL_HEADER = b"\xa5\x01"
@@ -30,7 +31,8 @@ MAX_REPORT_BYTES = 8192
 
 def parse_tag_accel(frame: bytes | list[int]) -> tuple[int, int, int] | None:
     """태그 Blink의 frame에서 X/Y/Z 가속도 [mg]를 복원한다."""
-    if len(frame) not in (ACCEL_FRAME_LEN, ACCEL_FRAME_LEN + TAG_PERIOD.size):
+    if len(frame) not in (ACCEL_FRAME_LEN, ACCEL_FRAME_LEN + TAG_PERIOD.size,
+                          ACCEL_FRAME_LEN + TAG_PERIOD.size + SYNC_ID_BYTES):
         return None
     try:
         frame = bytes(frame)
@@ -46,7 +48,7 @@ def parse_tag_accel(frame: bytes | list[int]) -> tuple[int, int, int] | None:
 
 def parse_tag_period(frame: list[int]) -> tuple[int, int] | None:
     """태그 Blink 끝의 무선 요청 ID와 적용된 주기 [ms]를 반환한다."""
-    if len(frame) not in (31, 39):
+    if len(frame) not in (31, 39, 31 + SYNC_ID_BYTES, 39 + SYNC_ID_BYTES):
         return None
     try:
         data = bytes(frame)

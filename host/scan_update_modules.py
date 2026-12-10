@@ -41,7 +41,7 @@ REGISTERED_MODES = {
 }
 STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"Info":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
-TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}|(TIMEOUT))\r?$')
+TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}(?: ID=[0-9a-fA-F]{8})?|(TIMEOUT))\r?$')
 LSTN = re.compile(
     rb'JS(?P<length>[0-9a-fA-F]{4})(?P<payload>\{"LSTN":\['
     rb'(?P<frame>[0-9a-fA-F]{2}(?:,[0-9a-fA-F]{2})*)(?:,\+)?\],'

@@ -19,9 +19,12 @@ CNT_M = U * C       # 카운터 한 틱의 전파 거리 [m]
 CLOCK_WINDOW = 10   # 시계 모델에 사용하는 표본 수
 CLOCK_HISTORY = 1024  # 최대 10초 뒤에 보고되는 t1을 위해 이전 Sync 이력을 보관
 CLOCK_MAX_AGE_S = 0.3
+SYNC_MATCH_MARGIN_S = 0.02  # 기존 오프셋으로 예측한 송신 시각과의 최대 차이
 
 #[3]: UWB 프레임의 8비트 시퀀스와 필드 위치
 SEQ_WRAP = 2 ** 8
 SYNC_MAC = 0x0001
+TAG_MAC = 0x0002
+SYNC_ID_BYTES = 6  # 확장 식별자 2바이트 + 32비트 ID
 I_SEQ, I_MAC = 2, 7
 I_PSEQ, I_T1, I_SSEQ, I_T4 = 9, 10, 15, 16

@@ -3,14 +3,15 @@
 from math import isfinite
 import re
 
-from .constants import SEQ_WRAP, WRAP
+from .constants import I_MAC, I_SEQ, I_SSEQ, SEQ_WRAP, SYNC_ID_BYTES, SYNC_MAC, TAG_MAC, WRAP
 
 
 #[1]: LSTN 수신 보고와 TXTS 송신 시각 형식
 LINE_RE = re.compile(r'JS[0-9A-Fa-f]{4}\{"LSTN":\[(?P<lstn>[^\]]+)\].*?'
                      r'"TS40":"0x(?P<ts>[0-9A-Fa-f]+)".*?'
                      r'"O":(?P<o>-?\d+),"rsl":(?P<rsl>-?\d+(?:\.\d+)?),"fsl":(?P<fsl>-?\d+(?:\.\d+)?)')
-TXTS_RE = re.compile(r'TXTS:\s+(?P<seq>[0-9A-Fa-f]{2})\s+0x(?P<ts>[0-9A-Fa-f]{10})')
+TXTS_RE = re.compile(r'TXTS:\s+(?P<seq>[0-9A-Fa-f]{2})\s+0x(?P<ts>[0-9A-Fa-f]{10})'
+                     r'(?:[ \t]+ID=(?P<sync_id>[0-9A-Fa-f]{8}))?\s*$')
 
 
 def parse_listener_report(line: str) -> tuple[int, list[int], float, float] | None:
@@ -40,8 +41,10 @@ def process_position_report(name, line, tracker, *, received_ns=None):
     #[1]: 마스터의 Sync 송신 시각
     match = TXTS_RE.search(line)
     if match:
-        if name == tracker.master:
-            tracker.on_txts(int(match['seq'], 16), int(match['ts'], 16))
+        seq = int(match['seq'], 16)
+        sync_id = int(match['sync_id'], 16) if match['sync_id'] is not None else None
+        if name == tracker.master and (sync_id is None or sync_id % SEQ_WRAP == seq):
+            tracker.on_txts(sync_key(seq, sync_id), int(match['ts'], 16))
         return None
 
     #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
@@ -62,6 +65,27 @@ def read_timestamp(data):
     for byte in data:
         value = (value << 8) | byte
     return value
+
+
+def sync_key(seq: int, sync_id: int | None) -> int:
+    """8비트 seq(0~255)와 32비트 sync_id를 겹치지 않는 정수 키로 구분한다."""
+    return seq if sync_id is None else SEQ_WRAP + sync_id
+
+
+def frame_sync_id(frame: bytes | list[int]) -> int | None:
+    """Sync 프레임이나 태그의 t4 보고에 포함된 32비트 ID를 읽는다."""
+    if len(frame) < 11:
+        return None
+    mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
+    if mac == SYNC_MAC and len(frame) in (11 + SYNC_ID_BYTES, 19 + SYNC_ID_BYTES):
+        start, seq = 9, frame[I_SEQ]
+    elif mac == TAG_MAC and len(frame) in (31 + SYNC_ID_BYTES, 39 + SYNC_ID_BYTES):
+        start, seq = len(frame) - 10 - SYNC_ID_BYTES, frame[I_SSEQ]
+    else:
+        return None
+    if frame[start] != 0xA7 or frame[start + 1] != 1 or frame[start + SYNC_ID_BYTES - 1] != seq:
+        return None
+    return read_timestamp(frame[start + 2:start + SYNC_ID_BYTES])
 
 
 def timestamp_near(value: int, reference: int) -> int:

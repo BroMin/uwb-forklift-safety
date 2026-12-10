@@ -19,7 +19,7 @@ from host.common.binlog import (
     read_records, report_kind, sensor_fields,
 )
 from host.common.constants import LOG_DIR
-from host.common.protocol import LINE_RE, TXTS_RE
+from host.common.protocol import LINE_RE, TXTS_RE, frame_sync_id
 
 
 TYPES = ('fix', 'imu', 'anchor_imu', 'cir', 'txts', 'lstn', 'raw', 'ground_truth', 'device', 'counters', 'view')
@@ -110,6 +110,8 @@ def csv_columns(kinds: set[str]) -> list[str]:
         fields += ['rsl_dbm', 'fsl_dbm']
     if kinds.intersection(('txts', 'lstn', 'raw')):
         fields += ['report']
+    if kinds.intersection(('txts', 'lstn')):
+        fields += ['sync_id']
     if 'txts' in kinds:
         fields += ['tx_ts40']
     if kinds.intersection(('device', 'counters', 'view')):
@@ -144,12 +146,17 @@ def report_row(line: str, kind: str, base: dict) -> dict:
     row = dict(base, kind=kind, report=line)
     if kind == 'txts' and (match := TXTS_RE.search(line)):
         row.update(seq=int(match['seq'], 16), tx_ts40=int(match['ts'], 16))
+        if match['sync_id'] is not None:
+            row['sync_id'] = int(match['sync_id'], 16)
     elif kind == 'lstn' and (match := LINE_RE.search(line)):
         row.update(rx_ts40=int(match['ts'], 16), rsl_dbm=float(match['rsl']), fsl_dbm=float(match['fsl']))
-        parts = match['lstn'].split(',', 3)
+        parts = match['lstn'].split(',')
         if len(parts) > 2:
             try:
                 row['seq'] = int(parts[2], 16)
+                sync_id = frame_sync_id([int(part, 16) for part in parts])
+                if sync_id is not None:
+                    row['sync_id'] = sync_id
             except ValueError:
                 pass
     return row

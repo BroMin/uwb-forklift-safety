@@ -21,6 +21,7 @@ from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer, imu_window
 from host.common.binlog import CIR_HEADER, read_header, read_records, sensor_fields
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
+from host.common.protocol import frame_sync_id
 from host.common.sensors import (
     MAX_REPORT_BYTES, parse_cir_report, parse_tag_accel, parse_tag_period, serial_report_lines,
 )
@@ -98,6 +99,25 @@ class SensorReportTests(unittest.TestCase):
         self.assertIsNone(parse_tag_accel(no_imu))
         self.assertIsNone(parse_tag_period(frame))
         self.assertIsNone(parse_tag_period(b'\x00' + extended[1:]))
+
+    def test_sync_id_extension_preserves_blink_acceleration_and_period(self):
+        frame = tag_frame()
+        sync_id = 0x12345610
+        sync = bytes.fromhex('A7 01') + sync_id.to_bytes(4, 'big')
+        period = bytes.fromhex('A6 01 00 00 00 42 03 E8')
+        with_imu = frame[:-2] + sync + period + frame[-2:]
+        without_imu = frame[:21] + sync + period + frame[-2:]
+        for blink in (with_imu, without_imu):
+            self.assertEqual(frame_sync_id(blink), sync_id)
+            self.assertEqual(parse_tag_period(list(blink)), (0x42, 1000))
+            wire = ','.join(f'{byte:02X}' for byte in blink)
+            line = f'JS0000{{"LSTN":[{wire}],"TS40":"0x0000001234","O":0,"rsl":-60,"fsl":-65}}'
+            self.assertEqual(binlog_to_csv.report_row(line, 'lstn', {})['sync_id'], sync_id)
+        txts = f'TXTS: 10 0x0000001234 ID={sync_id:08X}'
+        self.assertEqual(binlog_to_csv.report_row(txts, 'txts', {})['sync_id'], sync_id)
+        self.assertEqual(parse_tag_accel(with_imu), (-100, 4, 1000))
+        self.assertIsNone(parse_tag_accel(without_imu))
+        self.assertIsNone(frame_sync_id(frame))
 
     def test_cir_has_exact_complex_sample_length(self):
         for count in (992, 1016):

@@ -1,4 +1,5 @@
 #include "simpletx.h"
+#include "sync_id.h"
 #include "deca_device_api.h"
 #include "deca_dbg.h"
 #include "HAL_error.h"
@@ -32,7 +33,7 @@
 #define TX_FCS_LEN     2U
 #define TX_LEGACY_LEN  23U
 #define TX_ACCEL_LEN   8U
-static uint8_t tx_frame[TX_LEGACY_LEN + TX_ACCEL_LEN + TAG_PERIOD_BYTES] = {
+static uint8_t tx_frame[TX_LEGACY_LEN + TX_ACCEL_LEN + SYNC_ID_BYTES + TAG_PERIOD_BYTES] = {
     0x41, 0x88, 0x00,             /* 0-2   FC, FC, SeqNum            */
     0x26, 0x00,                   /* 3-4   PAN ID                    */
     0xFF, 0xFF,                   /* 5-6   Broadcast                 */
@@ -41,7 +42,7 @@ static uint8_t tx_frame[TX_LEGACY_LEN + TX_ACCEL_LEN + TAG_PERIOD_BYTES] = {
     0x00, 0x00, 0x00, 0x00, 0x00, /* 10-14 직전 blink 송신 시각 t1     */
     0x00,                         /* 15    들은 동기 프레임 SeqNum     */
     0x00, 0x00, 0x00, 0x00, 0x00, /* 16-20 그 동기 수신 시각 t4        */
-    /* 21 이후는 가속도와 현재 Blink 주기 확장. FCS는 DW3000이 붙인다. */
+    /* 21 이후는 가속도, Sync ID와 현재 Blink 주기 확장. FCS는 DW3000이 붙인다. */
 };
 #ifdef BOARD_ACCEL_ENABLED
 #define TX_ACCEL_IDX   21
@@ -127,6 +128,8 @@ static bool listen_for_sync(uint32_t start, uint16_t window)
 }
 
 static uint8_t sync_seq;
+static uint32_t last_sync_id;
+static bool have_sync_id;
 static uint8_t sync_ts_be[5];
 static bool sync_window_started;
 static uint32_t last_sync_or_probe;
@@ -166,13 +169,24 @@ static void receive_sync(tag_period_t *period, uint32_t listen_start, uint16_t w
                 last_sync_or_probe = listen_start;
                 sync_window_started = true;
                 uint8_t ranging;
-                if (dwt_getframelength(&ranging) == RX_PEEK_LEN + TAG_PERIOD_BYTES + TX_FCS_LEN &&
+                const uint16_t frame_len = dwt_getframelength(&ranging);
+                uint16_t payload_offset = RX_PEEK_LEN;
+                have_sync_id = false;
+                if (frame_len == RX_PEEK_LEN + SYNC_ID_BYTES + TX_FCS_LEN ||
+                    frame_len == RX_PEEK_LEN + SYNC_ID_BYTES + TAG_PERIOD_BYTES + TX_FCS_LEN)
+                {
+                    uint8_t extension[SYNC_ID_BYTES];
+                    dwt_readrxdata(extension, sizeof(extension), payload_offset);
+                    have_sync_id = sync_id_read(extension, sync_seq, &last_sync_id);
+                    payload_offset += SYNC_ID_BYTES;
+                }
+                if (frame_len == payload_offset + TAG_PERIOD_BYTES + TX_FCS_LEN &&
                     rxbuf[0] == 0x41 && rxbuf[1] == 0x88 && rxbuf[3] == 0x26 &&
                     rxbuf[4] == 0x00 && rxbuf[5] == 0xFF && rxbuf[6] == 0xFF)
                 {
                     uint8_t extension[TAG_PERIOD_BYTES];
                     tag_period_t request;
-                    dwt_readrxdata(extension, sizeof(extension), RX_PEEK_LEN);
+                    dwt_readrxdata(extension, sizeof(extension), payload_offset);
                     if (tag_period_read(extension, &request) && request.request_id &&
                         request.request_id != period->request_id)
                     {
@@ -249,6 +263,11 @@ void simpletx_send_frame(tag_period_t *period, bool include_imu)
 #else
     (void)include_imu;
 #endif
+    if (have_sync_id)
+    {
+        sync_id_write(tx_frame + frame_len - TX_FCS_LEN, last_sync_id);
+        frame_len += SYNC_ID_BYTES;
+    }
     tag_period_write(tx_frame + frame_len - TX_FCS_LEN, period);
     frame_len += TAG_PERIOD_BYTES;
     dwt_writetxdata(frame_len - TX_FCS_LEN, tx_frame, 0);

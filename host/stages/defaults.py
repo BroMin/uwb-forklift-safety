@@ -11,7 +11,7 @@ import numpy as np
 
 from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
 from ..classes.logger import Logger
-from ..common.constants import CLOCK_HISTORY, CLOCK_MAX_AGE_S, CLOCK_WINDOW, U
+from ..common.constants import CLOCK_HISTORY, CLOCK_MAX_AGE_S, CLOCK_WINDOW, SEQ_WRAP, SYNC_MATCH_MARGIN_S, U
 from ..common.positioning import fit_predict, make_xy_solver, solve_xy
 from ..common.serial import open_serial_port
 
@@ -66,14 +66,22 @@ class FixedAnchorLayout(AnchorLayout):
 
 
 class WindowSynchronizer(Synchronizer):
-    """가장 최근의 같은 Sync 번호를 맞추고 국소 선형 회귀로 오프셋을 계산한다."""
+    """Sync ID와 기존 시계 오프셋으로 보고를 맞추고 국소 선형 회귀로 보정한다."""
 
     def match(self, tx, pending, model):
-        """마스터 TXTS와 같은 번호를 갖는 수신 보고를 짝짓는다."""
+        """번호와 시각이 맞는 TXTS가 들어올 때까지 수신 보고를 보류한다."""
         unmatched = deque(maxlen=400)
-        for rx_time, seq in pending:
-            for tx_time, tx_seq in reversed(tx):
-                if tx_seq != seq:
+        latest_tx = tx[-1][0] if tx else None
+        for rx_time, key in pending:
+            legacy = key < SEQ_WRAP
+            expected_tx = rx_time - model[-1][1] if model else None
+            for tx_time, tx_key in reversed(tx):
+                if (tx_key % SEQ_WRAP if legacy else tx_key) != key:
+                    continue
+                if expected_tx is not None:
+                    if abs(tx_time - expected_tx) * U > SYNC_MATCH_MARGIN_S:
+                        continue
+                elif legacy and (latest_tx - tx_time) * U > CLOCK_MAX_AGE_S:
                     continue
                 sample = (rx_time, rx_time - tx_time)
                 if not model or rx_time >= model[-1][0]:
@@ -84,7 +92,8 @@ class WindowSynchronizer(Synchronizer):
                     del model[:128]
                 break
             else:
-                unmatched.append((rx_time, seq))
+                if expected_tx is None or latest_tx is None or (latest_tx - expected_tx) * U <= CLOCK_MAX_AGE_S:
+                    unmatched.append((rx_time, key))
         return unmatched
 
     def predict(self, samples, timestamp):

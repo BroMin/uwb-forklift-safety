@@ -1,3 +1,4 @@
+from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -21,7 +22,8 @@ from host.common.binlog import read_log_header
 from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
 from host.common.constants import CNT_M, U, WRAP
 from host.common.positioning import make_xy_solver
-from host.stages.defaults import StatModeCheck
+from host.common.protocol import process_position_report, sync_key
+from host.stages.defaults import StatModeCheck, WindowSynchronizer
 
 
 def run_config(**overrides):
@@ -202,6 +204,59 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(rsls, [-60, -61, -62, -63])
         np.testing.assert_allclose([x, y], point)
 
+    def test_legacy_sync_waits_for_current_tx_when_old_number_matches(self):
+        synchronizer = WindowSynchronizer()
+        current = round(9.837 / U)
+        old = current - round(6.51 / U)
+        step = round(0.025 / U)
+        offset = 150_000
+        tx = deque([(old, 0x50), (current - step, 0x4F)])
+        for initial in ([], [(current - step + offset, offset)]):
+            with self.subTest(bootstrapping=not initial):
+                model = initial.copy()
+                pending = synchronizer.match(tx, [(current + offset, 0x50)], model)
+                self.assertEqual(list(pending), [(current + offset, 0x50)])
+                self.assertEqual(model, initial)
+                self.assertFalse(synchronizer.match([*tx, (current, 0x50)], pending, model))
+                self.assertEqual(model[-1], (current + offset, offset))
+
+    def test_full_id_and_time_are_both_checked_when_tx_is_delayed(self):
+        synchronizer = WindowSynchronizer()
+        current = round(10 / U)
+        offset = 150_000
+        delay = round(0.1 / U)
+        new_id, old_id = sync_key(0x50, 0x12345650), sync_key(0x50, 0x12345550)
+        tx = [(current - delay, new_id), (current - 1000, old_id)]
+        model = [(current - delay + offset, offset)]
+        pending = synchronizer.match(tx, [(current + offset, new_id)], model)
+        self.assertEqual(list(pending), [(current + offset, new_id)])
+        self.assertEqual(len(model), 1)
+        self.assertFalse(synchronizer.match([*tx, (current, new_id)], pending, model))
+        self.assertEqual(model[-1], (current + offset, offset))
+        self.assertFalse(synchronizer.match([*tx, (current, new_id)], [(current + offset, 0x50)], model))
+
+    def test_full_sync_ids_reach_anchor_and_tag_matching(self):
+        tracker = Tracker(0.0, 0.0, load_run_config(run_config()), lambda ranges: ranges[:2])
+        old_id, new_id = 0x12345550, 0x12345650
+        process_position_report('RX1', f'TXTS: 50 0x0000000100 ID={old_id:08X}', tracker)
+        sync = bytes.fromhex('41 88 50 26 00 FF FF 01 00 A7 01') + new_id.to_bytes(4, 'big')
+        sync += bytes.fromhex('A6 01 00 00 00 42 03 E8 00 00')
+        tracker.on_lstn('RX2', 0x121, sync, -65)
+        self.assertEqual(list(tracker.psync['RX2']), [(0x121, sync_key(0x50, new_id))])
+        self.assertFalse(tracker.model['RX2'])
+
+        blink = bytes.fromhex('41 88 03 26 00 FF FF 02 00 02 00 00 00 00 11 50 00 00 00 02 21 A7 01')
+        blink += new_id.to_bytes(4, 'big') + bytes.fromhex('A6 01 00 00 00 42 03 E8 00 00')
+        tracker.on_lstn('RX1', 0x130, blink, -65)
+        self.assertEqual(list(tracker.tsync), [(0x221, sync_key(0x50, new_id))])
+        self.assertFalse(tracker.tmodel)
+
+        process_position_report('RX1', f'TXTS: 50 0x0000000120 ID={new_id:08X}', tracker)
+        self.assertEqual(tracker.model['RX2'], [(0x121, 1)])
+        self.assertEqual(tracker.tmodel, [(0x221, 0x101)])
+        self.assertFalse(tracker.psync['RX2'])
+        self.assertFalse(tracker.tsync)
+
     def test_slow_blinks_keep_a_valid_tag_clock_across_timestamp_wrap(self):
         config = load_run_config(run_config())
         roles = (config.master, *config.slaves)
@@ -212,19 +267,25 @@ class J20HostTests(unittest.TestCase):
         sync_step = round(0.02 / U)
         sync_frame = bytearray.fromhex('41 88 00 26 00 FF FF 01 00')
 
-        for period_s in (0.5, 10):
-            with self.subTest(period_s=period_s):
+        for period_s, full_id in ((0.5, False), (10, False), (1, True)):
+            with self.subTest(period_s=period_s, full_id=full_id):
                 tracker = Tracker(0.0, 0.0, config, make_xy_solver(anchors))
                 period = round(period_s / U)
                 next_sync, sync_index = WRAP - period, 0
                 for blink in range(9):
                     tx = WRAP + blink * period + 4 * sync_step
                     while next_sync < tx - sync_step:
-                        sync_frame[2] = sync_index % 256
-                        tracker.on_txts(sync_frame[2], next_sync % WRAP)
+                        sync_id = (0xFFFFFFFC + sync_index) % (1 << 32) if full_id else sync_index
+                        sync_frame[2] = sync_id % 256
+                        extension = b'\xA7\x01' + sync_id.to_bytes(4, 'big') if full_id else b''
+                        frame = sync_frame + extension + b'\x00\x00'
                         for index, role in enumerate(config.slaves, 1):
                             rx = next_sync + 2000 * index + round(tracker.tau[role])
-                            tracker.on_lstn(role, rx % WRAP, sync_frame, -65)
+                            tracker.on_lstn(role, rx % WRAP, frame, -65)
+                        line = f'TXTS: {sync_frame[2]:02X} 0x{next_sync % WRAP:010X}'
+                        if full_id:
+                            line += f' ID={sync_id:08X}'
+                        process_position_report(tracker.master, line, tracker)
                         sync_time, sync_seq = next_sync, sync_frame[2]
                         next_sync += sync_step
                         sync_index += 1
@@ -234,6 +295,8 @@ class J20HostTests(unittest.TestCase):
                     frame = (bytes.fromhex('41 88') + bytes((blink,)) +
                              bytes.fromhex('26 00 FF FF 02 00') + bytes(((blink - 1) % 256,)) +
                              t1.to_bytes(5, 'big') + bytes((sync_seq,)) + t4.to_bytes(5, 'big'))
+                    if full_id:
+                        frame += extension + bytes.fromhex('A6 01 00 00 00 00 03 E8 00 00')
                     for index, role in enumerate(roles):
                         tracker.on_lstn(role, (tx + flight[index] + 2000 * index) % WRAP, frame, -65)
 

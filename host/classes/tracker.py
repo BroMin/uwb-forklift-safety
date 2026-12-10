@@ -10,7 +10,7 @@ from ..common.constants import (
     CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
 )
 from ..common.positioning import latest_sync_offset, tof_cnt
-from ..common.protocol import read_timestamp, timestamp_near, unwrapper
+from ..common.protocol import frame_sync_id, read_timestamp, sync_key, timestamp_near, unwrapper
 from ..stages.defaults import WindowSynchronizer
 
 
@@ -58,7 +58,7 @@ class Tracker:
         self.lock  = threading.Lock()
 
         #[2]: 마스터 TXTS와 슬레이브·태그의 Sync 시계 모델
-        self.tx     = deque(maxlen=512)                            # (마스터 송신 시각, Sync 번호)
+        self.tx     = deque(maxlen=512)                            # (마스터 송신 시각, Sync 키)
         self.uw     = defaultdict(unwrapper)
         self.model  = {name: [] for name in self.slaves}           # (수신 시각, 수신 시각 - 송신 시각)
         self.psync  = {name: deque(maxlen=400) for name in self.slaves}
@@ -93,7 +93,7 @@ class Tracker:
         마스터 TXTS를 저장하고, 먼저 도착한 슬레이브의 Sync 수신 보고를 다시 확인한다.
 
         입력
-            seq (int) — 8비트 Sync 번호
+            seq (int) — 레거시 번호 또는 전체 ID를 구분한 Sync 키
             raw (int) — 마스터의 40비트 송신 시각 [count]
         """
         with self.lock:
@@ -103,6 +103,8 @@ class Tracker:
             for name in self.slaves:
                 if self.psync[name]:
                     self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
+            if self.tsync:
+                self.tsync = self._update_sync_model(self.tsync, self.tmodel)
 
     def _update_sync_model(self, pending, model):
         """TXTS와 수신 보고를 설정된 동기화 모듈에 전달한다."""
@@ -133,7 +135,7 @@ class Tracker:
                 if name == self.master:
                     return
                 self.stat['sync'] += 1
-                self.psync[name].append((rx_time, seq))
+                self.psync[name].append((rx_time, sync_key(seq, frame_sync_id(lstn))))
                 self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
                 return
 
@@ -221,7 +223,7 @@ class Tracker:
         if self.tag_clock is None or t4 != self.tag_clock[0]:
             continuous_t4 = timestamp_near(t4, expected_t4)
             self.tag_clock = (t4, master_rx, continuous_t4)
-            self.tsync.append((continuous_t4, lstn[I_SSEQ]))
+            self.tsync.append((continuous_t4, sync_key(lstn[I_SSEQ], frame_sync_id(lstn))))
             self.tsync = self._update_sync_model(self.tsync, self.tmodel)
 
     def _tpredict(self, r):

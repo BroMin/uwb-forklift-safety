@@ -36,6 +36,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "qtime.h"
+#include "sync_id.h"
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
 #include "board_accel.h"
 #endif
@@ -92,7 +93,8 @@ uint32_t listener_get_cir_window(void)
 static bool is_tag_blink(const rx_listener_pckt_t *packet)
 {
     const uint8_t *data = packet->msg.data;
-    return (packet->rxDataLen == 23 || packet->rxDataLen == 31 || packet->rxDataLen == 39) &&
+    return (packet->rxDataLen == 23 || packet->rxDataLen == 31 || packet->rxDataLen == 39 ||
+            packet->rxDataLen == 31 + SYNC_ID_BYTES || packet->rxDataLen == 39 + SYNC_ID_BYTES) &&
            data[0] == 0x41 && data[1] == 0x88 &&
            data[3] == 0x26 && data[4] == 0x00 &&
            data[5] == 0xFF && data[6] == 0xFF &&
@@ -298,13 +300,15 @@ static void finish_tag_relay(const rx_listener_pckt_t *packet)
 /* TXFRS 대기 가드 — 무한 루프로 보드가 굳는 것을 방지 */
 #define SYNC_TX_GUARD  200000
 
-#define SYNC_FRAME_LEN 11U
+#define SYNC_HEADER_LEN 9U
+#define SYNC_FCS_LEN 2U
+#define SYNC_FRAME_LEN (SYNC_HEADER_LEN + SYNC_ID_BYTES + SYNC_FCS_LEN)
 static uint8_t sync_frame[SYNC_FRAME_LEN + TAG_PERIOD_BYTES] = {
     0x41, 0x88, 0x00,        /* 0-2  FC, FC, SeqNum        */
     0x26, 0x00,              /* 3-4  PAN ID                */
     0xFF, 0xFF,              /* 5-6  Broadcast             */
     0x01, 0x00,              /* 7-8  Source MAC = 0x0001   */
-    0x00, 0x00               /* 9-10 FCS                   */
+    /* 9부터 Sync ID와 선택적 주기 요청을 기록한다. FCS는 칩이 붙인다. */
 };
 
 /**
@@ -315,7 +319,7 @@ static uint8_t sync_frame[SYNC_FRAME_LEN + TAG_PERIOD_BYTES] = {
  */
 static void sync_tx_once(void)
 {
-    static uint8_t seq = 0;
+    static uint32_t id = 0;
     uint8_t  ts[5] = {0};
     uint32_t guard = SYNC_TX_GUARD;
     bool     ok;
@@ -337,7 +341,7 @@ static void sync_tx_once(void)
         const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - tag_relay_started_tick;
         if (tag_relay_session == usb_report_session() && elapsed_ticks < pdMS_TO_TICKS(TAG_RELAY_TIMEOUT_MS))
         {
-            tag_period_write(sync_frame + SYNC_FRAME_LEN - 2, &tag_relay);
+            tag_period_write(sync_frame + SYNC_FRAME_LEN - SYNC_FCS_LEN, &tag_relay);
             length += TAG_PERIOD_BYTES;
         }
         else
@@ -347,8 +351,9 @@ static void sync_tx_once(void)
     }
 #endif
     dwt_forcetrxoff();
-    sync_frame[2] = seq;
-    dwt_writetxdata(length - 2, sync_frame, 0);
+    sync_frame[2] = (uint8_t)id;
+    sync_id_write(sync_frame + SYNC_HEADER_LEN, id);
+    dwt_writetxdata(length - SYNC_FCS_LEN, sync_frame, 0);
     dwt_writetxfctrl(length, 0, 0);
     dwt_starttx(DWT_START_TX_IMMEDIATE);
 
@@ -369,8 +374,8 @@ static void sync_tx_once(void)
 
     if (ok)
     {
-        n = sprintf(line, "TXTS: %02X 0x%02X%02X%02X%02X%02X\r\n",
-                    seq, ts[4], ts[3], ts[2], ts[1], ts[0]);
+        n = sprintf(line, "TXTS: %02X 0x%02X%02X%02X%02X%02X ID=%08lX\r\n",
+                    (unsigned)(uint8_t)id, ts[4], ts[3], ts[2], ts[1], ts[0], (unsigned long)id);
     }
     else
     {
@@ -378,7 +383,7 @@ static void sync_tx_once(void)
     }
     port_tx_msg((uint8_t *)line, n);
 
-    seq++;
+    id++;
 }
 
 extern const struct command_s known_subcommands_listener;
