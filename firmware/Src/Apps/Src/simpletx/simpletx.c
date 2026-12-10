@@ -63,10 +63,12 @@ static uint8_t tx_frame[] = {
  * 가드를 크게 잡으면 blink 주기가 수십 초로 늘어난다.
  * 수신 종료는 하드웨어 타임아웃(RXFTO)에 맡기고 가드는 안전망으로만. */
 #define TX_GUARD       200000
-#define RX_GUARD       4000
+#define RX_GUARD       16000
 
-/* 수신 타임아웃 단위 약 1.026 us. DW1000 계열 시각 상위 32비트에서 단위당 256 count. */
-#define RX_TIMEOUT_U   20000
+/* 마스터의 20ms 대기는 Blink와 센서 보고 처리 뒤에 시작한다.
+ * Sync 수신 창에는 그 처리 시간까지 포함하고, 설정한 Blink 주기를 넘지 않는다.
+ * 타임아웃 단위 약 1.026 us. 장치 시각 상위 32비트에서 단위당 256 count. */
+#define RX_TIMEOUT_U   40000U
 #define UUS_PER_MS    975U
 #define HIGH_TS_PER_UUS 256U
 
