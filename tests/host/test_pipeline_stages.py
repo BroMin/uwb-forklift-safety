@@ -82,6 +82,40 @@ class PipelineStageTests(unittest.TestCase):
         self.assertEqual(data['durations']['positioning.solve'],
                          {'count': 1, 'mean_ms': 0.8, 'max_ms': 0.8, 'min_ms': 0.8, 'last_ms': 0.8})
 
+    def test_realtime_checks_metrics_every_10_ms_and_records_at_status_interval(self):
+        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
+        args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
+        performance = ReportLatency()
+        tracker = Tracker(0., 0., config, lambda _: np.array([0.3, 0.4]))
+        session = RealtimeSession(args, config, tracker, performance=performance)
+        session.logger = Mock()
+        session.sensors = Mock()
+        session.sensors.status.return_value = ({}, {}, None)
+        ticks = iter(range(1, 4))
+
+        def receive_data(seconds):
+            self.assertEqual(seconds, 0.01)
+            tick = next(ticks)
+            session.communication.ports['RX1'].received(64, 64 * tick)
+            performance.observe('report.RX1', 0, tick * 1_000)
+
+        with (patch('host.classes.realtime_session.threading.Thread'),
+              patch('host.classes.realtime_session.time.sleep', side_effect=receive_data),
+              patch('host.classes.realtime_session.time.monotonic', side_effect=[10., 10.01, 10.02, 10.31]),
+              patch.object(session, 'publish_fixes'),
+              patch.object(session, 'print_status'),
+              patch.object(session.viewer, 'publish_performance', wraps=session.viewer.publish_performance) as publish):
+            with self.assertRaises(StopIteration):
+                session.receive(None, {'RX1': 'COM1'})
+
+        snapshots = [call.args[0] for call in publish.call_args_list]
+        self.assertEqual([s['durations']['report.RX1']['count'] for s in snapshots], [1, 2, 3])
+        self.assertEqual([s['communication']['ports']['RX1']['buffers'][0] for s in snapshots], [64, 128, 192])
+        self.assertTrue(all(s['communication']['window_s'] == 5 for s in snapshots))
+        session.logger.record_counters.assert_called_once()
+        self.assertEqual(session.logger.record_counters.call_args.args[0]['performance'], snapshots[-1])
+        session.logger.flush.assert_called_once_with()
+
 
 if __name__ == '__main__':
     unittest.main()

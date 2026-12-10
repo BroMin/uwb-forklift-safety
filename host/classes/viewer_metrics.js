@@ -62,15 +62,46 @@ function timingValues(row){
 }
 
 function timingTable(title,steps,durations){
-  return metricTable(title,timingHeader,steps.map(([key,label])=>[label,...timingValues(durations[key])]));
+  return [title,timingHeader,steps.map(([key,label])=>[label,...timingValues(durations[key])])];
 }
 
-function metricsGrid(details){
+function updateMetricTables(details,tables){
   const content=details.querySelector('.metrics-content');
-  const grid=document.createElement('div');
-  grid.className='metrics-grid';
-  content.replaceChildren(grid);
-  return grid;
+  let grid=content.firstElementChild;
+  if(!grid?.classList.contains('metrics-grid')){
+    grid=document.createElement('div');
+    grid.className='metrics-grid';
+    content.replaceChildren(grid);
+  }
+  for(const [index,[title,columns,rows,options,note]] of tables.entries()){
+    let section=grid.children[index];
+    const body=section?.querySelector('tbody');
+    const sameRows=section?.firstElementChild.textContent===title && body?.rows.length===rows.length &&
+      rows.every((row,i)=>body.rows[i].cells.length===row.length && body.rows[i].cells[0].textContent===row[0]);
+    if(sameRows){
+      rows.forEach((row,i)=>{
+        for(let j=1;j<row.length;j++){
+          const cell=body.rows[i].cells[j];
+          if(cell.textContent!==row[j])cell.textContent=row[j];
+        }
+      });
+    }else{
+      const replacement=metricTable(title,columns,rows,options);
+      if(section)section.replaceWith(replacement);
+      else grid.append(replacement);
+      section=replacement;
+    }
+    let footer=section.querySelector('.metrics-note');
+    if(note!==undefined){
+      if(!footer){
+        footer=document.createElement('p');
+        footer.className='metrics-note';
+        section.append(footer);
+      }
+      if(footer.textContent!==note)footer.textContent=note;
+    }else footer?.remove();
+  }
+  while(grid.children.length>tables.length)grid.lastElementChild.remove();
 }
 
 function metricsMessage(details,message){
@@ -82,19 +113,19 @@ function metricsMessage(details,message){
 }
 
 function renderStartup(details,snapshot,anchors){
-  const grid=metricsGrid(details);
   const e=snapshot.elapsed_ms;
   const ms=value=>metric(value,'ms',3);
   const checkpoints=[['전체',ms(e.runtime_start),ms(e.first_report),ms(e.first_measurement),ms(e.first_fix)]];
   for(const name of anchors){
     checkpoints.push([name,'—',ms(e['first_report.'+name]),ms(e['first_measurement.'+name]),'—']);
   }
-  grid.append(timingTable('준비 단계',startupSteps,snapshot.durations),
-              metricTable('첫 이벤트 · 프로그램 시작 기준',['범위','수신 시작','첫 수신','첫 측정','첫 좌표'],checkpoints));
+  updateMetricTables(details,[
+    timingTable('준비 단계',startupSteps,snapshot.durations),
+    ['첫 이벤트 · 프로그램 시작 기준',['범위','수신 시작','첫 수신','첫 측정','첫 좌표'],checkpoints]
+  ]);
 }
 
 function renderRuntime(details,snapshot,anchors){
-  const grid=metricsGrid(details);
   const stages=snapshot.durations;
   const groups=[
     ['수신 보고 처리',anchors.map(name=>['report.'+name,name])],
@@ -105,35 +136,32 @@ function renderRuntime(details,snapshot,anchors){
     ['성능 분석',[['performance.observe_sample','성능 집계 갱신'],['performance.snapshot','성능 스냅샷']]],
     ['저장',[['logging.write_sample','로그 버퍼 쓰기'],['logging.flush','로그 버퍼 비우기']]]
   ];
-  for(const [title,steps] of groups)grid.append(timingTable(title,steps,stages));
+  const tables=groups.map(([title,steps])=>timingTable(title,steps,stages));
   const known=new Set([...startupSteps,...groups.flatMap(group=>group[1])].map(step=>step[0]));
   known.add(endToEnd);
   const custom=Object.keys(stages).filter(key=>!known.has(key)).map(key=>[key,key]);
-  if(custom.length)grid.append(timingTable('추가 단계',custom,stages));
+  if(custom.length)tables.push(timingTable('추가 단계',custom,stages));
   const overall=stages[endToEnd];
-  grid.append(metricTable('측위 지연',['구간','최근 1건','최소','평균','최대','건수'],
-              [['첫 보고 수신 → 기본 좌표 완성',metric(overall?.last_ms,'ms',3),...timingValues(overall)]],
-              {wide:true}));
+  tables.push(['측위 지연',['구간','최근 1건','최소','평균','최대','건수'],
+               [['첫 보고 수신 → 기본 좌표 완성',metric(overall?.last_ms,'ms',3),...timingValues(overall)]],
+               {wide:true}]);
+  updateMetricTables(details,tables);
 }
 
 //[2]: Pi 수신은 앵커 송신 방향으로 표시
 function renderCommunication(details,data){
-  const grid=metricsGrid(details);
   const speeds=values=>[1,0,2].map(index=>metric(values?.[index],'KB/s',3));
   const ports=Object.entries(data.ports);
   const values=ports.map(([name,port])=>['UWB '+name,...speeds(port.rx),...speeds(port.tx)]);
   values.unshift(['Raspberry Pi',...speeds(data.pi.tx),...speeds(data.pi.rx)]);
-  grid.append(metricTable('송수신 속도 · '+data.window_s+'초 이동 평균',
-    ['장치','최소','최근 평균','최대','최소','최근 평균','최대'],values,{wide:true,groups:['송신','수신']}));
-  grid.append(metricTable('수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','측위 보고','IMU 포함 Blink'],
-    ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))])));
-  const buffers=metricTable('Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],
-    ports.map(([name,port])=>[name,...[0,1,2,3].map(index=>metric(port.buffers?.[index],'B'))]));
-  if(Object.keys(data.queues).length){
-    const note=document.createElement('p');
-    note.className='metrics-note';
-    note.textContent='Blink 조합 대기 '+metric(data.queues.blinks,'건')+' · 좌표 반영 대기 '+metric(data.queues.fixes,'건');
-    buffers.append(note);
-  }
-  grid.append(buffers);
+  const note=Object.keys(data.queues).length?
+    'Blink 조합 대기 '+metric(data.queues.blinks,'건')+' · 좌표 반영 대기 '+metric(data.queues.fixes,'건'):undefined;
+  updateMetricTables(details,[
+    ['송수신 속도 · '+data.window_s+'초 이동 평균',
+     ['장치','최소','최근 평균','최대','최소','최근 평균','최대'],values,{wide:true,groups:['송신','수신']}],
+    ['수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','측위 보고','IMU 포함 Blink'],
+     ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))])],
+    ['Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],
+     ports.map(([name,port])=>[name,...[0,1,2,3].map(index=>metric(port.buffers?.[index],'B'))]),{},note]
+  ]);
 }

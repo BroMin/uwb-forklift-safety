@@ -365,7 +365,7 @@ class RealtimeSession:
                                                daemon=True)
             self.tag_thread.start()
 
-        #[2]: 10 ms마다 새 좌표 확인, 0.3초마다 파일과 터미널 상태 갱신
+        #[2]: 10 ms마다 좌표와 웹 지표를 갱신하고, 0.3초마다 파일과 터미널 상태를 갱신
         started = last_refresh = time.monotonic()
         while True:
             time.sleep(0.01)
@@ -373,27 +373,34 @@ class RealtimeSession:
             if not any(thread.is_alive() for thread in self.readers):
                 raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
             now = time.monotonic()
-            if now - last_refresh >= 0.3:
-                if self.logger is not None or self.performance is not None:
-                    self.save_counters()
-                if self.logger is not None:
-                    self.logger.flush()
-                self.print_status(now - started)
-                last_refresh = now
+            if now - last_refresh < 0.3:
+                self.publish_performance()
+                continue
+            self.save_counters()
+            if self.logger is not None:
+                self.logger.flush()
+            self.print_status(now - started)
+            last_refresh = now
+
+    def publish_performance(self, *, measure: bool = False) -> dict | None:
+        """웹에 새 성능·통신 집계를 전달한다. measure가 참이면 집계 시간 [ns]도 잰다."""
+        if self.performance is None:
+            return None
+        started = time.monotonic_ns()
+        snapshot = dict(self.performance.snapshot())
+        if self.communication is not None:
+            snapshot['communication'] = self.communication.snapshot(now_ns=started)
+            with self.tracker.lock:
+                snapshot['communication']['queues'] = {'blinks': len(self.tracker.ready),
+                                                         'fixes': len(self.tracker.fixes)}
+        if measure:
+            self.performance.observe('performance.snapshot', started, time.monotonic_ns())
+        self.viewer.publish_performance(snapshot)
+        return snapshot
 
     def save_counters(self):
-        """성능 집계를 뷰어로 보내고, 로그가 켜져 있으면 수신 카운터와 함께 저장한다."""
-        snapshot = None
-        if self.performance is not None:
-            started = time.monotonic_ns()
-            snapshot = dict(self.performance.snapshot())
-            if self.communication is not None:
-                snapshot['communication'] = self.communication.snapshot(now_ns=started)
-                with self.tracker.lock:
-                    snapshot['communication']['queues'] = {'blinks': len(self.tracker.ready),
-                                                             'fixes': len(self.tracker.fixes)}
-            self.performance.observe('performance.snapshot', started, time.monotonic_ns())
-            self.viewer.publish_performance(snapshot)
+        """성능 집계를 갱신하고, 로그가 켜져 있으면 수신 카운터와 함께 저장한다."""
+        snapshot = self.publish_performance(measure=True)
         if self.logger is None:
             return
 
