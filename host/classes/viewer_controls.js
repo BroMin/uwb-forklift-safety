@@ -179,6 +179,13 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
     : [[-originX/pixelsPerMeter,(width-originX)/pixelsPerMeter],
        [(originY-height)/pixelsPerMeter,originY/pixelsPerMeter]];
   const labels=[];
+  const addLabel=(text,x,y,centered)=>{
+    const size=ctx.measureText(text).width;
+    const left=Math.max(5,Math.min(width-size-5,x-(centered?size/2:0)));
+    y=Math.max(8,Math.min(height-8,y));
+    if(labels.some(label=>Math.abs(label.y-y)<13 && label.left<left+size+5 && left<label.right+5))return;
+    labels.push({text,left,right:left+size,y});
+  };
   const originLines=[];
   ctx.save();
   ctx.font='11px system-ui';
@@ -218,18 +225,26 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
         ctx.lineTo(...to);
       }
       if(is3d && axis===1 && mark===0)continue;
-      const text=Number(mark.toFixed(decimals))+' m';
-      const size=ctx.measureText(text).width;
-      const left=Math.max(5,Math.min(width-size-5,labelX-(axis===0 || is3d?size/2:0)));
-      const y=Math.max(8,Math.min(height-8,labelY));
-      if(labels.some(label=>Math.abs(label.y-y)<13 && label.left<left+size+5 && left<label.right+5))continue;
-      labels.push({text,left,right:left+size,y});
+      addLabel(Number(mark.toFixed(decimals))+' m',labelX,labelY,axis===0 || is3d);
     }
   }
   ctx.stroke();
   if(is3d){
     const zLine=visibleGridLine(project(ox,oy,-half),project(ox,oy,half),width,height);
-    if(zLine)originLines.push(zLine);
+    if(zLine){
+      originLines.push(zLine);
+      const zStep=step<=half?step:10**Math.floor(Math.log10(half));
+      const zDecimals=Math.min(8,Math.max(0,-Math.floor(Math.log10(zStep))));
+      const lastTick=Math.floor(half/zStep);
+      for(let tick=-lastTick;tick<=lastTick;tick++){
+        if(tick===0)continue;
+        const meters=tick*zStep;
+        const [x,y]=project(ox,oy,meters);
+        if(x<0 || x>width || y<0 || y>height)continue;
+        originLines.push([[x-3,y],[x+3,y]]);
+        addLabel(Number(meters.toFixed(zDecimals))+' m',x+7,y,false);
+      }
+    }
   }
   if(originLines.length){
     ctx.strokeStyle=highlightOrigin?'#6b6b5e':'#35352c';

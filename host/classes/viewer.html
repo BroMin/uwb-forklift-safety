@@ -348,7 +348,7 @@ function drawMap(visible){
     for(const [label,color,end] of axes){
       mc.strokeStyle=mc.fillStyle=color;
       line(origin,end);
-      mc.fillText(label,end[0]+4,end[1]-4);
+      mc.fillText(label,end[0]+(label==='Z'?-12:4),end[1]-4);
     }
   }
   for(const series of visible){
