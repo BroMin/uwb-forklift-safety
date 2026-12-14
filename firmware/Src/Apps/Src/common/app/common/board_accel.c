@@ -125,15 +125,29 @@ void board_accel_stop(void)
     nrf_gpio_cfg_default(ACCEL_SDA);
 }
 
-bool board_accel_read(int16_t axes_mg[3])
+bool board_accel_read(int16_t axes_mg[3], perf_sample_t *p)
 {
     if (!sensor_ready)
         return false;
 
     uint8_t reg = STATUS_REG | AUTO_INCREMENT;
     uint8_t data[7];
-    if (!transfer(&reg, 1, data, sizeof(data)) || !(data[0] & XYZ_DATA_READY))
+    uint32_t started = p ? perf_now() : 0;
+    bool ok = transfer(&reg, 1, data, sizeof(data));
+    if (p)
+    {
+        p->r.i2c = perf_now() - started;
+        if (!ok)
+            p->r.flags |= PERF_I2C_ERROR;
+        else if (!(data[0] & XYZ_DATA_READY))
+            p->r.flags |= PERF_NO_NEW_DATA;
+        else if (data[0] & 0x80U)
+            p->r.flags |= PERF_IMU_OVERRUN;
+    }
+    if (!ok || !(data[0] & XYZ_DATA_READY))
         return false;
+    if (p)
+        started = perf_now();
 
     for (unsigned int axis = 0; axis < 3; ++axis)
     {
@@ -141,6 +155,11 @@ bool board_accel_read(int16_t axes_mg[3])
         uint16_t raw = (uint16_t)data[offset] | ((uint16_t)data[offset + 1] << 8);
         int32_t signed_raw = raw < 0x8000 ? raw : (int32_t)raw - 0x10000;
         axes_mg[axis] = (int16_t)((signed_raw / 64) * 4);
+    }
+    if (p)
+    {
+        p->r.conversion = perf_now() - started;
+        perf_imu_sample(p);
     }
     return true;
 }

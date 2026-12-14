@@ -71,6 +71,9 @@ static void SimpleTXTask(void *arg)
 #endif
         const uint32_t started = (uint32_t)qtime_get_uptime_ticks();
         simpletx_send_frame(&period, use_imu);
+#ifdef BOARD_ACCEL_ENABLED
+        perf_poll();
+#endif
         apply_wireless_period(&period);
         /* Wait from this Blink's start and listen for changes during long periods. */
         uint32_t effective_settings = tag_settings;
@@ -113,6 +116,9 @@ void simpletx_terminate(void)
     while (simpletx_exit != 2 && simpletx_thread) qtime_msleep_yield(5);
     if (simpletx_thread) { qthread_delete(simpletx_thread); simpletx_thread = NULL; }
     if (simpletx_stack)  { qfree(simpletx_stack); simpletx_stack = NULL; }
+#ifdef BOARD_ACCEL_ENABLED
+    perf_enable(false);
+#endif
     simpletx_process_terminate();
     qplatform_uwb_reset();
     qpwr_uwb_sleep();

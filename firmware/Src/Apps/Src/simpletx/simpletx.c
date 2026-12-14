@@ -248,7 +248,12 @@ void simpletx_send_frame(tag_period_t *period, bool include_imu)
     uint16_t frame_len = TX_LEGACY_LEN;
 #ifdef BOARD_ACCEL_ENABLED
     int16_t axes_mg[3];
-    if (include_imu && board_accel_read(axes_mg))
+    perf_sample_t *obs = perf_tag_begin(tx_frame[TX_SEQ_IDX]);
+    uint32_t started = obs ? perf_now() : 0;
+    bool got_imu = include_imu && board_accel_read(axes_mg, obs);
+    if (obs && include_imu)
+        obs->r.wait = perf_now() - started;
+    if (got_imu)
     {
         tx_frame[TX_ACCEL_IDX] = 0xA5;
         tx_frame[TX_ACCEL_IDX + 1] = 0x01;
@@ -275,12 +280,29 @@ void simpletx_send_frame(tag_period_t *period, bool include_imu)
 
     if (dwt_starttx(DWT_START_TX_IMMEDIATE) != DWT_SUCCESS)
     {
+#ifdef BOARD_ACCEL_ENABLED
+        if (obs)
+        {
+            obs->r.flags |= PERF_TX_FAILED;
+            obs->reports_finished = true;
+            perf_finish(obs);
+        }
+#endif
         dwt_forcetrxoff();
         return;
     }
 
     guard = TX_GUARD;
     while (!(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) && --guard) {}
+#ifdef BOARD_ACCEL_ENABLED
+    if (obs)
+    {
+        if (!guard)
+            obs->r.flags |= PERF_TX_FAILED;
+        obs->reports_finished = true;
+        perf_finish(obs);
+    }
+#endif
     if (!guard)
     {
         dwt_forcetrxoff();

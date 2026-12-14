@@ -57,6 +57,7 @@ static uint32_t cir_capture_session;
 static volatile uint32_t cir_window = (32U << 16) | 128U;
 static uint32_t cir_capture_window;
 static uint8_t cir_seq;
+static perf_sample_t *cir_obs;
 static uint8_t cir_ts[5];
 static uint16_t cir_fp_index_q6;
 static uint16_t cir_first_sample;
@@ -102,7 +103,7 @@ static bool is_tag_blink(const rx_listener_pckt_t *packet)
 }
 
 #ifdef BOARD_ACCEL_ENABLED
-static void report_anchor_accel(const rx_listener_pckt_t *packet)
+static void report_anchor_accel(const rx_listener_pckt_t *packet, perf_sample_t *obs)
 {
     static uint32_t last_poll_us;
     if (!usb_report_session() || !is_tag_blink(packet))
@@ -119,7 +120,11 @@ static void report_anchor_accel(const rx_listener_pckt_t *packet)
     last_poll_us = now_us;
 
     int16_t axes[3];
-    if (!board_accel_read(axes))
+    uint32_t started = obs ? perf_now() : 0;
+    bool ok = board_accel_read(axes, obs);
+    if (obs)
+        obs->r.wait = perf_now() - started;
+    if (!ok)
     {
         return;
     }
@@ -129,18 +134,29 @@ static void report_anchor_accel(const rx_listener_pckt_t *packet)
                              packet->msg.data[2], ts[4], ts[3], ts[2], ts[1], ts[0], axes[0], axes[1], axes[2]);
     if (len > 0 && len < (int)sizeof(line))
     {
-        try_queue_usb_report((uint8_t *)line, len);
+        queue_observed_report((uint8_t *)line, len, true, obs);
     }
 }
 #endif
 
-bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_index_q6)
+bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_index_q6, perf_sample_t *obs)
 {
-    if (cir_state != CIR_IDLE || !listener_get_cir() || fp_index_q6 == UINT16_MAX || !is_tag_blink(packet))
+    if (!is_tag_blink(packet))
+        return false;
+    if (obs)
+        perf_blink(obs, packet->msg.data[2]);
+    if (!listener_get_cir())
+        return false;
+    if (obs)
+        obs->r.flags |= PERF_CIR_REQUEST;
+    if (cir_state != CIR_IDLE || fp_index_q6 == UINT16_MAX)
     {
         return false;
     }
 
+    cir_obs = obs;
+    if (obs)
+        obs->cir_finished = false;
     cir_capture_session = cir_session;
     cir_capture_window = cir_window;
     cir_seq = packet->msg.data[2];
@@ -152,13 +168,16 @@ bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_inde
     return true;
 }
 
-static uint16_t read_pending_cir(void)
+static uint16_t read_pending_cir(uint32_t awake)
 {
     if (cir_state != CIR_PENDING)
     {
         return 0;
     }
 
+    perf_sample_t *obs = cir_obs;
+    if (obs)
+        obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
     uint16_t samples = 0;
     /* The RX callback left the radio idle, so the saved CIR is still current. */
     bool read_cir = cir_capture_session == cir_session && listener_get_cir() &&
@@ -175,16 +194,33 @@ static uint16_t read_pending_cir(void)
             cir_first_sample = first_path > before ? first_path - before : 0;
             const uint16_t end = MIN(limit, first_path + from_first);
             samples = end - cir_first_sample;
+            uint32_t started = obs ? perf_now() : 0;
             if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, cir_first_sample, samples) != DWT_SUCCESS)
             {
                 samples = 0;
+            }
+            if (obs)
+            {
+                obs->r.cir = perf_now() - started;
+                obs->r.cir_samples = samples;
+                if (samples)
+                    obs->r.cir_ready = perf_now() - obs->r.start;
             }
         }
     }
 
     unsigned int lock = qirq_lock();
     cir_state = CIR_REPORTING;
-    dwt_rxenable(DWT_START_RX_IMMEDIATE);
+    uint32_t started = obs ? perf_now() : 0;
+    int result = dwt_rxenable(DWT_START_RX_IMMEDIATE);
+    if (obs)
+    {
+        obs->r.rx_cmd = perf_now() - started;
+        if (result == DWT_SUCCESS)
+            obs->r.ready = perf_now() - obs->r.start;
+        else
+            obs->r.flags |= PERF_RX_ERROR;
+    }
     if (read_cir)
     {
         qplatform_uwb_interrupt_enable();
@@ -205,6 +241,7 @@ static void report_pending_cir(uint16_t samples)
         static const char symbols[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         uint8_t *payload = cir_line + CIR_HEADER_BYTES;
         unsigned int groups = samples * CIR_SAMPLE_BYTES / 3;
+        uint32_t started = cir_obs ? perf_now() : 0;
         for (unsigned int group = groups; group > 0;)
         {
             --group;
@@ -217,6 +254,8 @@ static void report_pending_cir(uint16_t samples)
             out[3] = symbols[value & 63];
         }
 
+        if (cir_obs)
+            cir_obs->r.base64 = perf_now() - started;
         char header[CIR_HEADER_BYTES];
         int header_size = snprintf(header, sizeof(header), "CIR2: %02X %02X%02X%02X%02X%02X %u %u %u %d %d ",
                                    cir_seq, cir_ts[4], cir_ts[3], cir_ts[2], cir_ts[1], cir_ts[0],
@@ -230,9 +269,15 @@ static void report_pending_cir(uint16_t samples)
             payload[4 * groups + 1] = '\n';
             if (cir_capture_session == cir_session && listener_get_cir())
             {
-                try_queue_usb_report(line, header_size + 4 * groups + 2);
+                queue_observed_report(line, header_size + 4 * groups + 2, true, cir_obs);
             }
         }
+    }
+    if (cir_obs)
+    {
+        cir_obs->cir_finished = true;
+        perf_finish(cir_obs);
+        cir_obs = NULL;
     }
     cir_state = CIR_IDLE;
 }
@@ -395,8 +440,10 @@ extern const struct command_s known_subcommands_listener;
  * @brief function to report to PC the Listener data received
  * 'JSxxxx{"LSTN":[RxBytes_hex,..,],"TS40":"0xTimeStamp40_Hex","O":Offset_dec}'
  */
-error_e send_to_pc_listener_info(uint8_t *data, uint8_t size, uint8_t *ts, int16_t cfo, int mode, int rsl100, int fsl100)
+static error_e send_to_pc_listener_info(uint8_t *data, uint8_t size, uint8_t *ts, int16_t cfo,
+                                         int mode, int rsl100, int fsl100, perf_sample_t *obs)
 {
+    uint32_t started = obs ? perf_now() : 0;
     error_e ret = _ERR_Cannot_Alloc_Memory;
 
     uint32_t cnt, flag_plus = 0;
@@ -448,10 +495,14 @@ error_e send_to_pc_listener_info(uint8_t *data, uint8_t size, uint8_t *ts, int16
         sprintf(&str[strlen(str)], "%s", "}\r\n");
         sprintf(&str[2], "%04X", strlen(str) - hlen);
         str[hlen] = '{';
-        ret = copy_tx_msg((uint8_t *)str, strlen(str));
+        if (obs)
+            obs->r.lstn = perf_now() - started;
+        ret = queue_observed_report((uint8_t *)str, strlen(str), false, obs);
 
         qfree(str);
     }
+    else if (obs)
+        ++obs->r.queue_fail;
 
     return (ret);
 }
@@ -494,7 +545,8 @@ static void ListenerTask(void *arg)
             break;
         }
 #ifdef USB_ENABLE
-        uint16_t cir_samples = read_pending_cir();
+        uint32_t awake = perf_active() ? perf_now() : 0;
+        uint16_t cir_samples = read_pending_cir(awake);
 #endif
 
         /* ---- 동기 마스터: 수신 유무와 무관하게 주기적 송신 ---- */
@@ -511,6 +563,7 @@ static void ListenerTask(void *arg)
         {
 #ifdef USB_ENABLE
             report_pending_cir(cir_samples);
+            perf_poll();
 #endif
             continue;               /* 타임아웃 — 처리할 패킷 없음 */
         }
@@ -523,6 +576,11 @@ static void ListenerTask(void *arg)
         if (CIRC_CNT(head, tail, size) > 0)
         {
             rx_listener_pckt_t *pRx_listener_Pckt = &pListenerInfo->rxPcktBuf.buf[tail];
+            perf_sample_t *obs = perf_rx_get(tail);
+            if (obs && obs->r.seq == UINT32_MAX)
+                obs = NULL; /* Sync */
+            if (obs && obs->r.task == UINT32_MAX)
+                obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
 
             send_to_pc_listener_info(pRx_listener_Pckt->msg.data,
                                      pRx_listener_Pckt->rxDataLen,
@@ -530,7 +588,7 @@ static void ListenerTask(void *arg)
                                      pRx_listener_Pckt->clock_offset,
                                      listener_get_mode(),
                                      pRx_listener_Pckt->rsl100,
-                                     pRx_listener_Pckt->fsl100);
+                                     pRx_listener_Pckt->fsl100, obs);
 
 #ifdef USB_ENABLE
             if (g_sync_master)
@@ -539,7 +597,7 @@ static void ListenerTask(void *arg)
             }
 #endif
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
-            report_anchor_accel(pRx_listener_Pckt);
+            report_anchor_accel(pRx_listener_Pckt, obs);
 #endif
             /* CLI TSYNC (구방식, 호환용) */
             if (g_tsync_req)
@@ -556,6 +614,11 @@ static void ListenerTask(void *arg)
                 port_tx_msg((uint8_t *)tsync_str, len);
             }
 
+            if (obs)
+            {
+                obs->reports_finished = true;
+                perf_finish(obs);
+            }
             lock = qirq_lock();
             tail = (tail + 1) & (size - 1);
             pListenerInfo->rxPcktBuf.tail = tail;
@@ -566,6 +629,7 @@ static void ListenerTask(void *arg)
 
 #ifdef USB_ENABLE
         report_pending_cir(cir_samples);
+        perf_poll();
 #endif
         qthread_yield();
     };
@@ -624,6 +688,7 @@ void listener_terminate(void)
     g_sync_master = false;
 #ifdef USB_ENABLE
     listener_set_cir(false);
+    perf_enable(false);
     unsigned int lock = qirq_lock();
     tag_relay.request_id = 0;
     qirq_unlock(lock);
@@ -639,6 +704,7 @@ void listener_terminate(void)
     terminate_task(&listenerTask);
 #ifdef USB_ENABLE
     cir_state = CIR_IDLE;
+    cir_obs = NULL;
 #endif
     listener_process_terminate();
 

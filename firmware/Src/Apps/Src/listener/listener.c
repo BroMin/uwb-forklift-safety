@@ -12,6 +12,7 @@
 
 /* Includes */
 #include "listener.h"
+#include "perf.h"
 #include "deca_dbg.h"
 #include "circular_buffer.h"
 #include "HAL_error.h"
@@ -58,24 +59,37 @@ static int power_centi_dbm(int16_t power)
     return value >= -12000 && value <= 0 ? value : 0;
 }
 
-static uint16_t listener_diagnostics(int *rsl100, int *fsl100)
+static uint16_t listener_diagnostics(int *rsl100, int *fsl100, perf_sample_t *obs)
 {
     dwt_cirdiags_t diag = {0};
     int16_t power;
     *rsl100 = 0;
     *fsl100 = 0;
-    if (dwt_readdiagnostics_acc(&diag, DWT_ACC_IDX_IP_M) != DWT_SUCCESS || diag.accumCount == 0)
+    uint32_t start = obs ? perf_now() : 0;
+    int status = dwt_readdiagnostics_acc(&diag, DWT_ACC_IDX_IP_M);
+    if (obs)
+        obs->r.diagnostics = perf_now() - start;
+    if (status != DWT_SUCCESS || diag.accumCount == 0)
     {
         return UINT16_MAX;
     }
+    if (obs)
+        start = perf_now();
     if (dwt_calculate_rssi(&diag, DWT_ACC_IDX_IP_M, &power) == DWT_SUCCESS)
     {
         *rsl100 = power_centi_dbm(power);
+    }
+    if (obs)
+    {
+        obs->r.rsl = perf_now() - start;
+        start = perf_now();
     }
     if (dwt_calculate_first_path_power(&diag, DWT_ACC_IDX_IP_M, &power) == DWT_SUCCESS)
     {
         *fsl100 = power_centi_dbm(power);
     }
+    if (obs)
+        obs->r.fsl = perf_now() - start;
     return diag.FpIndex;
 }
 
@@ -141,14 +155,25 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
     int tail = pListenerInfo->rxPcktBuf.tail;
 
     bool hold_rx = false;
+    perf_sample_t *obs = NULL;
+    uint32_t started;
     if (CIRC_SPACE(head, tail, size) > 0)
     {
         rx_listener_pckt_t *p = &pListenerInfo->rxPcktBuf.buf[head];
 
         /* Raw Rx TimeStamp (STS or IPATOV based on STS config). */
+        obs = perf_rx_begin(head);
+        started = obs ? perf_now() : 0;
         dwt_readrxtimestamp(p->timeStamp, DWT_COMPAT_NONE);
+        if (obs)
+        {
+            obs->r.timestamp = perf_now() - started;
+            started = perf_now();
+        }
         /* Reading Clock offset for any Rx packets. */
         p->clock_offset = dwt_readclockoffset();
+        if (obs)
+            obs->r.clock = perf_now() - started;
         p->status = rxd->status;
 
         pListenerInfo->event_counts_sfd_detect++;
@@ -162,10 +187,14 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
         {
             p->rxDataLen = MIN(rxd->datalength, sizeof(p->msg));
             /* Raw message. */
+            if (obs)
+                started = perf_now();
             dwt_readrxdata((uint8_t *)&p->msg, p->rxDataLen, 0);
+            if (obs)
+                obs->r.rx_data = perf_now() - started;
         }
 
-        uint16_t fp_index_q6 = listener_diagnostics(&p->rsl100, &p->fsl100);
+        uint16_t fp_index_q6 = listener_diagnostics(&p->rsl100, &p->fsl100, obs);
 #ifndef USB_ENABLE
         (void)fp_index_q6;
 #endif
@@ -173,22 +202,36 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
         if (listener_task_started())
         {
 #ifdef USB_ENABLE
-            hold_rx = listener_hold_rx_for_cir(p, fp_index_q6);
+            hold_rx = listener_hold_rx_for_cir(p, fp_index_q6, obs);
 #endif
             head = (head + 1) & (size - 1);
             /* ISR level : do not need to protect. */
             pListenerInfo->rxPcktBuf.head = head;
         }
     }
+    else
+        perf_rx_overflow();
 
     listener_task_notify();
 
     /* Take a snapshot of event counters. */
+    started = obs ? perf_now() : 0;
     dwt_readeventcounters(&pListenerInfo->event_counts);
+    if (obs)
+        obs->r.counters = perf_now() - started;
     /* Leave the accumulator intact until ListenerTask reads this Blink. */
     if (!hold_rx)
     {
-        dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        started = obs ? perf_now() : 0;
+        int result = dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        if (obs)
+        {
+            obs->r.rx_cmd = perf_now() - started;
+            if (result == DWT_SUCCESS)
+                obs->r.ready = perf_now() - obs->r.start;
+            else
+                obs->r.flags |= PERF_RX_ERROR;
+        }
     }
     /* ready to serve next raw reception */
 }
