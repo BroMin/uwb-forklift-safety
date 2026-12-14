@@ -1,12 +1,19 @@
-#ifndef BOARD_ACCEL_H
-#define BOARD_ACCEL_H
+#pragma once
 
-#include <stdbool.h>
-#include <stdint.h>
 #include "perf.h"
+
+typedef struct {
+    uint32_t stamp;
+    int16_t xyz[3];
+    uint16_t seq;
+} accel_sample_t;
 
 void board_accel_start(void);
 void board_accel_stop(void);
+bool board_accel_rate(unsigned hz);
+unsigned board_accel_hz(void);
+bool board_accel_valid_rate(unsigned hz);
+unsigned board_accel_peek(accel_sample_t *out, unsigned limit, perf_sample_t *obs);
+void board_accel_consume(unsigned count);
+uint16_t board_accel_drops(void);
 bool board_accel_read(int16_t axes_mg[3], perf_sample_t *p);
-
-#endif
