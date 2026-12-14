@@ -122,6 +122,7 @@ REG_FN(f_lstat)
         int hlen, str_len;
         /* Listener RX Event Counts object. */
         listener_info_t *info = getListenerInfoPtr();
+        dwt_readeventcounters(&info->event_counts);
         /* Reserve space for length of JS object. */
         str_len = sprintf(str, "JS%04X", 0x5A5A);
         hlen = str_len;

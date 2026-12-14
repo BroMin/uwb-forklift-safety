@@ -214,11 +214,14 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
 
     listener_task_notify();
 
-    /* Take a snapshot of event counters. */
-    started = obs ? perf_now() : 0;
-    dwt_readeventcounters(&pListenerInfo->event_counts);
-    if (obs)
-        obs->r.counters = perf_now() - started;
+    /* LSTAT also refreshes these on demand. */
+    if ((pListenerInfo->event_counts_sfd_detect & 31U) == 1U)
+    {
+        started = obs ? perf_now() : 0;
+        dwt_readeventcounters(&pListenerInfo->event_counts);
+        if (obs)
+            obs->r.counters = perf_now() - started;
+    }
     /* Leave the accumulator intact until ListenerTask reads this Blink. */
     if (!hold_rx)
     {
