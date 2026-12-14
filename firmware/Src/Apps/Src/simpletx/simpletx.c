@@ -21,6 +21,7 @@
 #define TAG_MAC 2U
 #endif
 static volatile uint16_t tag_mac = TAG_MAC;
+static uint16_t last_sender;
 static volatile unsigned bench_left;
 static unsigned bench_interval, bench_rate;
 static uint32_t bench_target;
@@ -33,10 +34,12 @@ static uint32_t ticks_us(unsigned us)
 
 /* 41 bytes of metadata and two FCS bytes leave room for 14 xyz triples. */
 static uint8_t blink[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff};
-static void transmit(uint32_t target, uint16_t version, uint32_t sync_id, const uint8_t rx[5])
+static void transmit(uint16_t mac, uint32_t target, uint16_t version, uint32_t sync_id, const uint8_t rx[5])
 {
     perf_sample_t *obs = perf_tag_begin(blink[2]);
-    uint16_t mac = tag_mac, hz = board_accel_hz(), lost = board_accel_drops();
+    uint16_t hz = board_accel_hz(), lost = board_accel_drops();
+    if (mac != last_sender)
+        memset(blink+9, 0, 6);
     if (obs)
         obs->r.mac = mac;
     accel_sample_t samples[14];
@@ -78,6 +81,7 @@ static void transmit(uint32_t target, uint16_t version, uint32_t sync_id, const 
     {
         uint8_t actual[5];
         dwt_readtxtimestamp(actual);
+        last_sender = mac;
         blink[9] = blink[2]++;
         for (unsigned i = 0; i < 5; ++i)
             blink[10+i] = actual[4-i];
@@ -130,7 +134,7 @@ bool simpletx_run_bench(void)
         board_accel_rate(bench_rate);
         bench_target = dwt_readsystimestamphi32() + ticks_us(3000);
     }
-    transmit(bench_target, 0, 0, NULL);
+    transmit(tag_mac, bench_target, 0, 0, NULL);
     bench_target += ticks_us(bench_interval);
     unsigned lock = qirq_lock();
     if (bench_left && !--bench_left)
@@ -167,8 +171,7 @@ error_e simpletx_process_init(void)
     dwt_config->phrMode = DWT_PHRMODE_STD;
     if (dwt_configure(dwt_config)) { qirq_unlock(lock); return _ERR_INIT; }
 
-    /* ---- 수신 설정 (방식 B 신규) ----
-     * 프레임 필터를 끄면 브로드캐스트 동기 프레임을 그대로 받는다. */
+    /* Broadcast Sync is filtered by the application. */
     dwt_setrxaftertxdelay(0);
     dwt_setrxtimeout(0);
     dwt_configureframefilter(DWT_FF_DISABLE, 0);
@@ -200,6 +203,8 @@ void simpletx_cycle(void)
 {
     static uint8_t buf[127];
     static schedule_t schedule;
+    static unsigned requested_hz;
+    static TickType_t last_probe;
     const uint32_t mask = DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK | RX_ERR_BITS;
     dwt_writesysstatuslo(mask);
     dwt_setrxtimeout(40000);
@@ -245,9 +250,17 @@ void simpletx_cycle(void)
             continue;
         uint32_t rx_high;
         memcpy(&rx_high, ts+1, 4);
-        if (board_accel_hz() != schedule.hz)
+        /* A missing sensor must not cost every radio slot. */
+        TickType_t now = xTaskGetTickCount();
+        if (board_accel_hz() != schedule.hz &&
+            (requested_hz != schedule.hz || now - last_probe >= pdMS_TO_TICKS(1000)))
+        {
+            requested_hz = schedule.hz;
+            last_probe = now;
             board_accel_rate(schedule.hz);
-        transmit(rx_high + ticks_us(slot.delay_us), schedule.revision, id, ts);
+        }
+        if (slot.mac == tag_mac)
+            transmit(slot.mac, rx_high + ticks_us(slot.delay_us), schedule.revision, id, ts);
         return;
     }
 }

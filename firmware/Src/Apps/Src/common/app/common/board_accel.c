@@ -155,6 +155,7 @@ void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void)
     {
         ++overruns;
         ++lost;
+        ++sequence; /* Preserve a gap between batches on sensor overrun. */
     }
     ++sequence;
     if (head - tail >= DEPTH)

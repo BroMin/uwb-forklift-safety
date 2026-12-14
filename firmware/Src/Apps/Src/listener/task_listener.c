@@ -356,12 +356,19 @@ static void ReportTask(void *arg)
     listener_info_t *info = getListenerInfoPtr();
     const unsigned size = sizeof(info->rxPcktBuf.buf) / sizeof(info->rxPcktBuf.buf[0]);
     int signal;
-    board_accel_start();
+    unsigned requested_hz = UINT32_MAX;
+    TickType_t last_probe = 0;
     while (!reportTask.Exit)
     {
         (void)qsignal_wait(reportTask.signal, &signal, 5);
-        if (board_accel_hz() != imu_rate)
-            board_accel_rate(imu_rate);
+        TickType_t now = xTaskGetTickCount();
+        if (board_accel_hz() != imu_rate &&
+            (imu_rate != requested_hz || now - last_probe >= pdMS_TO_TICKS(1000)))
+        {
+            requested_hz = imu_rate;
+            last_probe = now;
+            board_accel_rate(requested_hz);
+        }
         unsigned tail = info->rxPcktBuf.tail;
         if (tail == ready_head)
             report_anchor_accel(NULL, NULL);
@@ -440,7 +447,9 @@ static void ListenerTask(void *arg)
         {
             g_tsync_req = false;
 
+            lock = qirq_lock();
             uint32_t sys_ts = dwt_readsystimestamphi32();
+            qirq_unlock(lock);
             uint32_t id_lo  = *(volatile uint32_t *)0x10000060;
             uint32_t id_hi  = *(volatile uint32_t *)0x10000064;
 
