@@ -96,7 +96,7 @@ void board_accel_start(void)
     configure_pin(ACCEL_SDA);
     nrf_twim_pins_set(ACCEL_BUS, ACCEL_SCL, ACCEL_SDA);
     nrf_twim_address_set(ACCEL_BUS, ACCEL_ADDR);
-    nrf_twim_frequency_set(ACCEL_BUS, NRF_TWIM_FREQ_100K);
+    ACCEL_BUS->FREQUENCY = 0x06200000UL; /* 390 kHz, anomaly 219 */
     nrf_twim_enable(ACCEL_BUS);
 
     uint8_t reg = WHO_AM_I_REG;
