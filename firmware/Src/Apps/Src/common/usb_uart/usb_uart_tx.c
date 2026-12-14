@@ -142,12 +142,10 @@ static error_e enqueue_tx_msg(uint8_t *str, int len, bool best_effort, perf_samp
     }
     else if (CIRC_SPACE(head, tail, size) > len)
     {
-        while (len > 0)
-        {
-            txHandle.Report.buf[head] = *(str++);
-            head = (head + 1) & (size - 1);
-            len--;
-        }
+        int first = MIN(len, size - head);
+        memcpy(txHandle.Report.buf + head, str, first);
+        memcpy(txHandle.Report.buf, str + first, len - first);
+        head = (head + len) & (size - 1);
 
         txHandle.Report.head = head;
         if (p)
@@ -196,6 +194,76 @@ error_e queue_observed_report(uint8_t *data, int len, bool best_effort, perf_sam
 void try_queue_usb_report(uint8_t *data, int len)
 {
     queue_observed_report(data, len, true, NULL);
+}
+
+/* UW1 body is little-endian type, length, bytes and CCITT-FALSE. The line
+ * delimiter and escape are quoted so old command responses can share J20. */
+static uint16_t wire_crc(uint16_t crc, uint8_t byte)
+{
+    uint16_t x = (crc >> 8) ^ byte;
+    x ^= x >> 4;
+    return (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
+}
+
+static void wire_byte(unsigned *head, uint8_t byte, bool escape)
+{
+    if (escape && (byte == 10 || byte == 0x7d))
+    {
+        txHandle.Report.buf[(*head)++ & (USB_REPORT_BUFSIZE-1)] = 0x7d;
+        byte ^= 0x20;
+    }
+    txHandle.Report.buf[(*head)++ & (USB_REPORT_BUFSIZE-1)] = byte;
+}
+
+bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *obs)
+{
+    if (!usb_report_session())
+        return false;
+    const uint8_t *bytes = payload;
+    const uint8_t prefix[] = {'\n', 0, 'U', 'W', '1'};
+    const uint8_t header[] = {kind, (uint8_t)len, len >> 8};
+    uint32_t started = obs ? perf_now() : 0;
+    uint16_t crc = 0xffff;
+    for (unsigned i = 0; i < sizeof(header); ++i)
+        crc = wire_crc(crc, header[i]);
+    for (unsigned i = 0; i < len; ++i)
+        crc = wire_crc(crc, bytes[i]);
+    if (obs)
+    {
+        obs->r.crc += perf_now() - started;
+        started = perf_now();
+    }
+    bool ok = false;
+    if (qmutex_lock(tx_buffer_mutex, 1) == QERR_SUCCESS)
+    {
+        unsigned head = txHandle.Report.head, tail = txHandle.Report.tail;
+        unsigned depth = CIRC_CNT(head, tail, USB_REPORT_BUFSIZE);
+        bool bulk = kind == WIRE_CIR || kind == WIRE_ACCEL;
+        if ((!bulk || depth < BANDWIDTH_TEST_QUEUE_LIMIT) &&
+            CIRC_SPACE(head, tail, USB_REPORT_BUFSIZE) >= 16U + 2U * len)
+        {
+            unsigned first = head;
+            for (unsigned i = 0; i < sizeof(prefix); ++i)
+                wire_byte(&head, prefix[i], false);
+            for (unsigned i = 0; i < sizeof(header); ++i)
+                wire_byte(&head, header[i], true);
+            for (unsigned i = 0; i < len; ++i)
+                wire_byte(&head, bytes[i], true);
+            wire_byte(&head, crc, true);
+            wire_byte(&head, crc >> 8, true);
+            wire_byte(&head, '\n', false);
+            txHandle.Report.head = head & (USB_REPORT_BUFSIZE-1);
+            if (obs)
+                perf_usb_mark(obs, started, depth + head - first, head - first);
+            ok = true;
+        }
+        qmutex_unlock(tx_buffer_mutex);
+    }
+    if (!ok && obs)
+        ++obs->r.queue_fail;
+    if (ok)
+        NotifyFlushTask();
+    return ok;
 }
 
 bool bandwidth_test_queue(uint8_t *frame, int size, bool uart)
