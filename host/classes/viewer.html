@@ -137,9 +137,9 @@ b{font-weight:500;color:#fff}
       <output id=cir-window-status class=graph-meta></output>
     </form>
     <form id=tag-settings>
-      <label>태그 제어 <select id=tag-transport><option value=uwb>무선</option><option value=j20>J20</option></select></label>
-      <label><input id=tag-imu type=checkbox checked disabled>태그 IMU · J20</label>
-      <label>송신 주기 <input id=tag-period type=text inputmode=numeric maxlength=5 pattern="[0-9]{1,5}" value=75 disabled>ms</label>
+      <label>Sync 주기 <input id=tag-period type=number min=5 max=1000 required value=20> ms</label>
+      <label>IMU Hz <select id=tag-imu><option>0</option><option>10</option><option>25</option><option>50</option><option>100</option><option>200</option><option selected>400</option></select></label>
+      <label>MAC:지연(µs) <input id=tag-slots required size=27 value="2:2000" placeholder="2:2000 3:4000"></label>
       <button id=apply-tag type=submit disabled>적용</button>
       <output id=tag-settings-status class=graph-meta></output>
     </form>
@@ -635,7 +635,7 @@ const cirAfter=document.getElementById('cir-after');
 const windowApply=document.getElementById('apply-cir-window');
 const windowStatus=document.getElementById('cir-window-status');
 const tagForm=document.getElementById('tag-settings');
-const tagTransport=document.getElementById('tag-transport');
+const tagSlots=document.getElementById('tag-slots');
 const tagImu=document.getElementById('tag-imu');
 const tagPeriod=document.getElementById('tag-period');
 const tagApply=document.getElementById('apply-tag');
@@ -676,24 +676,17 @@ function showDeviceSettings(){
   }
   windowStatus.textContent=confirmed?'':windowsKnown?'앵커별 구간 불일치':anchors.length?'현재 구간 확인 중':'앵커 J20 미연결';
 
-  const direct=deviceState.TAG;
-  const wireless=deviceState.TAG_WIRELESS;
-  const radioReady=Number.isInteger(wireless?.period_ms);
-  tagTransport.options[0].disabled=!radioReady;
-  tagTransport.options[1].disabled=!direct;
-  if(tagTransport.value==='uwb' && !radioReady && direct)tagTransport.value='j20';
-  if(tagTransport.value==='j20' && !direct)tagTransport.value='uwb';
-  const useUwb=tagTransport.value==='uwb';
-  const tag=useUwb?wireless:direct;
-  const busy=pendingControls.has('TAG') || pendingControls.has('TAG_WIRELESS');
-  tagTransport.disabled=busy || (!radioReady && !direct);
-  tagImu.disabled=busy || useUwb || !direct;
-  tagPeriod.disabled=tagApply.disabled=busy || (useUwb?!radioReady:!direct);
-  if(direct?.imu!==undefined && !tagDirty)tagImu.checked=direct.imu;
-  if(Number.isInteger(tag?.period_ms) && !tagDirty)tagPeriod.value=String(tag.period_ms);
-  tagStatus.textContent=useUwb?
-    (radioReady?wireless.anchor+' 경유 · '+wireless.period_ms+'ms':'태그 Blink 수신 대기'):
-    (direct?.period_ms!==undefined?direct.period_ms+'ms':'태그 J20 설정 확인 중');
+  const table=deviceState.SCHEDULE;
+  const busy=pendingControls.has('SCHEDULE');
+  tagSlots.disabled=tagImu.disabled=tagPeriod.disabled=tagApply.disabled=busy || !table;
+  if(table && !tagDirty){
+    tagPeriod.value=table.period_ms;
+    tagImu.value=table.hz;
+    tagSlots.value=Object.entries(table.delays).map(([mac,us])=>mac+':'+us).join(' ');
+  }
+  tagStatus.textContent=!table?'마스터 연결 대기':!table.accepted?'마스터 응답 대기':
+    '버전 '+table.revision+' · '+Object.keys(table.delays).map(mac=>
+    mac+' '+(table.confirmed[mac]===undefined?'Blink 대기':table.confirmed[mac]+' Hz')).join(' / ');
 }
 
 async function refreshDeviceSettings(){
@@ -730,7 +723,7 @@ async function applyDeviceSettings(role,settings){
       for(const name of sensorAnchors)if(deviceState[name])Object.assign(deviceState[name],state);
     }else{
       deviceState[role]=state;
-      if(role.startsWith('TAG'))tagDirty=false;
+      if(role==='SCHEDULE')tagDirty=false;
     }
     controlsMessage.textContent=label+' 설정 적용';
   }catch(error){
@@ -754,18 +747,19 @@ windowForm.onsubmit=event=>{
   applyDeviceSettings('CIR_WINDOW',{before,after});
 };
 
-tagTransport.onchange=()=>{tagDirty=false;showDeviceSettings();};
-tagImu.onchange=tagPeriod.oninput=()=>{tagDirty=true;};
+tagSlots.oninput=tagImu.onchange=tagPeriod.oninput=()=>{tagDirty=true;};
 tagForm.onsubmit=event=>{
   event.preventDefault();
-  const value=tagPeriod.value.trim();
-  const period=Number(value);
-  if(!/^\d{1,5}$/.test(value) || period<1 || period>10000){
-    controlsMessage.textContent='송신 주기는 1~10,000ms 정수로 입력하세요.';
-    return;
+  const delays={};
+  for(const pair of tagSlots.value.trim().split(/\s+/)){
+    const match=/^(\d{1,5}):(\d{1,5})$/.exec(pair);
+    if(!match || match[1] in delays){
+      controlsMessage.textContent='중복 없는 MAC:지연 쌍을 공백으로 구분하세요.';
+      return;
+    }
+    delays[match[1]]=Number(match[2]);
   }
-  if(tagTransport.value==='uwb')applyDeviceSettings('TAG_WIRELESS',{period_ms:period});
-  else applyDeviceSettings('TAG',{imu:tagImu.checked,period_ms:period});
+  applyDeviceSettings('SCHEDULE',{period_ms:tagPeriod.valueAsNumber,hz:Number(tagImu.value),delays});
 };
 if(duration===null){
   refreshDeviceSettings();
