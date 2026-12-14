@@ -399,11 +399,61 @@ static void report_rx(const rx_listener_pckt_t *p, perf_sample_t *obs)
 /**
  * @brief DW3000 RX : Listener RTOS implementation
  */
+static task_signal_t reportTask;
+static volatile unsigned ready_head;
+
+static void ReportTask(void *arg)
+{
+    (void)arg;
+    listener_info_t *info = getListenerInfoPtr();
+    const unsigned size = sizeof(info->rxPcktBuf.buf) / sizeof(info->rxPcktBuf.buf[0]);
+    int signal;
+    board_accel_start();
+    while (!reportTask.Exit)
+    {
+        (void)qsignal_wait(reportTask.signal, &signal, 5);
+        if (board_accel_hz() != imu_rate)
+            board_accel_rate(imu_rate);
+        unsigned tail = info->rxPcktBuf.tail;
+        if (tail == ready_head)
+            report_anchor_accel(NULL, NULL);
+        while (tail != ready_head && !reportTask.Exit)
+        {
+            const rx_listener_pckt_t *p = &info->rxPcktBuf.buf[tail];
+            perf_sample_t *obs = perf_rx_get(tail);
+            if (obs && obs->r.seq == UINT32_MAX)
+                obs = NULL;
+            if (obs && obs->r.task == UINT32_MAX)
+                obs->r.task = perf_now() - obs->r.start;
+            report_rx(p, obs);
+            if (g_sync_master)
+                finish_tag_relay(p);
+            report_anchor_accel(p, obs);
+            report_pending_cir(p, obs);
+            if (obs)
+            {
+                obs->reports_finished = true;
+                perf_finish(obs);
+            }
+            tail = (tail + 1) & (size - 1);
+            unsigned lock = qirq_lock();
+            info->rxPcktBuf.tail = tail;
+            qirq_unlock(lock);
+            NotifyFlushTask();
+            perf_poll();
+        }
+        perf_poll();
+    }
+    board_accel_stop();
+    reportTask.Exit = 2;
+    while (reportTask.Exit == 2)
+        qtime_msleep(1);
+}
+
 static void ListenerTask(void *arg)
 {
     g_listener_active = true;
     (void)arg;
-    int head, tail, size;
     listener_info_t *pListenerInfo;
     int signal_value;
     unsigned int lock;
@@ -415,12 +465,6 @@ static void ListenerTask(void *arg)
         qtime_msleep(5);
     }
 
-    size = sizeof(pListenerInfo->rxPcktBuf.buf) / sizeof(pListenerInfo->rxPcktBuf.buf[0]);
-
-    listenerTask.Exit = 0;
-#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
-    board_accel_start();
-#endif
     lock = qirq_lock();
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
     qirq_unlock(lock);
@@ -433,14 +477,18 @@ static void ListenerTask(void *arg)
         {
             break;
         }
-#ifdef USB_ENABLE
-        if (board_accel_hz() != imu_rate)
-            board_accel_rate(imu_rate);
-        uint32_t awake = perf_active() ? perf_now() : 0;
+        /* Freeze both positions before rearming the radio. New ISR entries wait for the next pass. */
+        lock = qirq_lock();
+        unsigned head = pListenerInfo->rxPcktBuf.head;
         capture_t *capture = pending;
+        qirq_unlock(lock);
         if (capture)
-            read_pending_cir(capture, awake);
-#endif
+            read_pending_cir(capture, capture->obs ? perf_now() : 0);
+        if (ready_head != head)
+        {
+            ready_head = head;
+            (void)qsignal_raise(reportTask.signal, LISTENER_DATA);
+        }
 
         /* ---- 동기 마스터: 수신 유무와 무관하게 주기적 송신 ---- */
         if (g_sync_master)
@@ -452,77 +500,22 @@ static void ListenerTask(void *arg)
             }
         }
 
-        if (wr != QERR_SUCCESS)
+        /* CLI TSYNC (구방식, 호환용) */
+        if (g_tsync_req)
         {
-#ifdef USB_ENABLE
-            perf_poll();
-#endif
-            continue;               /* 타임아웃 — 처리할 패킷 없음 */
+            g_tsync_req = false;
+
+            uint32_t sys_ts = dwt_readsystimestamphi32();
+            uint32_t id_lo  = *(volatile uint32_t *)0x10000060;
+            uint32_t id_hi  = *(volatile uint32_t *)0x10000064;
+
+            char tsync_str[80];
+            int  len = sprintf(tsync_str, "TSYNC: 0x%08lX ID: %08lX%08lX\r\n",
+                               sys_ts, id_hi, id_lo);
+            port_tx_msg((uint8_t *)tsync_str, len);
         }
 
-        lock = qirq_lock();
-        head = pListenerInfo->rxPcktBuf.head;
-        tail = pListenerInfo->rxPcktBuf.tail;
-        qirq_unlock(lock);
-
-        if (CIRC_CNT(head, tail, size) > 0)
-        {
-            rx_listener_pckt_t *pRx_listener_Pckt = &pListenerInfo->rxPcktBuf.buf[tail];
-            perf_sample_t *obs = perf_rx_get(tail);
-            if (obs && obs->r.seq == UINT32_MAX)
-                obs = NULL; /* Sync */
-            if (obs && obs->r.task == UINT32_MAX)
-                obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
-
-            report_rx(pRx_listener_Pckt, obs);
-            report_pending_cir(pRx_listener_Pckt, obs);
-
-#ifdef USB_ENABLE
-            if (g_sync_master)
-            {
-                finish_tag_relay(pRx_listener_Pckt);
-            }
-#endif
-#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
-            report_anchor_accel(pRx_listener_Pckt, obs);
-#endif
-            /* CLI TSYNC (구방식, 호환용) */
-            if (g_tsync_req)
-            {
-                g_tsync_req = false;
-
-                uint32_t sys_ts = dwt_readsystimestamphi32();
-                uint32_t id_lo  = *(volatile uint32_t *)0x10000060;
-                uint32_t id_hi  = *(volatile uint32_t *)0x10000064;
-
-                char tsync_str[80];
-                int  len = sprintf(tsync_str, "TSYNC: 0x%08lX ID: %08lX%08lX\r\n",
-                                   sys_ts, id_hi, id_lo);
-                port_tx_msg((uint8_t *)tsync_str, len);
-            }
-
-            if (obs)
-            {
-                obs->reports_finished = true;
-                perf_finish(obs);
-            }
-            lock = qirq_lock();
-            tail = (tail + 1) & (size - 1);
-            pListenerInfo->rxPcktBuf.tail = tail;
-            qirq_unlock(lock);
-
-            NotifyFlushTask();
-        }
-
-#ifdef USB_ENABLE
-        perf_poll();
-#endif
-        qthread_yield();
-    };
-
-#if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
-    board_accel_stop();
-#endif
+    }
     g_sync_master = false;
     listenerTask.Exit = 2;
     while (listenerTask.Exit == 2)
@@ -536,10 +529,8 @@ void listener_task_notify(void)
 {
     if (listenerTask.thread)
     {
-        if (qsignal_raise(listenerTask.signal, LISTENER_DATA) != QERR_SUCCESS)
-        {
-            error_handler(1, _ERR_Signal_Bad);
-        }
+        /* A queued wakeup also covers this packet. */
+        (void)qsignal_raise(listenerTask.signal, LISTENER_DATA);
     }
 }
 
@@ -553,6 +544,16 @@ bool listener_task_started(void)
  */
 static void listener_setup_tasks(void)
 {
+    ready_head = getListenerInfoPtr()->rxPcktBuf.tail;
+    reportTask.Exit = listenerTask.Exit = 0;
+    reportTask.signal = qsignal_init();
+    reportTask.task_stack = qmalloc(LISTENER_TASK_STACK_SIZE_BYTES);
+    if (!reportTask.signal || !reportTask.task_stack)
+        error_handler(1, _ERR_Create_Task_Bad);
+    reportTask.thread = qthread_create(ReportTask, NULL, "Reports", reportTask.task_stack,
+                                      LISTENER_TASK_STACK_SIZE_BYTES, QTHREAD_PRIORITY_ABOVE_NORMAL);
+    if (!reportTask.thread)
+        error_handler(1, _ERR_Create_Task_Bad);
     listenerTask.signal = qsignal_init();
     if (!listenerTask.signal)
     {
@@ -580,6 +581,13 @@ void listener_terminate(void)
     qirq_unlock(lock);
 #endif
 
+    listenerTask.Exit = reportTask.Exit = 1;
+    (void)qsignal_raise(listenerTask.signal, STOP_TASK);
+    (void)qsignal_raise(reportTask.signal, STOP_TASK);
+    while (listenerTask.Exit != 2 || reportTask.Exit != 2)
+        qtime_msleep(1);
+    g_listener_active = false;
+    terminate_task(&reportTask);
     enum qerr r = qplatform_deinit();
     if (r != QERR_SUCCESS)
     {
