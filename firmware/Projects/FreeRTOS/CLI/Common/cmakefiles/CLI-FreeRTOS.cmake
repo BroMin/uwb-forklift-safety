@@ -84,6 +84,30 @@ set(CONFIG_QLOG_LEVEL 3)
 # Include external libraries
 include(${COMMON_PATH}/uwbstack.cmake)
 include(${COMMON_PATH}/dwt_uwbdriver.cmake)
+# Generate a build-only copy. The driver header fixes the CIR transfer size at 16.
+# At 32 samples the SPI transaction is still <= 195 bytes including dummy and header.
+if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
+  set(dw_source "${UWB_DRIVER_SOURCE_PATH}/dw3000/dw3000_device.c")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${dw_source}")
+  file(READ "${dw_source}" dw_text)
+  string(REPLACE "CHUNK_CIR_NB_SAMP" "32U" dw_fast "${dw_text}")
+  string(FIND "${dw_fast}" "static int ull_readdiagnostics_acc(" diag_start)
+  if(diag_start LESS 0 OR dw_text STREQUAL dw_fast)
+    message(FATAL_ERROR "Unexpected DW3000 driver. Check CIR and diagnostic registers.")
+  endif()
+  string(SUBSTRING "${dw_fast}" 0 ${diag_start} prefix)
+  string(SUBSTRING "${dw_fast}" ${diag_start} -1 diag)
+  # Only the STS paths use the second bank. Preserve full diagnostics for other APIs.
+  string(REPLACE "ull_readfromdevice(dw, STS_DIAG_4_ID, 0U, (uint16_t)offset_0xd, &temp[offset_0xd]);"
+                 "if (acc_idx != DWT_ACC_IDX_IP_M) { ull_readfromdevice(dw, STS_DIAG_4_ID, 0U, (uint16_t)offset_0xd, &temp[offset_0xd]); }"
+                 diag_fast "${diag}")
+  if(diag_fast STREQUAL diag)
+    message(FATAL_ERROR "Unexpected Ipatov diagnostics layout.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c" "${prefix}${diag_fast}")
+  set_source_files_properties("${dw_source}" PROPERTIES HEADER_FILE_ONLY TRUE)
+  target_sources(uwbdriver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c")
+endif()
 
 # Include internal libraries
 add_subdirectory(ProjectDefinition)
