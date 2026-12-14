@@ -349,7 +349,9 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(comparison["comparison"], [(100.0, 2.0, 3.0, 4.0, -75.0)])
         self.assertEqual(live["cir"][config.master]["blink_seq"], 0x7F)
         self.assertEqual(live["latest_imu"]["xyz_mg"], [-100, 4, 1000])
-        self.assertEqual(port.commands, [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"CIR 0\r"])
+        self.assertEqual(port.commands[:4], [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"IMURATE 400\r"])
+        self.assertRegex(port.commands[4], rb"^SCHED [1-9]\d{0,4} 20 400 2:2000\r$")
+        self.assertEqual(port.commands[5:], [b"CIR 0\r"])
 
     def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
         cfg = parse_run_config(DEFAULT_RUN_CONFIG)
