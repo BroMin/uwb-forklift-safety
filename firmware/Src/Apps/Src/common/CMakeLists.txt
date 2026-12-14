@@ -9,6 +9,7 @@ add_library(
   usb_uart/usb_uart_tx.c
   usb_uart/usb_uart_rx.c
   app/common/app.c
+  app/common/perf.c
   task/task_signal.c
 )
 
@@ -65,6 +66,7 @@ target_link_options(
   -Wl,--undefined=known_app_fira
   -Wl,--undefined=known_app_listener
   -Wl,--undefined=known_app_simpletx
+  -Wl,--wrap=dwt_isr
   -Wl,--undefined=known_commands_app_start
   -Wl,--undefined=known_commands_anytime_all
   -Wl,--undefined=known_commands_dw3xxx

@@ -1004,6 +1004,17 @@ static const char *bandwidth_test_command(char *text, bool uart)
     return success ? CMD_FN_RET_OK : CMD_FN_RET_KO;
 }
 
+REG_FN(f_perf)
+{
+    unsigned enabled;
+    char extra;
+    if (sscanf(text, "%*s %1u %c", &enabled, &extra) != 1 || enabled > 1)
+        return CMD_FN_RET_KO;
+    bool active = perf_enable(enabled != 0);
+    diag_printf("PERF: %u PM1\r\n", (unsigned)active);
+    return active == (enabled != 0) ? CMD_FN_RET_OK : CMD_FN_RET_KO;
+}
+
 REG_FN(f_usb_test)
 {
     return bandwidth_test_command(text, false);
@@ -1039,6 +1050,9 @@ const struct command_s known_commands_anytime_all[] __attribute__((section(".kno
     {"STAT", mANY, f_stat, COMMENT_STAT},
     {"TSYNC", mANY, f_tsync, COMMENT_TSYNC},
     {"HELLO", mANY, f_hello, COMMENT_HELLO},
+#ifdef USB_ENABLE
+    {"PERF", mANY, f_perf, "J20 timing reports: PERF <0/1>"},
+#endif
 };
 
 const struct command_s known_commands_service_all[] __attribute__((section(".known_commands_service"))) = {
