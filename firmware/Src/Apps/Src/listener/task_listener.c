@@ -16,6 +16,7 @@
 #include "app.h"
 #include "usb_uart_tx.h"
 #include "listener.h"
+#include "task_listener.h"
 #include "listener_cir.h"
 #include "driver_app_config.h"
 #include "task_signal.h"
@@ -47,7 +48,6 @@ static task_signal_t listenerTask;
 #define CIR_SAMPLE_BYTES 6
 #define CIR_MAX_SAMPLES DWT_CIR_LEN_IP_PRF64
 #define CIR_HEADER_BYTES 16
-#define TAG_RELAY_TIMEOUT_MS 24000U
 
 /* The radio owns one pending capture. USB may still be draining its predecessor. */
 typedef struct {
@@ -239,144 +239,90 @@ static void report_pending_cir(const rx_listener_pckt_t *p, perf_sample_t *obs)
 volatile bool g_tsync_req       = false;
 volatile bool g_listener_active = false;
 
-/* ------------------------------------------------------------------
- * 동기 마스터
- *
- * 앵커 4대 중 1대가 시각 기준 역할을 겸한다. CLI 'SYNCM 1' 로 켠다.
- *
- * 별도 스레드를 만들지 않고 ListenerTask 안에서 처리한다.
- *  - 이 태스크에서 SPI 를 쓰는 것은 기존 TSYNC 블록으로 이미 검증됨
- *  - qsignal_wait 에 타임아웃을 주어 수신이 없어도 주기적으로 깨어남
- *
- * 송신 간격은 규칙적일 필요가 없다. 실제 송신 시각을 그대로 보고하므로
- * 호스트는 들어온 타임스탬프를 쓰면 된다.
- * ------------------------------------------------------------------ */
-
+/* RX1 broadcasts a complete schedule every period. Updates take effect on the next Sync. */
 volatile bool g_sync_master = false;
+static schedule_t schedule = {0xa9, 1, 1, 20, 400, {{2, 2000}}};
+static unsigned slot_count = 1;
 
-#ifdef USB_ENABLE
-static tag_period_t tag_relay;
-static uint32_t tag_relay_session;
-static uint32_t tag_relay_started_tick;
-
-bool listener_set_tag_period(const tag_period_t *period)
+void listener_schedule(const schedule_t *s, unsigned count)
 {
-    const uint32_t session = usb_report_session();
-    unsigned int lock = qirq_lock();
-    const bool accepted = session && g_sync_master;
-    if (accepted)
-    {
-        tag_relay = *period;
-        tag_relay_session = session;
-        tag_relay_started_tick = (uint32_t)qtime_get_uptime_ticks();
-    }
+    unsigned lock = qirq_lock();
+    schedule = *s;
+    slot_count = count;
+    g_sync_master = true;
     qirq_unlock(lock);
-    return accepted;
+    listener_task_notify();
 }
 
-static void finish_tag_relay(const rx_listener_pckt_t *packet)
+#define TICKS_MS 249600U
+static uint32_t sync_wait_ms(void)
 {
-    tag_period_t reply;
-    if (packet->rxDataLen < 23 + TAG_PERIOD_BYTES || !is_tag_blink(packet) ||
-        !tag_period_read(packet->msg.data + packet->rxDataLen - 2 - TAG_PERIOD_BYTES, &reply))
+    static uint32_t id, target;
+    static bool armed;
+    static uint8_t frame[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff, 1, 0};
+    if (!g_sync_master)
     {
-        return;
+        armed = false;
+        return 20;
     }
-    unsigned int lock = qirq_lock();
-    if (tag_relay.request_id == reply.request_id && tag_relay.period_ms == reply.period_ms)
+    unsigned lock = qirq_lock();
+    uint32_t now = dwt_readsystimestamphi32();
+    if (!armed)
     {
-        tag_relay.request_id = 0;
+        target = now + TICKS_MS;
+        armed = true;
     }
-    qirq_unlock(lock);
-}
-#endif
-
-/* qsignal_wait 타임아웃(ms). 수신이 전혀 없을 때의 동기 주기가 된다. */
-#define SYNC_WAIT_MS   20
-/* 수신이 활발할 때: 몇 패킷마다 동기를 보낼지 */
-#define SYNC_EVERY_N   10
-/* TXFRS 대기 가드 — 무한 루프로 보드가 굳는 것을 방지 */
-#define SYNC_TX_GUARD  200000
-
-#define SYNC_HEADER_LEN 9U
-#define SYNC_FCS_LEN 2U
-#define SYNC_FRAME_LEN (SYNC_HEADER_LEN + SYNC_ID_BYTES + SYNC_FCS_LEN)
-static uint8_t sync_frame[SYNC_FRAME_LEN + TAG_PERIOD_BYTES] = {
-    0x41, 0x88, 0x00,        /* 0-2  FC, FC, SeqNum        */
-    0x26, 0x00,              /* 3-4  PAN ID                */
-    0xFF, 0xFF,              /* 5-6  Broadcast             */
-    0x01, 0x00,              /* 7-8  Source MAC = 0x0001   */
-    /* 9부터 Sync ID와 선택적 주기 요청을 기록한다. FCS는 칩이 붙인다. */
-};
-
-/**
- * @brief 동기 프레임 1회 송신 후 실제 송신 시각을 UART 로 보고한다.
- *
- * 마스터는 라즈베리파이에 USB 로 직접 연결되어 있으므로 송신 시각을
- * UWB 페이로드에 실을 필요가 없다.
- */
-static void sync_tx_once(void)
-{
-    static uint32_t id = 0;
-    uint8_t  ts[5] = {0};
-    uint32_t guard = SYNC_TX_GUARD;
-    bool     ok;
-    uint16_t length = SYNC_FRAME_LEN;
-
-    unsigned int lock = qirq_lock();
-
-#ifdef USB_ENABLE
-    if (pending)
+    int32_t remaining = (int32_t)(target - now);
+    if (remaining > (int32_t)(TICKS_MS * 3 / 2))
     {
         qirq_unlock(lock);
-        return;
+        return MAX(1, remaining / (int32_t)TICKS_MS - 1);
     }
-    if (tag_relay.request_id)
+    if (pending || qplatform_uwb_interrupt_disable() != QERR_SUCCESS)
     {
-        /* Subtract tick counts directly. The SDK's 32-bit microsecond conversion wraps early. */
-        const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - tag_relay_started_tick;
-        if (tag_relay_session == usb_report_session() && elapsed_ticks < pdMS_TO_TICKS(TAG_RELAY_TIMEOUT_MS))
-        {
-            tag_period_write(sync_frame + SYNC_FRAME_LEN - SYNC_FCS_LEN, &tag_relay);
-            length += TAG_PERIOD_BYTES;
-        }
-        else
-        {
-            tag_relay.request_id = 0;
-        }
+        qirq_unlock(lock);
+        return 1;
     }
-#endif
-    dwt_forcetrxoff();
-    sync_frame[2] = (uint8_t)id;
-    sync_id_write(sync_frame + SYNC_HEADER_LEN, id);
-    dwt_writetxdata(length - SYNC_FCS_LEN, sync_frame, 0);
-    dwt_writetxfctrl(length, 0, 0);
-    dwt_starttx(DWT_START_TX_IMMEDIATE);
-
-    while (!(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) && --guard)
-    {
-        /* busy wait */
-    }
-    ok = (guard != 0);
-
-    if (ok)
-    {
-        dwt_readtxtimestamp(ts);          /* ts[0] = LSB */
-    }
-    dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
-    dwt_rxenable(DWT_START_RX_IMMEDIATE); /* 수신 복귀 */
-
+    unsigned length = 25 + 4*slot_count;
+    memcpy(frame+15, &schedule, length-17);
+    uint32_t period = TICKS_MS * schedule.period_ms;
     qirq_unlock(lock);
 
-    if (ok)
+    /* Do not transmit immediately if the slot is already late. */
+    if (remaining > (int32_t)(TICKS_MS/8))
     {
+        dwt_forcetrxoff();
+        frame[2] = (uint8_t)id;
+        sync_id_write(frame+9, id);
+        dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+        dwt_writetxdata(length-2, frame, 0);
+        dwt_writetxfctrl(length, 0, 0);
+        dwt_setdelayedtrxtime(target);
+        bool ok = dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
+        while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
+            if ((int32_t)(dwt_readsystimestamphi32() - target) > (int32_t)TICKS_MS)
+                ok = false;
         uint8_t report[9];
-        memcpy(report, &id, 4);
-        memcpy(report+4, ts, 5);
-        queue_wire(WIRE_TX, report, sizeof(report), NULL);
+        if (ok)
+        {
+            memcpy(report, &id, 4);
+            dwt_readtxtimestamp(report+4);
+        }
+        else
+            dwt_forcetrxoff();
+        dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+        dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        qplatform_uwb_interrupt_enable();
+        if (ok)
+            queue_wire(WIRE_TX, report, sizeof(report), NULL);
     }
-
-    id++;
+    else
+        qplatform_uwb_interrupt_enable();
+    ++id;
+    target += period;
+    if (remaining < -(int32_t)period)
+        target = now + period;
+    return 1;
 }
 
 extern const struct command_s known_subcommands_listener;
@@ -428,8 +374,6 @@ static void ReportTask(void *arg)
             if (obs && obs->r.task == UINT32_MAX)
                 obs->r.task = perf_now() - obs->r.start;
             report_rx(p, obs);
-            if (g_sync_master)
-                finish_tag_relay(p);
             report_anchor_accel(p, obs);
             report_pending_cir(p, obs);
             if (obs)
@@ -460,7 +404,6 @@ static void ListenerTask(void *arg)
     int signal_value;
     unsigned int lock;
     enum qerr wr;
-    uint32_t rx_since_sync = 0;
 
     while (!(pListenerInfo = getListenerInfoPtr()))
     {
@@ -474,7 +417,7 @@ static void ListenerTask(void *arg)
     while (listenerTask.Exit == 0)
     {
         /* 타임아웃을 두어 수신이 없어도 주기적으로 깨어난다. */
-        wr = qsignal_wait(listenerTask.signal, &signal_value, SYNC_WAIT_MS);
+        wr = qsignal_wait(listenerTask.signal, &signal_value, sync_wait_ms());
         if (wr == QERR_SUCCESS && signal_value == STOP_TASK)
         {
             break;
@@ -490,16 +433,6 @@ static void ListenerTask(void *arg)
         {
             ready_head = head;
             (void)qsignal_raise(reportTask.signal, LISTENER_DATA);
-        }
-
-        /* ---- 동기 마스터: 수신 유무와 무관하게 주기적 송신 ---- */
-        if (g_sync_master)
-        {
-            if (wr != QERR_SUCCESS || ++rx_since_sync >= SYNC_EVERY_N)
-            {
-                rx_since_sync = 0;
-                sync_tx_once();
-            }
         }
 
         /* CLI TSYNC (구방식, 호환용) */
@@ -578,9 +511,6 @@ void listener_terminate(void)
 #ifdef USB_ENABLE
     listener_set_cir(false);
     perf_enable(false);
-    unsigned int lock = qirq_lock();
-    tag_relay.request_id = 0;
-    qirq_unlock(lock);
 #endif
 
     listenerTask.Exit = reportTask.Exit = 1;

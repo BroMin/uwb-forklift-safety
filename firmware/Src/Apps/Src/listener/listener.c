@@ -42,6 +42,7 @@ static int listener_mode = 0;
 static void rxtx_listener_configure(dwt_config_t *pdwCfg, uint16_t frameFilter)
 {
     /* Configure the Physical Channel parameters (PLEN, PRF, etc). */
+    pdwCfg->phrMode = DWT_PHRMODE_STD;
     if (dwt_configure(pdwCfg))
     {
         error_handler(1, _ERR_INIT);

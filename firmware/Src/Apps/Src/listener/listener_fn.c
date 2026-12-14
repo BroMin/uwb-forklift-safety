@@ -81,18 +81,38 @@ REG_FN(f_cirwin)
     return CMD_FN_RET_OK;
 }
 
-REG_FN(f_tagperiod)
+REG_FN(f_schedule)
 {
-    unsigned long request_id;
-    unsigned period_ms;
-    char extra;
-    if (sscanf(text, "%*s %8lx %5u %c", &request_id, &period_ms, &extra) != 2 ||
-        request_id == 0 || period_ms == 0 || period_ms > TAG_PERIOD_MAX_MS)
-    {
+    schedule_t s = {.marker = 0xa9, .format = 1};
+    unsigned revision, period, rate, count = 0;
+    int used = 0;
+    if (sscanf(text, "%*s %5u %4u %3u%n", &revision, &period, &rate, &used) != 3 ||
+        !used || revision > UINT16_MAX || period > 1000 || rate > 400)
         return CMD_FN_RET_KO;
+    s.revision = revision;
+    s.period_ms = period;
+    s.hz = rate;
+    const char *p = text + used;
+    while (*p)
+    {
+        if (!strchr(" \t\r\n", *p))
+            return CMD_FN_RET_KO;
+        p += strspn(p, " \t\r\n");
+        if (!*p)
+            break;
+        unsigned mac, delay;
+        used = 0;
+        if (count == MAX_SLOTS || sscanf(p, "%5u:%5u%n", &mac, &delay, &used) != 2 ||
+            !used || mac > UINT16_MAX || delay > UINT16_MAX)
+            return CMD_FN_RET_KO;
+        s.slots[count++] = (slot_t){mac, delay};
+        p += used;
     }
-    const tag_period_t period = {(uint32_t)request_id, (uint16_t)period_ms};
-    return listener_set_tag_period(&period) ? CMD_FN_RET_OK : CMD_FN_RET_KO;
+    if (!valid_schedule(&s, count))
+        return CMD_FN_RET_KO;
+    listener_schedule(&s, count);
+    diag_printf("SCHED: %u\r\n", revision);
+    return CMD_FN_RET_OK;
 }
 #endif
 
@@ -175,6 +195,6 @@ const struct command_s known_subcommands_listener[] __attribute__((section(".kno
     {"IMURATE", mAPP, f_imurate, "Set accelerometer ODR in Hz (0 off)"},
     {"CIR", mAPP, f_cir, COMMENT_CIR},
     {"CIRWIN", mAPP, f_cirwin, "Read/set CIR window: CIRWIN <before> <from first path>"},
-    {"TAGPERIOD", mAPP, f_tagperiod, "Relay a tag period in Sync: TAGPERIOD <hex request ID> <ms>"},
+    {"SCHED", mAPP, f_schedule, "SCHED revision period_ms hz mac:delay_us ..."},
 #endif
 };
