@@ -13,6 +13,7 @@ RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "save_logs": True,
     "analyze_performance": True,
+    "performance_monitor": False,
     "device_group": "PI4",
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
@@ -50,6 +51,7 @@ class RunConfig:
     save_logs: bool = True
     stages: dict[str, str] = field(default_factory=dict)
     analyze_performance: bool = True
+    performance_monitor: bool = False
 
 
 def finite_number(value):
@@ -103,6 +105,9 @@ def parse_run_config(config: dict) -> RunConfig:
     analyze_performance = config.get("analyze_performance", True)
     if type(analyze_performance) is not bool:
         raise ValueError("analyze_performance에는 true 또는 false를 지정하세요.")
+    performance_monitor = config.get("performance_monitor", False)
+    if type(performance_monitor) is not bool:
+        raise ValueError("performance_monitor에는 true 또는 false를 지정하세요.")
     stages = config.get("stages", {})
     if not isinstance(stages, dict) or any(not isinstance(name, str) or not isinstance(path, str)
                                           for name, path in stages.items()):
@@ -132,4 +137,4 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages.copy(), analyze_performance)
+                     stages.copy(), analyze_performance, performance_monitor)
