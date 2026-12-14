@@ -79,7 +79,9 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         if metrics is not None:
             metrics.blink(name, frame[2])
         primary = name == tracker.master
-        if primary and controls is not None and (period := parse_tag_period(frame)) is not None:
+        if primary and controls is not None and (batch := wire.blink_batch(frame)):
+            controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
+        elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
             controls.observe_tag_period(*period)
         sensors.record_signal(name, frame[2], rsl, fsl)
         has_imu = sensors.record_accel(name, ts, frame, primary=primary)
@@ -121,6 +123,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
         with MonitorCommand(name, send, metrics) as ack, cir_output(connection, monitor=monitor), board as channel:
             if channel is not None:
                 channel.send(b'CIRWIN\r')
+                controls.start_anchor(name, channel)
             status = None
             if logger is not None or metrics is not None:
                 status = collect_device_status(connection, name, logger, metrics=metrics, monitor=monitor,
@@ -163,7 +166,7 @@ def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl
         with open_serial_port(serial, port, timeout=0.2, write_timeout=1) as connection:
             with controls.connect('TAG', lambda command: request_status(connection, command)) as channel:
                 with MonitorCommand('TAG', channel.send, metrics) as ack:
-                    channel.send(b'TAGCFG\r')
+                    channel.send(b'TAGID\r' if controls.schedule else b'TAGCFG\r')
                     if metrics is not None:
                         status = collect_device_status(connection, 'TAG', None, send=channel.send, metrics=metrics)
                     for line in serial_report_lines(connection, stop, metrics=metrics, role='TAG', ack=ack):
@@ -253,7 +256,7 @@ class RealtimeSession:
         self.modes = modes or {}
         self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs or config.performance_monitor else {}
         self.logger  = None
-        self.controls = DeviceControl(config.master)
+        self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls)
         self.stop    = threading.Event()
