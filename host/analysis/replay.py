@@ -23,7 +23,7 @@ from host.stages.loading import load_stage
 RAW_PREFIX_RE = re.compile(r'^(?:\[[^\]]+\]\s+)?\[(RX[1-4])\]\s+')
 
 
-def replay(path, delta, tag_k, slaves, estimate_xy):
+def replay(path, delta, tag_k, slaves, estimate_xy, *, tag_mac=2):
     """측위 CSV의 좌표를 다시 계산해 산포를 출력하고 전체 좌표 배열 [m]을 반환한다.
 
     입력
@@ -44,6 +44,8 @@ def replay(path, delta, tag_k, slaves, estimate_xy):
 
         #[2]: 앵커별 거리 복원과 좌표 계산
         for row in rows:
+            if int(row.get("tag_mac") or 2) != tag_mac:
+                continue
             try:
                 d1 = float(row[distance_column])
                 dt_counts = [float(row[column]) for column in dt_columns]
@@ -58,7 +60,7 @@ def replay(path, delta, tag_k, slaves, estimate_xy):
     return _summarize(positions, delta, tag_k)
 
 
-def replay_raw(path, delta, tag_k, config, estimate_xy, *, synchronizer=None):
+def replay_raw(path, delta, tag_k, config, estimate_xy, *, synchronizer=None, tag_mac=2):
     """앵커가 받은 보고를 기록 순서대로 Tracker에 전달해 좌표 배열 [m]을 반환한다.
 
     입력
@@ -73,7 +75,7 @@ def replay_raw(path, delta, tag_k, config, estimate_xy, *, synchronizer=None):
     positions = []
     for anchor, line in position_reports(Path(path)):
         process_position_report(anchor, line, tracker)
-        positions.extend(fix[2:4] for fix in tracker.drain())
+        positions.extend(fix[2:4] for mac, fix, _ in tracker.drain_tagged() if mac == tag_mac)
 
     #[2]: 좌표가 없는 로그는 수신한 보고 건수 표시
     if not positions:
@@ -115,6 +117,7 @@ def main():
     """입력 파일과 선택한 보정값으로 저장된 좌표를 다시 계산한다."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path, help='BINLOG, 측위 CSV 또는 앵커별 원시 수신 TXT')
+    parser.add_argument('--tag-mac', type=int, default=2, help='재계산할 태그 MAC (기본 2)')
     parser.add_argument('--k', type=float, help='태그 왕복 측정량 보정값 [m] (기본 기록 설정)')
     parser.add_argument('--delta', type=float, help='슬레이브 거리차 보정값 [m] (기본 기록 설정)')
     parser.add_argument('--stage-config', type=Path, help='동기화·측위 모듈만 가져올 비교용 run.config')
@@ -137,9 +140,9 @@ def main():
 
         #[2]: 파일 형식에 맞춰 좌표 재계산
         if suffix == '.csv':
-            replay(path, delta, tag_k, config.slaves, estimate_xy)
+            replay(path, delta, tag_k, config.slaves, estimate_xy, tag_mac=args.tag_mac)
         else:
-            replay_raw(path, delta, tag_k, config, estimate_xy, synchronizer=load_stage(settings, 'synchronization'))
+            replay_raw(path, delta, tag_k, config, estimate_xy, tag_mac=args.tag_mac, synchronizer=load_stage(settings, 'synchronization'))
     except (OSError, csv.Error, ValueError, np.linalg.LinAlgError) as error:
         parser.exit(1, f'좌표 재계산 실패 ({path}): {error}\n')
 

@@ -7,8 +7,10 @@ from collections import defaultdict, deque
 import numpy as np
 
 from ..common.constants import (
-    CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, U,
+    CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, TAG_MAC, U,
 )
+from ..common.schedule import MAX_SLOTS
+from ..common.telemetry import blink_batch
 from ..common.positioning import latest_sync_offset, tof_cnt
 from ..common.protocol import frame_sync_id, read_timestamp, sync_key, timestamp_near, unwrapper
 from ..stages.defaults import WindowSynchronizer
@@ -42,6 +44,8 @@ class Tracker:
             compare_prediction (bool) — 직전 Sync 오프셋으로 비교용 거리도 계산할지 여부
         """
         #[1]: 앵커 배치와 거리 보정값
+        self.config = config
+        self.by_mac = {TAG_MAC: self}
         self.master = config.master
         self.slaves = config.slaves
         self.roles  = (self.master, *self.slaves)
@@ -104,8 +108,9 @@ class Tracker:
             for name in self.slaves:
                 if self.psync[name]:
                     self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
-            if self.tsync:
-                self.tsync = self._update_sync_model(self.tsync, self.tmodel)
+            for tag in self.by_mac.values():
+                if tag.tsync:
+                    tag.tsync = tag._update_sync_model(tag.tsync, tag.tmodel)
 
     def _update_sync_model(self, pending, model):
         """TXTS와 수신 보고를 설정된 동기화 모듈에 전달한다."""
@@ -140,45 +145,62 @@ class Tracker:
                 self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
                 return
 
-            #[2]: 앵커별 Blink 번호 확장과 수신 시각 저장
-            self.stat['tag'] += 1
-            prev_seq = self.pseq[name]
-            if prev_seq is not None:
-                if seq < prev_seq - SEQ_WRAP // 2:
-                    self.gc[name] += SEQ_WRAP
-                elif seq > prev_seq + SEQ_WRAP // 2:
-                    self.gc[name] -= SEQ_WRAP
-            self.pseq[name] = seq
-            blink = self.gc[name] + seq
-
-            if len(self.order[name]) == self.order[name].maxlen:
-                self.tag[name].pop(self.order[name][0], None)
-                if self.arrivals is not None:
-                    self.arrivals[name].pop(self.order[name][0], None)
-            self.tag[name][blink] = (rx_time, rsl)
-            self.order[name].append(blink)
-            if self.arrivals is not None and received_ns is not None:
-                self.arrivals[name].setdefault(blink, received_ns)
-
-            #[3]: 마스터 기준 Blink 번호 정렬
-            if name == self.master:
-                master_blink = blink
-                self._on_report(blink, lstn)
-            else:
-                if self.metrics is not None:
-                    match_started = time.monotonic_ns()
-                if self.shift[name] is None and not self._align(name, blink):
+            if len(lstn) < 23 or not TAG_MAC <= mac < 65535:
+                return
+            if mac != TAG_MAC and (not blink_batch(lstn) or frame_sync_id(lstn) is None):
+                return
+            if mac not in self.by_mac:
+                if len(self.by_mac) >= MAX_SLOTS + 1:
                     return
-                master_blink = blink - self.shift[name]
+                tag = Tracker(self.tag_k, self.delta, self.config, self.estimate_xy,
+                              synchronizer=self.synchronizer, performance=self.performance,
+                              compare_prediction=self.compare_prediction)
+                tag.tx, tag.model = self.tx, self.model
+                tag.metrics = self.metrics
+                self.by_mac[mac] = tag
+            self.by_mac[mac]._on_blink(name, rx_time, seq, lstn, rsl, received_ns)
 
-            #[4]: 같은 Blink를 받은 앵커 기록과 좌표 계산
-            self.ready[master_blink].add(name)
-            if self.metrics is not None and name != self.master:
-                self.metrics.elapsed('match_us', match_started, name, seq)
-            self._maybe_fix(master_blink)
-            if len(self.ready) > 6000:
-                for old_blink in sorted(self.ready)[:3000]:
-                    self.ready.pop(old_blink, None)
+    def _on_blink(self, name, rx_time, seq, lstn, rsl, received_ns):
+        """앵커 시계는 공유하고 태그별로 번호 순환, t1과 t4, 측위 대기를 관리한다."""
+        #[2]: 앵커별 Blink 번호 확장과 수신 시각 저장
+        self.stat['tag'] += 1
+        prev_seq = self.pseq[name]
+        if prev_seq is not None:
+            if seq < prev_seq - SEQ_WRAP // 2:
+                self.gc[name] += SEQ_WRAP
+            elif seq > prev_seq + SEQ_WRAP // 2:
+                self.gc[name] -= SEQ_WRAP
+        self.pseq[name] = seq
+        blink = self.gc[name] + seq
+
+        if len(self.order[name]) == self.order[name].maxlen:
+            self.tag[name].pop(self.order[name][0], None)
+            if self.arrivals is not None:
+                self.arrivals[name].pop(self.order[name][0], None)
+        self.tag[name][blink] = (rx_time, rsl)
+        self.order[name].append(blink)
+        if self.arrivals is not None and received_ns is not None:
+            self.arrivals[name].setdefault(blink, received_ns)
+
+        #[3]: 마스터 기준 Blink 번호 정렬
+        if name == self.master:
+            master_blink = blink
+            self._on_report(blink, lstn)
+        else:
+            if self.metrics is not None:
+                match_started = time.monotonic_ns()
+            if self.shift[name] is None and not self._align(name, blink):
+                return
+            master_blink = blink - self.shift[name]
+
+        #[4]: 같은 Blink를 받은 앵커 기록과 좌표 계산
+        self.ready[master_blink].add(name)
+        if self.metrics is not None and name != self.master:
+            self.metrics.elapsed('match_us', match_started, name, seq)
+        self._maybe_fix(master_blink)
+        if len(self.ready) > 6000:
+            for old_blink in sorted(self.ready)[:3000]:
+                self.ready.pop(old_blink, None)
 
     def _maybe_fix(self, g):
         """
@@ -401,3 +423,12 @@ class Tracker:
         with self.lock:
             out, self.fixes = self.fixes, []
         return out if with_comparison else [fix for fix, _ in out]
+
+    def drain_tagged(self):
+        """모든 태그의 결과를 (MAC, fix, 비교 거리) 형태로 발생 시각 순서에 맞춰 꺼낸다."""
+        with self.lock:
+            out = []
+            for mac, tag in self.by_mac.items():
+                out.extend((mac, fix, comparison) for fix, comparison in tag.fixes)
+                tag.fixes = []
+        return sorted(out, key=lambda row: row[1][0])

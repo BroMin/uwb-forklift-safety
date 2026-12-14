@@ -203,10 +203,10 @@ class PerformanceMonitor:
                     if row[key] != NA and not (row['queue_fail'] and key in ('queued_us', 'done_us')):
                         self.window[role, key].append(row[key])
 
-    def blink(self, role, seq):
+    def blink(self, role, seq, mac=2):
         """8비트 Blink 번호 기반의 관측 누락 추정치. 송신기가 초기화되면 정확하지 않다."""
         with self.lock:
-            previous = self.last_seq.get(role)
+            previous = self.last_seq.get((role, mac))
             counts = self.stats[role]
             counts['blinks'] += 1
             if previous is not None:
@@ -215,7 +215,8 @@ class PerformanceMonitor:
                     counts['seq_gaps'] += step - 1
                 elif step == 0 or step >= 128:
                     counts['ambiguous_seq'] += 1
-            self.last_seq[role] = seq
+            self.last_seq[role, mac] = seq
+            counts[f"tag_{mac}_blinks"] += 1
 
     def tick(self):
         """직전 1초의 처리량과 지연을 출력하고 원본 파일을 비운다."""

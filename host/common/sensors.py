@@ -272,10 +272,10 @@ class SensorLog:
                 self.latest_accel = time.monotonic(), frame[2], axes
         return True
 
-    def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float) -> None:
+    def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float, tag_mac=TAG_MAC) -> None:
         """LSTN에 들어 있는 태그 신호 세기 [dBm]를 실시간 뷰어에 전달한다."""
         if self.on_sensor is not None:
-            self.on_sensor(dict(kind="signal", anchor=anchor, wall_s=time.time(), blink_seq=seq,
+            self.on_sensor(dict(kind="signal", anchor=anchor, tag_mac=tag_mac, wall_s=time.time(), blink_seq=seq,
                                 rsl_dbm=rsl, fsl_dbm=fsl))
 
     def record_anchor_accel(self, anchor: str, report: str) -> bool:
