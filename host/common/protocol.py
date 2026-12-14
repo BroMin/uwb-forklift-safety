@@ -4,6 +4,7 @@ from math import isfinite
 import re
 import time
 
+from . import telemetry as wire
 from .constants import I_MAC, I_SEQ, I_SSEQ, SEQ_WRAP, SYNC_ID_BYTES, SYNC_MAC, TAG_MAC, WRAP
 
 
@@ -40,7 +41,12 @@ def process_position_report(name, line, tracker, *, received_ns=None, metrics=No
         received_ns (int | None) — 호스트 수신 단조 시각 [ns]
     """
     #[1]: 마스터의 Sync 송신 시각
-    match = TXTS_RE.search(line)
+    if isinstance(line, bytes) and line[0] == wire.TX:
+        sync_id, stamp = wire.parse_tx(line)
+        if name == tracker.master:
+            tracker.on_txts(sync_key(sync_id & 255, sync_id), stamp)
+        return None
+    match = TXTS_RE.search(line) if isinstance(line, str) else None
     if match:
         seq = int(match['seq'], 16)
         sync_id = int(match['sync_id'], 16) if match['sync_id'] is not None else None
@@ -50,7 +56,7 @@ def process_position_report(name, line, tracker, *, received_ns=None, metrics=No
 
     #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
     started = time.monotonic_ns() if metrics is not None else None
-    report = parse_listener_report(line)
+    report = wire.parse_rx(line) if isinstance(line, bytes) else parse_listener_report(line)
     if report is None:
         return None
     ts, frame, rsl, _ = report

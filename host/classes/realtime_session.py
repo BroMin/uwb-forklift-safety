@@ -16,6 +16,7 @@ from .performance_monitor import MonitorCommand, PerformanceMonitor
 from .tracker import Tracker
 from .web_viewer import WebViewer, normalize_view
 from ..common.config import RunConfig
+from ..common import telemetry as wire
 from ..common.constants import I_MAC, LOG_DIR, PI_GROUPS
 from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
@@ -45,7 +46,11 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         return
     with sensors.lock:
         #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
-        is_cir = line.startswith(('CIR: ', 'CIR2: '))
+        if isinstance(line, bytes) and line[0] in (wire.CIR, wire.ACCEL):
+            if sensors.record_binary(name, line) and monitor is not None:
+                monitor.cir_report()
+            return
+        is_cir = isinstance(line, str) and line.startswith(('CIR: ', 'CIR2: '))
         if is_cir:
             if line == 'CIR: 1':
                 print(f'[{name}] CIR 수집 켜짐')
@@ -55,7 +60,7 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
                 return
 
         #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
-        if line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
+        if isinstance(line, str) and line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
             return
 
         #[3]: 원시 보고와 측위 입력의 순서를 맞춰 기록
@@ -124,7 +129,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
             timing = f'report.{name}'
             sampled = 0
             for line in serial_report_lines(connection, stop, monitor=monitor, metrics=metrics, role=name, ack=ack):
-                if channel is not None:
+                if channel is not None and isinstance(line, str):
                     channel.observe(line)
                 if performance is None:
                     handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor, controls=controls, metrics=metrics)
@@ -134,7 +139,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                         performance.checkpoint(f'first_report.{name}', started)
                         performance.checkpoint('first_report', started)
                         first_report = False
-                    if first_measurement and ('"LSTN":' in line or
+                    if first_measurement and (isinstance(line, bytes) or '"LSTN":' in line or
                                               (line.startswith(('CIR: ', 'CIR2: ')) and len(line) > 6)):
                         performance.checkpoint(f'first_measurement.{name}', started)
                         performance.checkpoint('first_measurement', started)
@@ -144,7 +149,7 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                     sampled = (sampled + 1) % 16
                     if sampled == 1:
                         performance.observe(timing, started, time.monotonic_ns())
-                if status is not None:
+                if status is not None and isinstance(line, str):
                     status(line)
     except (OSError, ValueError) as error:
         print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
@@ -162,6 +167,8 @@ def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl
                     if metrics is not None:
                         status = collect_device_status(connection, 'TAG', None, send=channel.send, metrics=metrics)
                     for line in serial_report_lines(connection, stop, metrics=metrics, role='TAG', ack=ack):
+                        if not isinstance(line, str):
+                            continue
                         channel.observe(line)
                         if metrics is not None:
                             status(line)
