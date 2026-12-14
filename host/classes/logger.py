@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 
 from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
+from ..common.binlog import SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
@@ -47,19 +48,25 @@ class Logger(SensorLog):
                 raise
             break
 
-    def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *,
+    def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *, tag_mac=None,
                    comparison: tuple[float, float, float] | None = None):
         """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
         payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
         if comparison is not None:
             payload += FIX_COMPARISON.pack(*comparison)
         with self.lock:
-            self.write_entry("fix", "", wall, payload)
+            if tag_mac is not None:
+                self.write_entry("tag_fix", "", wall, TAG_ID.pack(tag_mac) + payload)
+            else:
+                self.write_entry("fix", "", wall, payload)
 
     def record_raw(self, role: str, line: str):
         """role 앵커에서 받은 line을 순서대로 기록한다."""
         with self.lock:
-            self.write_entry("report", role, time.time(), line.encode('utf-8'))
+            if isinstance(line, bytes):
+                self.write_entry("wire", role, time.time(), line)
+            else:
+                self.write_entry("report", role, time.time(), line.encode('utf-8'))
 
     def record_view(self, wall: float, view: dict | None) -> None:
         """좌표 후속 처리로 달라진 표시 상태와 해당 좌표 시각을 저장한다."""
@@ -96,6 +103,13 @@ class Logger(SensorLog):
             payload = CIR_HEADER.pack(seq, ts) + window + iq
         else:
             payload = IMU.pack(seq, ts, *row["xyz_mg"])
+        if kind == 'cir' and row.get('tag_mac', 2) != 2:
+            kind = 'tag_cir'
+            payload = TAG_ID.pack(row['tag_mac']) + payload
+        elif 'sample_seq' in row:
+            kind = 'tag_imu' if kind == 'imu' else 'timed_anchor_imu'
+            payload = SAMPLE_INFO.pack(row.get('tag_mac', 0), row['sample_seq'], row['sample_us'],
+                                       row['sample_hz'], row['dropped']) + payload
         self.write_entry(kind, row["anchor"], row["wall_s"], payload)
 
     def write_entry(self, kind, anchor, wall, payload):
