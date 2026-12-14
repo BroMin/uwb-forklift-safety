@@ -7,6 +7,7 @@ import unittest
 
 import numpy as np
 
+from host.scan_update_modules import SerialReader
 from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.tracker import Tracker
@@ -82,6 +83,16 @@ class MultiTagTests(unittest.TestCase):
                     self.assertIn(0, [f[1] for f in fixes])
                     for fix in fixes:
                         np.testing.assert_allclose(fix[2:4], point, atol=.03)
+
+    def test_scanner_counts_binary_traffic(self):
+        reader = SerialReader(None)
+        body = wire.RX_HEADER.pack(bytes(5), 0, -7000, -7300) + blink(300, 7, 1, 10, 3)
+        reader.process_line(uw1(wire.RX, body))
+        reader.process_line(uw1(wire.TX, bytes(9)))
+        reader.process_line(uw1(wire.RX, body)[:-1])
+        self.assertEqual(reader.traffic.rx[300], 1)
+        self.assertTrue(reader.traffic.tag_observed)
+        self.assertEqual((reader.traffic.tx, reader.traffic.malformed), (1, 1))
 
     def test_crc_length_and_capacity(self):
         packet = blink(300, 125, 10, 100, 0xffffffff, 14)

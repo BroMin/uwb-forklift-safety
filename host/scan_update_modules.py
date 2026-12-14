@@ -19,6 +19,7 @@ from unicodedata import category, east_asian_width
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from host.common import telemetry as wire
 from host.common.constants import BAUD
 from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
@@ -58,7 +59,19 @@ class Traffic:
     tx: int = 0
     tx_timeouts: int = 0
     malformed: int = 0
-    tag_sequences: set[int] = field(default_factory=set)
+    tag_sequences: set[tuple[int, int]] = field(default_factory=set)
+
+    @property
+    def tag_observed(self):
+        return any(mac is not None and TAG_MAC <= mac < 65535 and count for mac, count in self.rx.items())
+
+    def receive(self, frame):
+        source = None
+        if len(frame) >= 9 and frame[:2] == bytes((0x41, 0x88)) and frame[3:7] == bytes((0x26, 0, 255, 255)):
+            source = int.from_bytes(frame[7:9], "little")
+        self.rx[source] += 1
+        if source is not None and TAG_MAC <= source < 65535 and len(frame) >= 21:
+            self.tag_sequences.add((source, frame[2]))
 
 
 class SerialReader:
@@ -86,12 +99,23 @@ class SerialReader:
         self.pending = lines.pop()
         for line in lines:
             self.process_line(line)
-        if len(self.pending) > 4096:
+        if len(self.pending) > (12400 if self.pending.startswith(wire.MAGIC) else 4096):
             self.pending = b""
             self.traffic.malformed += 1
 
     def process_line(self, line: bytes):
         """line (LF를 뺀 원시 응답 한 줄)에서 상태, 송수신 보고 또는 동기 설정을 읽는다."""
+        if line.startswith(wire.MAGIC):
+            try:
+                packet = wire.decode(line)
+            except ValueError:
+                self.traffic.malformed += 1
+                return
+            if packet[0] == wire.TX:
+                self.traffic.tx += 1
+            elif packet[0] == wire.RX:
+                self.traffic.receive(packet[1 + wire.RX_HEADER.size:])
+            return
         #[1]: 중간부터 받은 보고를 건너뛰고 STAT 헤더 시작점 확인
         if match := STATUS.search(line):
             self.status_length = int(match[1], 16)
@@ -103,13 +127,7 @@ class SerialReader:
             payload_length = len(line) - match.start("payload") + 1
             if int(match["length"], 16) == payload_length:
                 frame = bytes.fromhex(match["frame"].replace(b",", b"").decode("ascii"))
-                source = None
-                if (len(frame) >= 9 and frame[:2] == b"\x41\x88"
-                        and frame[3:7] == b"\x26\x00\xff\xff"):
-                    source = int.from_bytes(frame[7:9], "little")
-                self.traffic.rx[source] += 1
-                if source == TAG_MAC and len(frame) >= 21:
-                    self.traffic.tag_sequences.add(frame[2])
+                self.traffic.receive(frame)
             else:
                 self.traffic.malformed += 1
             return
@@ -247,7 +265,7 @@ def is_operating(result, tag_observed):
     if result.app == "LISTENER":
         if result.sync_master is True:
             return traffic.tx > 0
-        return result.sync_master is False and bool(traffic.rx[1] or traffic.rx[TAG_MAC])
+        return result.sync_master is False and bool(traffic.rx[1] or traffic.tag_observed)
     return result.app == "SIMPLETX" and tag_observed
 
 
@@ -379,7 +397,7 @@ def observe_tag_blinks(serial, list_ports, results, args, target_port):
                 deadline = monotonic() + args.seconds
                 while monotonic() < deadline:
                     reader.read()
-                    if len(reader.traffic.tag_sequences) >= 2:
+                    if len({mac for mac, _ in reader.traffic.tag_sequences}) == 1 and len(reader.traffic.tag_sequences) >= 2:
                         return anchor.port, True
                 observed = True
         except (serial.SerialException, OSError):
@@ -451,10 +469,10 @@ def configure_modules(serial, list_ports, results, args, *, registered_modes=Non
     if redraw is not None:
         redraw()
         print(f"\n{progress}", flush=True)
-    # The RF address is shared by all project tags. Only use new Blink reports as
+    # A MAC alone cannot identify a USB serial number. Only use new Blink reports as
     # a fallback after starting one board when the initial scan saw no other tag.
     can_check_blinks = len(plans) == 1 and not any(
-        result.app == "SIMPLETX" or result.traffic.rx[TAG_MAC] for result in results
+        result.app == "SIMPLETX" or result.traffic.tag_observed for result in results
     )
     for index, module, mode in plans:
         label = f"[{index}] {module.port}"
@@ -672,9 +690,9 @@ def print_scan(scan):
                 for index, (port, serial) in enumerate(scan.j9_ports.items(), 1)])
 
     results = scan.results
-    # Project tags use the same source address, so multiple tags cannot be identified by RF reports.
+    # Multiple connected tags need an explicit MAC to USB serial number mapping.
     tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
-        result.app == "LISTENER" and not result.problem and result.traffic.rx[TAG_MAC] for result in results
+        result.app == "LISTENER" and not result.problem and result.traffic.tag_observed for result in results
     )
     print("\n<J20>")
     print_rows([result_fields(index, result, tag_observed, use_color,
