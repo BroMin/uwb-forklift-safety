@@ -251,6 +251,7 @@ class RealtimeSession:
         self.communication = None
         self.postprocessor = postprocessor
         self.view = None
+        self.tag_views = {}
         self.postprocessing_error = False
         self.comparison_estimator = comparison_estimator
         self.recording = recording if recording is not None else BinaryRecording()
@@ -264,6 +265,7 @@ class RealtimeSession:
         self.readers = []
         self.tag_thread = None
         self.recent  = deque(maxlen=400)
+        self.recent_tags = {TAG_MAC: self.recent}
 
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
@@ -298,25 +300,34 @@ class RealtimeSession:
     def publish_fixes(self, show: bool):
         """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 터미널에도 출력한다."""
         tr = self.tracker
-        for fix, comparison_ranges in tr.drain(with_comparison=True):
+        results = tr.drain_tagged() if isinstance(tr, Tracker) else (
+            (TAG_MAC, fix, ranges) for fix, ranges in tr.drain(with_comparison=True))
+        for mac, fix, comparison_ranges in results:
+            tag = {} if mac == TAG_MAC else dict(tag_mac=mac)
+            self.view = self.tag_views.get(mac)
             wall, seq, x, y, d1, dts, rsls = fix
             comparison = self.estimate_comparison(comparison_ranges)
             if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
-                self.process_position(wall, seq, x, y, d1)
+                self.process_position(wall, seq, x, y, d1, **tag)
+                self.tag_views[mac] = self.view
             if self.logger is not None:
-                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison)
-            self.viewer.publish_fix(wall, x, y, d1, rsls, comparison=comparison, view=self.view)
-            self.recent.append((x, y))
+                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison, **tag)
+            self.viewer.publish_fix(wall, x, y, d1, rsls, comparison=comparison, view=self.view, **tag)
+            if mac not in self.recent_tags:
+                self.recent_tags[mac] = deque(maxlen=400)
+            self.recent_tags[mac].append((x, y))
             if show:
                 mx, my = self.config.anchor_positions_m[tr.master]
                 dx, dy = x - mx, y - my
-                print(f'\r({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
+                print(f'\rTAG {mac} ({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
                       f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
                       f'rsl {min(rsls):6.1f}dBm', end='')
 
-    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float) -> None:
+    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float, *, tag_mac=TAG_MAC) -> None:
         """완성된 좌표로 생성한 표시 상태가 바뀌면 실시간 뷰어와 로그에 전달한다."""
         position = dict(wall_s=wall, blink_seq=seq, x=float(x), y=float(y), master_distance_m=float(d1))
+        if tag_mac != TAG_MAC:
+            position['tag_mac'] = tag_mac
         started = time.monotonic_ns() if self.performance is not None else None
         try:
             view = normalize_view(self.postprocessor.process(position, self.config))
@@ -331,7 +342,10 @@ class RealtimeSession:
         if view != self.view:
             self.view = view
             if self.logger is not None:
-                self.logger.record_view(wall, view)
+                if tag_mac == TAG_MAC:
+                    self.logger.record_view(wall, view)
+                else:
+                    self.logger.record_view(wall, view, tag_mac=tag_mac)
 
     def estimate_comparison(self, ranges: np.ndarray | None) -> tuple[float, float, float] | None:
         """직전 Sync로 구한 ranges [m]에서 비교용 x, y, 마스터 거리 [m]를 계산한다."""
@@ -354,6 +368,11 @@ class RealtimeSession:
         #[1]: 좌표 산출과 앵커별 동기 상태
         tr = self.tracker
         stats = tr.stat
+        if isinstance(tr, Tracker):
+            with tr.lock:
+                for mac, tag in tr.by_mac.items():
+                    if mac != TAG_MAC:
+                        print(f"TAG {mac} Blink 보고 {tag.stat['tag']}  좌표 {tag.stat['fix']}")
         model_sizes = ' '.join(f'{name}:{len(tr.model[name])}' for name in tr.slaves)
         shifts      = ' '.join(str(tr.shift[name]) for name in tr.slaves)
         print(f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
@@ -438,6 +457,9 @@ class RealtimeSession:
             tracker = dict(self.tracker.stat)
         cir, _, _ = self.sensors.status()
         counters = {'tracker': tracker, 'cir': cir}
+        if isinstance(self.tracker, Tracker):
+            with self.tracker.lock:
+                counters['tags'] = {mac: dict(tr.stat) for mac, tr in self.tracker.by_mac.items()}
         if snapshot is not None:
             counters['performance'] = snapshot
         self.logger.record_counters(counters)
@@ -469,9 +491,11 @@ class RealtimeSession:
             print(f'저장: {self.logger.path}')
         if self.performance is not None:
             self.print_performance()
-        if self.recent:
-            (mx, my), spread, _ = position_spread(self.recent)
-            print(f'최근 {len(self.recent)}개  중앙값 ({mx:+.3f}, {my:+.3f}) m   산포 {spread * 100:.1f} cm')
+        for mac, recent in self.recent_tags.items():
+            if not recent:
+                continue
+            (mx, my), spread, _ = position_spread(recent)
+            print(f'TAG {mac} 최근 {len(recent)}개  중앙값 ({mx:+.3f}, {my:+.3f}) m   산포 {spread * 100:.1f} cm')
 
     def run(self, devices: Devices | None = None):
         """시리얼 장치와 웹 서버를 열고, 종료나 연결 해제 시 수신 스레드와 기록 파일을 정리한다."""

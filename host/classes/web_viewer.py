@@ -124,6 +124,9 @@ def sensor_record(row):
                 or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
             return None
         record['xyz_mg'] = list(axes)
+        for field in ('sample_seq', 'sample_us', 'sample_hz', 'dropped'):
+            if field in row:
+                record[field] = row[field]
     else:
         return None
     return kind, anchor, record
@@ -191,6 +194,22 @@ def performance_record(snapshot: dict | None) -> dict | None:
     return record
 
 
+class TagHistory:
+    """태그별 위치와 센서 이력. 앵커 자체 IMU는 모든 태그가 공유한다."""
+
+    def __init__(self, trail):
+        self._points  = deque(maxlen=max(TRAIL_MAX, trail))
+        self._comparison = deque(maxlen=self._points.maxlen)
+        self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
+        self._cir     = {}
+        self._signal  = {}
+        self._view    = None
+        self._rows    = 0
+        self._bad     = 0
+        self._comparison_rows = 0
+        self._comparison_bad  = 0
+
+
 class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
@@ -222,18 +241,9 @@ class WebViewer:
         self.config = config
         self._span    = span
         self._trail   = trail
-        self._points  = deque(maxlen=max(TRAIL_MAX, trail))
-        self._comparison = deque(maxlen=self._points.maxlen)
-        self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
+        self._tags = {}
         self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
-        self._cir     = {}
-        self._signal  = {}
         self._performance = None
-        self._view    = None
-        self._rows    = 0
-        self._bad     = 0
-        self._comparison_rows = 0
-        self._comparison_bad  = 0
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
@@ -251,7 +261,12 @@ class WebViewer:
             html = html.replace(name, json.dumps(value, allow_nan=False).replace('<', '\\u003c'))
         self._html = html.replace('/* VIEWER_CONTROLS */', controls).replace('/* VIEWER_METRICS */', metrics)
 
-    def publish_fix(self, wall, x, y, d1, rsls, *, comparison: tuple[float, float, float] | None = None,
+    def _history(self, mac):
+        if mac not in self._tags:
+            self._tags[mac] = TagHistory(self._trail)
+        return self._tags[mac]
+
+    def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, comparison: tuple[float, float, float] | None = None,
                     view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
@@ -264,26 +279,27 @@ class WebViewer:
             view (dict | None) — 후속 처리 표시 상태
         """
         with self._updates:
+            tag = self._history(tag_mac)
             self._graph_revision += 1
             self._updates.notify_all()
             if not math.isfinite(wall):
-                self._bad += 1
+                tag._bad += 1
                 return
-            self._view = view
+            tag._view = view
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                self._points.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
-                self._rows += 1
+                tag._points.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                tag._rows += 1
             else:
-                self._bad += 1
+                tag._bad += 1
             if comparison is not None:
                 x, y, d1 = comparison
                 if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                    self._comparison.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
-                    self._comparison_rows += 1
+                    tag._comparison.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                    tag._comparison_rows += 1
                 else:
-                    self._comparison_bad += 1
+                    tag._comparison_bad += 1
 
     def publish_sensor(self, row):
         """row (dict)의 CIR 또는 IMU 기록을 실시간 화면에 반영한다."""
@@ -292,14 +308,16 @@ class WebViewer:
             return
         kind, anchor, record = parsed
         with self._updates:
+            if kind != 'anchor_imu':
+                tag = self._history(row.get('tag_mac', 2))
             if kind == 'cir':
-                self._cir[anchor] = record
+                tag._cir[anchor] = record
             elif kind == 'signal':
-                self._signal[anchor] = record
+                tag._signal[anchor] = record
             elif kind == 'anchor_imu':
                 self._anchor_imu[anchor].append(record)
             else:
-                self._imu[anchor].append(record)
+                tag._imu[anchor].append(record)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -355,6 +373,8 @@ class WebViewer:
             return self.live_snapshot(query, options)
         if query.get('next_update') == ['1']:
             options['next_update'] = True
+        if 'tag' in query:
+            options['tag_mac'] = int(query['tag'][0])
         state = playback.snapshot(seconds, **options)
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
@@ -377,25 +397,30 @@ class WebViewer:
                 return None
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
-                points = list(islice(self._points, max(0, len(self._points) - limit), None))
-                state = dict(pts=points, file=self.filename, rows=self._rows, bad=self._bad,
-                             cir=self._cir.copy(), signal=self._signal.copy(), server_time=now,
+                mac = int(query.get('tag', [2])[0])
+                tag = self._tags.get(mac)
+                if tag is None:
+                    tag = TagHistory(self._trail)
+                points = list(islice(tag._points, max(0, len(tag._points) - limit), None))
+                state = dict(pts=points, file=self.filename, rows=tag._rows, bad=tag._bad,
+                             cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
-                    state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._imu.items()
+                    state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in tag._imu.items()
                                               if samples}
                 else:
-                    imu = imu_window(list(self._imu[self.config.master]), now)
+                    imu = imu_window(list(tag._imu[self.config.master]), now)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
                     state['anchor_imu'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._anchor_imu.items()
                                            if samples}
-                if self._view is not None:
-                    state['view'] = self._view
+                if tag._view is not None:
+                    state['view'] = tag._view
                 if 'include_comparison' in options:
-                    comparison = list(islice(self._comparison, max(0, len(self._comparison) - limit), None))
-                    state.update(comparison=comparison, comparison_rows=self._comparison_rows,
-                                 comparison_bad=self._comparison_bad)
+                    comparison = list(islice(tag._comparison, max(0, len(tag._comparison) - limit), None))
+                    state.update(comparison=comparison, comparison_rows=tag._comparison_rows,
+                                 comparison_bad=tag._comparison_bad)
+                state.update(tag_mac=mac, tags=sorted(self._tags))
                 if incremental:
                     state['graph_revision'] = self._graph_revision
             if include_metrics and metrics_after != self._performance_revision:

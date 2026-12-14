@@ -33,8 +33,8 @@ CIR_WINDOW = Struct('<HHhh')
 CIR_FULL_SIZES = tuple(CIR_HEADER.size + samples * CIR_SAMPLE_BYTES for samples in CIR_FULL_SAMPLES)
 GROUND_TRUTH = Struct('<ddd')
 KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view', 'anchor_imu',
-         'wire', 'tag_fix', 'tag_cir', 'tag_imu', 'timed_anchor_imu')
-TAGGED = {'wire': 'report', 'tag_fix': 'fix', 'tag_cir': 'cir', 'tag_imu': 'imu', 'timed_anchor_imu': 'anchor_imu'}
+         'wire', 'tag_fix', 'tag_cir', 'tag_imu', 'timed_anchor_imu', 'tag_view')
+TAGGED = {'tag_view': 'view', 'wire': 'report', 'tag_fix': 'fix', 'tag_cir': 'cir', 'tag_imu': 'imu', 'timed_anchor_imu': 'anchor_imu'}
 TAG_ID = Struct('<H')
 SAMPLE_INFO = Struct('<HHIHH')  # MAC, sample sequence, sensor tick [us], Hz, lost
 ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
@@ -125,7 +125,7 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
         stored_kind = KINDS[kind]
         kind = TAGGED.get(stored_kind, stored_kind)
         prefix = SAMPLE_INFO.size if stored_kind in ('tag_imu', 'timed_anchor_imu') else (
-            TAG_ID.size if stored_kind in ('tag_cir', 'tag_fix') else 0)
+            TAG_ID.size if stored_kind in ('tag_cir', 'tag_fix', 'tag_view') else 0)
         if not valid_record_size(kind, anchor, size - prefix):
             raise ValueError(f'바이너리 로그 레코드 길이가 잘못됐습니다 ({offset} B).')
         if stream.tell() + size > end:
