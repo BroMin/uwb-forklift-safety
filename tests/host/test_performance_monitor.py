@@ -1,0 +1,167 @@
+"""PM1 가상 J20 스트림과 성능 원본·종료 보고서 회귀 시험."""
+
+from binascii import crc_hqx
+from collections import deque
+from contextlib import redirect_stderr, redirect_stdout
+import csv
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from host.classes import realtime_session as runtime
+from host.classes.performance_monitor import (
+    FIELDS, HEADER, HOST, MAGIC, NA, SAMPLE, MonitorCommand, PerformanceMonitor, decode_batch, export_metrics,
+)
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
+from host.common.sensors import SensorLog, serial_report_lines
+
+
+def record(**params):
+    fields = dict(id=1, start_us=125, seq=10, flags=1, queue_fail=0, drops=0, rx_overflow=0,
+                  ready_us=518, queued_us=740, done_us=998, cir_samples=160)
+    fields.update(params)
+    return SAMPLE.pack(*(fields.get(name, NA) for name in FIELDS))
+
+
+def encode(*samples):
+    data = b''.join(samples)
+    data += crc_hqx(data, 0xffff).to_bytes(2, 'little')
+    return MAGIC + data.replace(b'}', b'}]').replace(b'\n', b'}*')
+
+
+class Port:
+    def __init__(self, stop, *chunks):
+        self.stop = stop
+        self.chunks = deque(chunks)
+        self.commands = []
+        self.closed = False
+
+    @property
+    def in_waiting(self):
+        return len(self.chunks[0]) if self.chunks else 0
+
+    def read(self, size):
+        if not self.chunks:
+            self.stop.set()
+            return b''
+        return self.chunks.popleft()
+
+    def write(self, cmd):
+        self.commands.append(cmd)
+        return len(cmd)
+
+    def close(self):
+        self.closed = True
+
+
+class PerformanceTests(unittest.TestCase):
+    def test_config_separate_from_existing_web_performance(self):
+        old = DEFAULT_RUN_CONFIG.copy()
+        del old['performance_monitor']
+        self.assertFalse(parse_run_config(old).performance_monitor)
+        active = parse_run_config(dict(old, performance_monitor=True, analyze_performance=False, save_logs=False))
+        self.assertTrue(active.performance_monitor)
+        self.assertFalse(active.analyze_performance)
+        for invalid in (1, 'false', None):
+            with self.assertRaises(ValueError):
+                parse_run_config(dict(old, performance_monitor=invalid))
+
+    def test_crc_escape_length_and_mixed_fragmented_input(self):
+        packet = encode(record(), record(seq=125), record(seq=255))
+        self.assertEqual(decode_batch(packet), record() + record(seq=125) + record(seq=255))
+        for line in (packet[:-1], packet + b'}', encode(), encode(*[record()]*4), packet[:6]+b'\x09'+packet[7:]):
+            with self.assertRaises(ValueError):
+                decode_batch(line)
+        stop = Event()
+        stream = b'TXTS: 01 0x0000000000\r\n\n' + packet + b'\nCIR: 1\r\n'
+        port = Port(stop, *(bytes([v]) for v in stream))
+        sink = Mock()
+        self.assertEqual(list(serial_report_lines(port, stop, metrics=sink, role='RX2')),
+                         ['TXTS: 01 0x0000000000', 'CIR: 1'])
+        sink.batch.assert_called_once_with('RX2', packet)
+
+    def test_ack_timeout_and_shutdown(self):
+        send = Mock(return_value=True)
+        sink = SimpleNamespace(acks={})
+        with redirect_stderr(io.StringIO()), MonitorCommand('TAG', send, sink) as ack:
+            ack.deadline = -1
+            ack.check()
+            self.assertEqual(sink.acks['TAG'], 'unconfirmed')
+            ack.observe('PERF: 0 PM1')
+            self.assertEqual(sink.acks['TAG'], 'rejected')
+        self.assertEqual([c.args[0] for c in send.call_args_list], [b'PERF 1\r', b'PERF 0\r'])
+
+    def test_reader_logs_without_binlog_and_does_not_pass_metrics_to_tracker(self):
+        stop = Event()
+        frame = '41,88,0A,26,00,FF,FF,02,00,01,02'
+        lstn = f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
+        port = Port(stop, b'PERF 1\rPERF: 1 PM1\r\n\n' + encode(record()) + b'\n' + lstn.encode())
+        tracker = Mock(master='RX1')
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            sink = PerformanceMonitor(tmp, {}, {})
+            with patch.object(runtime, 'open_serial_port', return_value=port):
+                runtime.reader(SimpleNamespace(SerialException=OSError), 'COM1', 'RX1', tracker, stop,
+                               SensorLog(), metrics=sink)
+            sink.close()
+            self.assertTrue(port.closed)
+            self.assertEqual(port.commands, [b'PERF 1\r', b'CIR 1\r', b'STAT\r', b'CIR 0\r', b'PERF 0\r'])
+            self.assertEqual(sink.acks, {'RX1': 'enabled'})
+            tracker.on_lstn.assert_called_once()
+            self.assertEqual(sink.stats['RX1']['blinks'], 1)
+            self.assertEqual((sink.path/'firmware_metrics.bin').read_bytes()[HEADER.size:], record())
+            self.assertGreaterEqual((sink.path/'host_metrics.bin').stat().st_size, HOST.size)
+
+    def test_statistics_missing_values_drop_counts_and_recovery(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
+            sink = PerformanceMonitor(tmp, {}, {})
+            sink.batch('RX2', encode(record(), record(id=2, ready_us=NA, queued_us=1, queue_fail=1, drops=2)))
+            sink.batch('RX2', encode(record())[:-2])
+            for seq in (255, 0, 2):
+                sink.blink('RX2', seq)
+            sink.value('solve_us', 12.5, seq=1)
+            sink.last_tick -= 1.5
+            sink.tick()
+            sink.close()
+            self.assertIn('[PERF]', output.getvalue())
+            self.assertEqual({f.name for f in sink.path.iterdir()},
+                             {'config.json', 'firmware_metrics.bin', 'host_metrics.bin', 'anchor_metrics.csv',
+                              'host_metrics.csv', 'summary.csv', 'report.md'})
+            counts = json.loads((sink.path/'config.json').read_text(encoding='utf8'))['counts']['RX2']
+            self.assertEqual((counts['seq_gaps'], counts['bad_frames'], counts['drops']), (1, 1, 2))
+            with (sink.path/'summary.csv').open(encoding='utf8') as f:
+                rows = {r['metric']: r for r in csv.DictReader(f)}
+            self.assertEqual(rows['ready_us']['count'], '1')
+            self.assertEqual(float(rows['queued_us']['p99.9']), 740)
+            self.assertEqual(float(rows['solve_us']['mean']), 12.5)
+            with (sink.path/'firmware_metrics.bin').open('ab') as out:
+                out.write(b'abc')
+            export_metrics(sink.path)
+            self.assertIn('3바이트', (sink.path/'report.md').read_text(encoding='utf8'))
+
+    def test_realtime_session_monitor_with_web_and_logging_disabled(self):
+        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, performance_monitor=True,
+                      analyze_performance=False)
+        tracker = Mock(master='RX1', roles=('RX1',), slaves=(), tag_k=cfg.tag_k_m, delta=cfg.ant_delay_m)
+        tracker.drain.return_value = []
+        args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
+        session = runtime.RealtimeSession(args, cfg, tracker)
+        session.viewer = Mock(port=0)
+        port = Port(session.stop, b'PERF: 1 PM1\r\n' + encode(record()) + b'\n')
+        devices = SimpleNamespace(anchors={'RX1': 'COM1'}, registered={}, tag=None)
+        modules = {"serial": SimpleNamespace(SerialException=OSError), "serial.tools": SimpleNamespace(list_ports=None)}
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), patch.dict(sys.modules, modules), \
+                patch.object(runtime, 'LOG_DIR', Path(tmp)/'logs'), \
+                patch.object(runtime, 'host_metadata', return_value={}), \
+                patch.object(runtime, 'open_serial_port', return_value=port):
+            with self.assertRaisesRegex(RuntimeError, '수신 중인 J20'):
+                session.run(devices)
+            self.assertFalse((Path(tmp)/'logs').exists())
+            self.assertTrue((session.metrics.path/'report.md').is_file())
+            self.assertEqual(session.metrics.stats['RX1']['records'], 1)

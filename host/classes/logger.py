@@ -21,6 +21,7 @@ class Logger(SensorLog):
         """log_dir에 이 실행의 로그를 만들고 실제 사용한 앵커 배치와 보정값을 기록한다."""
         super().__init__(on_sensor=on_sensor)
         self.performance = performance
+        self.metrics = None
         self.record_count = 0
         directory = Path(log_dir)
         directory.mkdir(parents=True, exist_ok=True)
@@ -99,6 +100,15 @@ class Logger(SensorLog):
 
     def write_entry(self, kind, anchor, wall, payload):
         """버퍼에 레코드를 쓰고 전체 64건당 한 건만 시간을 샘플링한다."""
+        if self.metrics is not None:
+            started = time.monotonic_ns()
+            write_record(self.stream, kind, anchor, wall, payload)
+            finished = time.monotonic_ns()
+            self.metrics.value('binlog_write_us', (finished - started) / 1000, anchor or 'PI')
+            self.record_count += 1
+            if self.performance is not None and self.record_count % 64 == 1:
+                self.performance.observe('logging.write_sample', started, finished)
+            return
         if self.performance is None:
             write_record(self.stream, kind, anchor, wall, payload)
             return

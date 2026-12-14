@@ -2,6 +2,7 @@
 
 from math import isfinite
 import re
+import time
 
 from .constants import I_MAC, I_SEQ, I_SSEQ, SEQ_WRAP, SYNC_ID_BYTES, SYNC_MAC, TAG_MAC, WRAP
 
@@ -29,7 +30,7 @@ def parse_listener_report(line: str) -> tuple[int, list[int], float, float] | No
     return None
 
 
-def process_position_report(name, line, tracker, *, received_ns=None):
+def process_position_report(name, line, tracker, *, received_ns=None, metrics=None):
     """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 수신 시각, 프레임, RSL과 FSL을 반환한다.
 
     입력
@@ -48,10 +49,13 @@ def process_position_report(name, line, tracker, *, received_ns=None):
         return None
 
     #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
+    started = time.monotonic_ns() if metrics is not None else None
     report = parse_listener_report(line)
     if report is None:
         return None
     ts, frame, rsl, _ = report
+    if metrics is not None:
+        metrics.elapsed("parse_us", started, name, frame[I_SEQ])
     observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl)
     if received_ns is not None:
         observation['received_ns'] = received_ns

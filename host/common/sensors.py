@@ -120,13 +120,19 @@ def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
-def serial_report_lines(connection, stop, *, monitor=None):
+def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None):
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
     while not stop.is_set():
         waiting = connection.in_waiting
+        if metrics is not None:
+            started = time.monotonic_ns()
         chunk = connection.read(min(waiting or 1, 65536))
+        if metrics is not None:
+            metrics.received(role, len(chunk), started)
+        if ack is not None:
+            ack.check()
         if monitor is not None:
             monitor.received(len(chunk), waiting)
         if not chunk:
@@ -134,7 +140,13 @@ def serial_report_lines(connection, stop, *, monitor=None):
         *lines, tail = (pending + chunk).split(b"\n")
         for line in lines:
             if not dropping and 0 < len(line) <= MAX_REPORT_BYTES:
-                yield line.decode("utf-8", errors="ignore").rstrip("\r")
+                if line.startswith(b"\x00PM1"):
+                    if metrics is not None:
+                        metrics.batch(role, line)
+                else:
+                    text = line.decode("utf-8", errors="ignore").rstrip("\r")
+                    if ack is None or not ack.observe(text):
+                        yield text
             dropping = False
         if len(tail) > MAX_REPORT_BYTES:
             dropping = True

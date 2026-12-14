@@ -200,7 +200,7 @@ class SensorReportTests(unittest.TestCase):
             realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM2", "RX2",
                                     tracker, stop, sensors, monitor=monitor)
         counts, buffers = monitor.sample()
-        self.assertEqual(counts[:2], (len(payload), len(b"CIR 1\rCIR 0\r")))
+        self.assertEqual(counts[:2], (len(payload), len(b"PERF 0\rCIR 1\rCIR 0\r")))
         self.assertEqual(counts[2:], (1, 1, 1))
         self.assertEqual(buffers, (0, len(payload) - 30, 0, 30))
 
@@ -274,7 +274,7 @@ class SensorReportTests(unittest.TestCase):
                           redirect_stdout(io.StringIO())):
                         realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
                     tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0)
-                    self.assertEqual(connection.commands, [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+                    self.assertEqual(connection.commands, [b"PERF 0\r", b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
                     self.assertTrue(connection.closed)
                 counts, accel, latest = log.status()
             with log.path.open("rb") as source:
@@ -349,7 +349,7 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(comparison["comparison"], [(100.0, 2.0, 3.0, 4.0, -75.0)])
         self.assertEqual(live["cir"][config.master]["blink_seq"], 0x7F)
         self.assertEqual(live["latest_imu"]["xyz_mg"], [-100, 4, 1000])
-        self.assertEqual(port.commands, [b"CIR 1\r", b"CIRWIN\r", b"CIR 0\r"])
+        self.assertEqual(port.commands, [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"CIR 0\r"])
 
     def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
         cfg = parse_run_config(DEFAULT_RUN_CONFIG)
@@ -372,7 +372,7 @@ class SensorReportTests(unittest.TestCase):
                 read_header(stream)
                 device = [json.loads(entry.payload) for _, entry in read_records(stream, kinds={'device'})
                           if entry.kind == 'device']
-        self.assertEqual(port.commands, [b'CIR 1\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
+        self.assertEqual(port.commands, [b'PERF 0\r', b'CIR 1\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
         tr.on_txts.assert_called_once_with(0x1A, 0x1234)
         self.assertEqual(device[0]['Info']['Version'], '1.1.0')
         self.assertEqual(device[1]['RX Events'], {'CRCG': 51, 'CRCB': 7})

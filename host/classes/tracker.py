@@ -51,6 +51,7 @@ class Tracker:
         self.estimate_xy = estimate_xy
         self.synchronizer = synchronizer if synchronizer is not None else WindowSynchronizer()
         self.performance = performance
+        self.metrics = None
         self.compare_prediction = compare_prediction
         self.arrivals = {name: {} for name in self.roles} if performance is not None else None
         self.tag_k = tag_k
@@ -164,12 +165,16 @@ class Tracker:
                 master_blink = blink
                 self._on_report(blink, lstn)
             else:
+                if self.metrics is not None:
+                    match_started = time.monotonic_ns()
                 if self.shift[name] is None and not self._align(name, blink):
                     return
                 master_blink = blink - self.shift[name]
 
             #[4]: 같은 Blink를 받은 앵커 기록과 좌표 계산
             self.ready[master_blink].add(name)
+            if self.metrics is not None and name != self.master:
+                self.metrics.elapsed('match_us', match_started, name, seq)
             self._maybe_fix(master_blink)
             if len(self.ready) > 6000:
                 for old_blink in sorted(self.ready)[:3000]:
@@ -288,7 +293,7 @@ class Tracker:
         입력
             gm (int) — 마스터 기준 Blink 확장 번호
         """
-        prepare_started = time.monotonic_ns() if self.performance is not None else None
+        prepare_started = time.monotonic_ns() if self.performance is not None or self.metrics is not None else None
         #[1]: 마스터 수신 시각과 태그 송신 시각
         hit = self.tag[self.master].get(gm)
         if hit is None:
@@ -298,6 +303,8 @@ class Tracker:
         if t1 is None:
             self.stat['no_t1'] += 1
             return
+        if self.metrics is not None:
+            twr_started = time.monotonic_ns()
         tag_offset = self._tpredict(t1)
         if not np.isfinite(tag_offset):
             self.stat['no_tmodel'] += 1
@@ -311,6 +318,8 @@ class Tracker:
             return
 
         #[3]: 마스터 기준 슬레이브 수신 시각차 [count]
+        if self.metrics is not None:
+            tdoa_started = time.monotonic_ns()
         dts, rsls = [], [master_rsl]
         for name in self.slaves:
             hit = self.tag[name].get(gm + self.shift[name])
@@ -335,10 +344,16 @@ class Tracker:
 
         #[4]: 앵커별 거리로 좌표 계산 및 결과 저장
         ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
-        solve_started = time.monotonic_ns() if self.performance is not None else None
+        solve_started = time.monotonic_ns() if prepare_started is not None else None
         point  = self.estimate_xy(ranges)
-        if self.performance is not None:
-            self.measure_fix(gm, prepare_started, solve_started, time.monotonic_ns())
+        if prepare_started is not None:
+            finished = time.monotonic_ns()
+            if self.performance is not None:
+                self.measure_fix(gm, prepare_started, solve_started, finished)
+            if self.metrics is not None:
+                self.metrics.value('twr_us', (tdoa_started - twr_started) / 1000, seq=gm & 255)
+                self.metrics.value('tdoa_us', (solve_started - tdoa_started) / 1000, seq=gm & 255)
+                self.metrics.value('solve_us', (finished - solve_started) / 1000, seq=gm & 255)
         fix = (time.time(), gm & 0xFF, point[0], point[1], d1, dts, rsls)
         comparison = self._comparison_ranges(gm, master_rx, t1) if self.compare_prediction else None
         self.fixes.append((fix, comparison))
