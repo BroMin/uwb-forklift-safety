@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from collections import OrderedDict
+from copy import copy
 import csv
 import json
 import math
@@ -70,11 +71,14 @@ class LogPlayback:
         self.counter_offsets = []
         self.views = []
         self.config = None
+        self.tags = {TAG_MAC: self}
 
         #[2]: 좌표·IMU는 표본을, CIR과 성능 집계는 파일 위치를 저장
         if self.binary:
             self.start_time, self.end_time = self._index_binary(path)
             self.duration = self.end_time - self.start_time
+            for tag in self.tags.values():
+                tag.start_time, tag.end_time, tag.duration = self.start_time, self.end_time, self.duration
             return
         if fix_path is not None and not fix_path.is_symlink() and fix_path.is_file():
             self.filename = fix_path.name
@@ -98,6 +102,18 @@ class LogPlayback:
         self.end_time   = max(bounds, default=0.0)
         self.duration   = self.end_time - self.start_time
 
+    def _tag(self, mac):
+        """파일, 앵커 IMU와 성능 지표를 공유하고 태그별 인덱스만 분리한다."""
+        if mac not in self.tags:
+            tag = copy(self)
+            tag.points, tag.bad_times, tag.views = [], [], []
+            tag.comparison, tag.comparison_bad_times = [], []
+            tag.imu = {name: [] for name in SENSOR_ANCHORS}
+            tag.signal = {name: [] for name in SENSOR_ANCHORS}
+            tag.cir = {name: [] for name in SENSOR_ANCHORS}
+            self.tags[mac] = tag
+        return self.tags[mac]
+
     def _index_binary(self, path: Path):
         """바이너리 로그에서 배치와 시간 범위를 읽고 좌표·센서 탐색 위치를 만든다."""
         start = end = None
@@ -113,12 +129,12 @@ class LogPlayback:
                 if record.kind == 'fix':
                     row = fix_fields(record, self.config)
                     rsls = [row[f'rsl_{anchor}'] for anchor in (self.config.master, *self.config.slaves)]
-                    self._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
+                    self._tag(record.tag_mac)._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
                     if 'x_no_prediction' in row:
-                        self._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
+                        self._tag(record.tag_mac)._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
                                       row['d1_no_prediction'], rsls, comparison=True)
                 elif record.kind == 'imu':
-                    self.imu[record.anchor].append(sensor_fields(record))
+                    self._tag(record.tag_mac).imu[record.anchor].append(sensor_fields(record))
                     recovered.pop(record.anchor, None)
                 elif record.kind == 'anchor_imu':
                     self.anchor_imu[record.anchor].append(sensor_fields(record))
@@ -126,36 +142,38 @@ class LogPlayback:
                     parsed = parse_listener_report(record.payload.decode('utf-8', errors='replace'))
                     if parsed is not None:
                         ts, frame, rsl, fsl = parsed
-                        if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) != TAG_MAC:
+                        mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
+                        if not TAG_MAC <= mac < 65535:
                             continue
-                        self.signal[record.anchor].append((record.wall, frame[I_SEQ], rsl, fsl))
-                        if record.anchor in recovered and (axes := parse_tag_accel(frame)) is not None and 0 <= ts < 1 << 40:
+                        self._tag(mac).signal[record.anchor].append((record.wall, frame[I_SEQ], rsl, fsl))
+                        if mac == TAG_MAC and record.anchor in recovered and (axes := parse_tag_accel(frame)) is not None and 0 <= ts < 1 << 40:
                             recovered[record.anchor].append(dict(
                                 kind='imu', anchor=record.anchor, wall_s=record.wall, blink_seq=frame[I_SEQ],
                                 rx_ts40=ts, tag_mac=TAG_MAC, xyz_mg=list(axes),
                             ))
                 elif record.kind == 'cir':
-                    self.cir[record.anchor].append((record.wall, offset))
+                    self._tag(record.tag_mac).cir[record.anchor].append((record.wall, offset))
                 elif record.kind == 'counters':
                     self.counter_offsets.append((record.wall, offset))
                 elif record.kind == 'view':
                     try:
-                        self.views.append((record.wall, normalize_view(json.loads(record.payload))))
+                        self._tag(record.tag_mac).views.append((record.wall, normalize_view(json.loads(record.payload))))
                     except (ValueError, RecursionError):
                         continue
-        self.points.sort(key=itemgetter(0))
-        self.bad_times.sort()
-        self.comparison.sort(key=itemgetter(0))
-        self.comparison_bad_times.sort()
         self.imu.update(recovered)
-        for samples in (*self.imu.values(), *self.anchor_imu.values()):
+        for tag in self.tags.values():
+            tag.points.sort(key=itemgetter(0))
+            tag.bad_times.sort()
+            tag.comparison.sort(key=itemgetter(0))
+            tag.comparison_bad_times.sort()
+            tag.views.sort(key=itemgetter(0))
+            for samples in tag.imu.values():
+                samples.sort(key=itemgetter('wall_s'))
+            for rows in (*tag.signal.values(), *tag.cir.values()):
+                rows.sort(key=itemgetter(0))
+        for samples in self.anchor_imu.values():
             samples.sort(key=itemgetter('wall_s'))
-        for samples in self.signal.values():
-            samples.sort(key=itemgetter(0))
         self.counter_offsets.sort(key=itemgetter(0))
-        self.views.sort(key=itemgetter(0))
-        for records in self.cir.values():
-            records.sort(key=itemgetter(0))
         return start if start is not None else 0.0, end if end is not None else 0.0
 
     def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
@@ -233,7 +251,20 @@ class LogPlayback:
             return None
         return None
 
-    def snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
+    def snapshot(self, seconds, *, tag_mac=TAG_MAC, **options):
+        """선택한 MAC의 상세 데이터와 같은 시각에 관측한 다른 태그들의 위치를 반환한다."""
+        tag = self.tags.get(tag_mac, self)
+        state = tag._snapshot(seconds, **options)
+        wall = state['server_time']
+        latest = {}
+        for mac, item in self.tags.items():
+            end = bisect_right(item.points, wall, key=itemgetter(0))
+            if end:
+                latest[mac] = item.points[end-1]
+        state.update(tags=sorted(self.tags), tag_mac=tag_mac if tag_mac in self.tags else TAG_MAC, latest_tags=latest)
+        return state
+
+    def _snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
                  include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
                  point_limit: int | None = None):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
@@ -317,7 +348,7 @@ class LogPlayback:
         if view_end:
             state['view'] = self.views[view_end - 1][1]
         if next_update:
-            events = [self.points, self.views, *self.cir.values(), *self.signal.values()]
+            events = [*(tag.points for tag in self.tags.values()), self.views, *self.cir.values(), *self.signal.values()]
             if include_comparison:
                 events.append(self.comparison)
             times = [self.bad_times, self.comparison_bad_times] if include_comparison else [self.bad_times]

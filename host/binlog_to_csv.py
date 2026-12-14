@@ -102,7 +102,7 @@ def csv_columns(kinds: set[str]) -> list[str]:
         fields += ['x_no_prediction', 'y_no_prediction', 'd1_no_prediction']
     if 'ground_truth' in kinds:
         fields += [axis for axis in ('x', 'y', 'z') if axis not in fields]
-    if kinds.intersection(('fix', 'imu', 'cir')):
+    if kinds.intersection(('fix', 'imu', 'cir', 'lstn', 'view')):
         fields.append('tag_mac')
     if kinds.intersection(('imu', 'anchor_imu')):
         fields += ['sample_seq', 'sample_us', 'sample_hz', 'dropped']
@@ -129,6 +129,8 @@ def csv_rows(record, config, base: dict):
     elif record.kind == 'ground_truth':
         yield base | ground_truth_fields(record)
     elif record.kind in ('device', 'counters', 'view'):
+        if record.kind == 'view':
+            base = dict(base, tag_mac=record.tag_mac)
         yield dict(base, details=record.payload.decode('utf-8'))
     elif record.kind in ('imu', 'anchor_imu'):
         imu = sensor_fields(record)
@@ -158,7 +160,10 @@ def report_row(line: str, kind: str, base: dict) -> dict:
         if len(parts) > 2:
             try:
                 row['seq'] = int(parts[2], 16)
-                sync_id = frame_sync_id([int(part, 16) for part in parts])
+                frame = [int(part, 16) for part in parts]
+                if len(frame) >= 9 and 2 <= (mac := frame[7] | frame[8] << 8) < 65535:
+                    row['tag_mac'] = mac
+                sync_id = frame_sync_id(frame)
                 if sync_id is not None:
                     row['sync_id'] = sync_id
             except ValueError:
