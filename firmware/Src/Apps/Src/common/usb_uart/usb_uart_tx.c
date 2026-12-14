@@ -35,7 +35,7 @@
 #define USB_REPORT_BUFSIZE 0x800
 #else
 /* The size of report buffer, must be 1<<N, i.e. 0x800,0x1000 etc. */
-#define USB_REPORT_BUFSIZE 0x8000
+#define USB_REPORT_BUFSIZE 0x4000
 #endif
 /* The max timeout to output of the whole report buffer on UART speed 115200, ms. */
 #define USB_UART_TX_TIMEOUT_MS      ((USB_REPORT_BUFSIZE * 10) / 115)
@@ -239,7 +239,7 @@ bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *
         unsigned head = txHandle.Report.head, tail = txHandle.Report.tail;
         unsigned depth = CIRC_CNT(head, tail, USB_REPORT_BUFSIZE);
         bool bulk = kind == WIRE_CIR || kind == WIRE_ACCEL;
-        if ((!bulk || depth < BANDWIDTH_TEST_QUEUE_LIMIT) &&
+        if ((!bulk || depth < 3800U) &&
             CIRC_SPACE(head, tail, USB_REPORT_BUFSIZE) >= 16U + 2U * len)
         {
             unsigned first = head;

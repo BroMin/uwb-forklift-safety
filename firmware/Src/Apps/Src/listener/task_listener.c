@@ -49,21 +49,18 @@ static task_signal_t listenerTask;
 #define CIR_HEADER_BYTES 16
 #define TAG_RELAY_TIMEOUT_MS 24000U
 
-/* One pending capture per board. Report processing runs outside the radio ISR. */
-static volatile enum {CIR_IDLE, CIR_PENDING, CIR_REPORTING} cir_state;
+/* The radio owns one pending capture. USB may still be draining its predecessor. */
+typedef struct {
+    const rx_listener_pckt_t *volatile owner;
+    uint32_t session, window;
+    uint16_t fp, first, samples;
+    perf_sample_t *obs;
+    uint8_t line[CIR_HEADER_BYTES + CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES];
+} capture_t;
+static capture_t captures[2];
+static capture_t *volatile pending;
 static volatile uint32_t cir_session;
-static uint32_t cir_capture_session;
 static volatile uint32_t cir_window = (32U << 16) | 128U;
-static uint32_t cir_capture_window;
-static uint8_t cir_seq;
-static perf_sample_t *cir_obs;
-static uint8_t cir_ts[5];
-static uint16_t cir_fp_index_q6;
-static uint16_t cir_first_sample;
-static int cir_rsl100;
-static int cir_fsl100;
-static uint8_t cir_line[CIR_HEADER_BYTES + CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES];
-static uint16_t cir_mac;
 static volatile unsigned imu_rate = 50;
 
 void listener_imu_rate(unsigned rate)
@@ -137,59 +134,50 @@ bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_inde
     if (!is_tag_blink(packet))
         return false;
     if (obs)
+    {
         perf_blink(obs, packet->msg.data[2]);
+        obs->r.mac = packet->msg.data[7] | (packet->msg.data[8] << 8);
+    }
     if (!listener_get_cir())
         return false;
     if (obs)
         obs->r.flags |= PERF_CIR_REQUEST;
-    if (cir_state != CIR_IDLE || fp_index_q6 == UINT16_MAX)
-    {
+    capture_t *c = captures[0].owner ? &captures[1] : &captures[0];
+    if (pending || c->owner || fp_index_q6 == UINT16_MAX)
         return false;
-    }
 
-    cir_obs = obs;
-    if (obs)
-        obs->cir_finished = false;
-    cir_capture_session = cir_session;
-    cir_capture_window = cir_window;
-    cir_seq = packet->msg.data[2];
-    memcpy(&cir_mac, packet->msg.data+7, 2);
-    memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
-    cir_fp_index_q6 = fp_index_q6;
-    cir_rsl100 = packet->rsl100;
-    cir_fsl100 = packet->fsl100;
-    cir_state = CIR_PENDING;
+    c->owner = packet;
+    c->obs = obs;
+    c->session = cir_session;
+    c->window = cir_window;
+    c->fp = fp_index_q6;
+    pending = c;
     return true;
 }
 
-static uint16_t read_pending_cir(uint32_t awake)
+static void read_pending_cir(capture_t *c, uint32_t awake)
 {
-    if (cir_state != CIR_PENDING)
-    {
-        return 0;
-    }
-
-    perf_sample_t *obs = cir_obs;
+    perf_sample_t *obs = c->obs;
     if (obs)
         obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
     uint16_t samples = 0;
     /* The RX callback left the radio idle, so the saved CIR is still current. */
-    bool read_cir = cir_capture_session == cir_session && listener_get_cir() &&
+    bool read_cir = c->session == cir_session && listener_get_cir() &&
                     qplatform_uwb_interrupt_disable() == QERR_SUCCESS;
     if (read_cir)
     {
         /* Same PRF selection as the Listener's Ipatov RSSI diagnostics. */
         const uint16_t limit = get_dwt_config()->rxCode > 8 ? DWT_CIR_LEN_IP_PRF64 : DWT_CIR_LEN_IP_PRF16;
-        const uint16_t first_path = cir_fp_index_q6 / 64U;
+        const uint16_t first_path = c->fp / 64U;
         if (first_path < limit)
         {
-            const uint16_t before = cir_capture_window >> 16;
-            const uint16_t from_first = cir_capture_window & UINT16_MAX;
-            cir_first_sample = first_path > before ? first_path - before : 0;
+            const uint16_t before = c->window >> 16;
+            const uint16_t from_first = c->window & UINT16_MAX;
+            c->first = first_path > before ? first_path - before : 0;
             const uint16_t end = MIN(limit, first_path + from_first);
-            samples = end - cir_first_sample;
+            samples = end - c->first;
             uint32_t started = obs ? perf_now() : 0;
-            if (dwt_readcir_48b(cir_line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, cir_first_sample, samples) != DWT_SUCCESS)
+            if (dwt_readcir_48b(c->line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, c->first, samples) != DWT_SUCCESS)
             {
                 samples = 0;
             }
@@ -204,7 +192,8 @@ static uint16_t read_pending_cir(uint32_t awake)
     }
 
     unsigned int lock = qirq_lock();
-    cir_state = CIR_REPORTING;
+    c->samples = samples;
+    pending = NULL;
     uint32_t started = obs ? perf_now() : 0;
     int result = dwt_rxenable(DWT_START_RX_IMMEDIATE);
     if (obs)
@@ -220,36 +209,28 @@ static uint16_t read_pending_cir(uint32_t awake)
         qplatform_uwb_interrupt_enable();
     }
     qirq_unlock(lock);
-    return samples;
 }
 
-static void report_pending_cir(uint16_t samples)
+static void report_pending_cir(const rx_listener_pckt_t *p, perf_sample_t *obs)
 {
-    if (cir_state != CIR_REPORTING)
-    {
+    capture_t *c = captures[0].owner == p ? &captures[0] : &captures[1];
+    if (c->owner != p)
         return;
-    }
-    if (samples && cir_capture_session == cir_session && listener_get_cir())
+    if (c->samples && c->session == cir_session && listener_get_cir())
     {
-        uint32_t started = cir_obs ? perf_now() : 0;
-        memcpy(cir_line, &cir_mac, 2);
-        cir_line[2] = cir_seq;
-        memcpy(cir_line+3, cir_ts, 5);
-        memcpy(cir_line+8, &cir_first_sample, 2);
-        memcpy(cir_line+10, &cir_fp_index_q6, 2);
-        int16_t signal[2] = {cir_rsl100, cir_fsl100};
-        memcpy(cir_line+12, signal, 4);
-        if (cir_obs)
-            cir_obs->r.binary += perf_now() - started;
-        queue_wire(WIRE_CIR, cir_line, CIR_HEADER_BYTES + 6*samples, cir_obs);
+        uint32_t started = obs ? perf_now() : 0;
+        memcpy(c->line, p->msg.data+7, 2);
+        c->line[2] = p->msg.data[2];
+        memcpy(c->line+3, p->timeStamp, 5);
+        memcpy(c->line+8, &c->first, 2);
+        memcpy(c->line+10, &c->fp, 2);
+        int16_t signal[2] = {p->rsl100, p->fsl100};
+        memcpy(c->line+12, signal, 4);
+        if (obs)
+            obs->r.binary += perf_now() - started;
+        queue_wire(WIRE_CIR, c->line, CIR_HEADER_BYTES + 6*c->samples, obs);
     }
-    if (cir_obs)
-    {
-        cir_obs->cir_finished = true;
-        perf_finish(cir_obs);
-        cir_obs = NULL;
-    }
-    cir_state = CIR_IDLE;
+    c->owner = NULL;
 }
 #endif
 
@@ -343,7 +324,7 @@ static void sync_tx_once(void)
     unsigned int lock = qirq_lock();
 
 #ifdef USB_ENABLE
-    if (cir_state == CIR_PENDING)
+    if (pending)
     {
         qirq_unlock(lock);
         return;
@@ -456,7 +437,9 @@ static void ListenerTask(void *arg)
         if (board_accel_hz() != imu_rate)
             board_accel_rate(imu_rate);
         uint32_t awake = perf_active() ? perf_now() : 0;
-        uint16_t cir_samples = read_pending_cir(awake);
+        capture_t *capture = pending;
+        if (capture)
+            read_pending_cir(capture, awake);
 #endif
 
         /* ---- 동기 마스터: 수신 유무와 무관하게 주기적 송신 ---- */
@@ -472,7 +455,6 @@ static void ListenerTask(void *arg)
         if (wr != QERR_SUCCESS)
         {
 #ifdef USB_ENABLE
-            report_pending_cir(cir_samples);
             perf_poll();
 #endif
             continue;               /* 타임아웃 — 처리할 패킷 없음 */
@@ -493,6 +475,7 @@ static void ListenerTask(void *arg)
                 obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
 
             report_rx(pRx_listener_Pckt, obs);
+            report_pending_cir(pRx_listener_Pckt, obs);
 
 #ifdef USB_ENABLE
             if (g_sync_master)
@@ -532,7 +515,6 @@ static void ListenerTask(void *arg)
         }
 
 #ifdef USB_ENABLE
-        report_pending_cir(cir_samples);
         perf_poll();
 #endif
         qthread_yield();
@@ -607,8 +589,8 @@ void listener_terminate(void)
 
     terminate_task(&listenerTask);
 #ifdef USB_ENABLE
-    cir_state = CIR_IDLE;
-    cir_obs = NULL;
+    pending = NULL;
+    captures[0].owner = captures[1].owner = NULL;
 #endif
     listener_process_terminate();
 
