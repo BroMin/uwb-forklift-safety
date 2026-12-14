@@ -65,5 +65,6 @@ def legacy_line(packet):
         return f'TXTS: {sync_id & 255:02X} 0x{stamp:010X} ID={sync_id:08X}'
     ts, frame, rsl, fsl = parse_rx(packet)
     data = ','.join(f'{x:02X}' for x in frame)
-    body = f'{{"LSTN":[{data}],"TS40":"0x{ts:010X}","O":0,"rsl":{rsl:.2f},"fsl":{fsl:.2f}}}'
+    offset = RX_HEADER.unpack_from(packet, 1)[1]
+    body = f'{{"LSTN":[{data}],"TS40":"0x{ts:010X}","O":{offset},"rsl":{rsl:.2f},"fsl":{fsl:.2f}}}'
     return f'JS{len(body):04X}{body}'

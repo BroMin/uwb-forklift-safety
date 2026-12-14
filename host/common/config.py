@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .constants import ANCHOR_ROLES
 from .serial import unique_json_keys
+from .schedule import schedule_command
 
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
@@ -14,6 +15,9 @@ DEFAULT_RUN_CONFIG = {
     "save_logs": True,
     "analyze_performance": True,
     "performance_monitor": False,
+    "sync_period_ms": 20,
+    "imu_sample_rate_hz": 400,
+    "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
@@ -52,6 +56,9 @@ class RunConfig:
     stages: dict[str, str] = field(default_factory=dict)
     analyze_performance: bool = True
     performance_monitor: bool = False
+    sync_period_ms: int = 20
+    imu_sample_rate_hz: int = 400
+    tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
 
 
 def finite_number(value):
@@ -105,6 +112,10 @@ def parse_run_config(config: dict) -> RunConfig:
     analyze_performance = config.get("analyze_performance", True)
     if type(analyze_performance) is not bool:
         raise ValueError("analyze_performance에는 true 또는 false를 지정하세요.")
+    period = config.get('sync_period_ms', 20)
+    rate = config.get('imu_sample_rate_hz', 400)
+    delays = config.get('tag_delays_us', {"2": 2000})
+    schedule_command(1, period, rate, delays)
     performance_monitor = config.get("performance_monitor", False)
     if type(performance_monitor) is not bool:
         raise ValueError("performance_monitor에는 true 또는 false를 지정하세요.")
@@ -137,4 +148,4 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages.copy(), analyze_performance, performance_monitor)
+                     stages.copy(), analyze_performance, performance_monitor, period, rate, delays.copy())
