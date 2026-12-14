@@ -20,7 +20,9 @@ FIELDS = """id start_us seq flags interval_us isr_us timestamp_us clock_us rx_da
 diagnostics_us rsl_us fsl_us counters_us cir_us rx_cmd_us ready_us task_us cir_ready_us
 i2c_us conversion_us wait_us imu_interval_us lstn_us base64_us enqueue_us queue_bytes
 report_bytes queue_fail queued_us queue_wait_us transfer_us done_us cir_samples rx_overflow drops""".split()
-SAMPLE = Struct('<35I')
+V1 = Struct('<35I')
+FIELDS += ['binary_us', 'crc_us', 'imu_age_us', 'imu_lost', 'tag_mac']
+SAMPLE = Struct('<40I')
 HEADER = Struct('<Q4s')
 HOST = Struct('<Q4s24sid')
 NA = 0xffffffff
@@ -32,7 +34,7 @@ SUMMARY = ['count', 'mean', 'min', 'max', 'std', 'p50', 'p95', 'p99', 'p99.9']
 
 def decode_batch(line: bytes):
     """검증한 PM1 프레임에서 1~3건의 원본 레코드를 반환한다. LF는 호출 전에 제거한다."""
-    if not line.startswith(MAGIC):
+    if not line.startswith((MAGIC, b'\x00PM2')):
         raise ValueError('PM1 magic')
     data = line[len(MAGIC):]
     # 이스케이프 처리 전 임의의 0x7d를 허용하지 않는다.
@@ -40,10 +42,13 @@ def decode_batch(line: bytes):
         raise ValueError('PM1 escape')
     data = data.replace(b'\x7d\x2a', b'\n').replace(b'\x7d\x5d', b'\x7d')
     body = data[:-2]
-    if len(body) not in (SAMPLE.size, 2 * SAMPLE.size, 3 * SAMPLE.size):
+    unit = V1 if line.startswith(MAGIC) else SAMPLE
+    if not len(body) or len(body) % unit.size or len(body) > 3 * unit.size:
         raise ValueError('PM1 size')
     if crc_hqx(body, 0xffff) != int.from_bytes(data[-2:], 'little'):
         raise ValueError('PM1 CRC')
+    if unit is V1:
+        return b''.join(SAMPLE.pack(*r, NA, NA, NA, NA, 2) for r in unit.iter_unpack(body))
     return body
 
 
@@ -82,16 +87,16 @@ class MonitorCommand:
 
     def observe(self, line):
         reply = line.rsplit('\r', 1)[-1].strip()
-        if reply not in ('PERF: 1 PM1', 'PERF: 0 PM1'):
+        if reply not in ('PERF: 1 PM1', 'PERF: 0 PM1', 'PERF: 1 PM2', 'PERF: 0 PM2'):
             return False
         self.pending = False
-        active = reply == 'PERF: 1 PM1'
+        active = reply.startswith('PERF: 1')
         if self.expected:
             self.metrics.acks[self.role] = 'enabled' if active else 'rejected'
         if active != self.expected:
             print(f'[{self.role}] 계측 설정 불일치 ({reply})', file=sys.stderr)
         elif active:
-            print(f'[{self.role}] 계측 활성화 확인 (PM1)')
+            print(f'[{self.role}] 계측 활성화 확인 ({reply[-3:]})')
         return True
 
     def check(self, force=False):
@@ -114,7 +119,7 @@ class PerformanceMonitor:
         self.path = Path(root) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         self.path.mkdir(parents=True)
         self.lock = Lock()
-        self.metadata = dict(metadata, config=config, started_wall_s=time.time(), protocol='PM1',
+        self.metadata = dict(metadata, config=config, started_wall_s=time.time(), protocol='PM2',
                              firmware_fields=FIELDS, firmware_header=HEADER.format, flags=FLAGS,
                              firmware_sample=SAMPLE.format, missing_u32=NA, host_format=HOST.format)
         self.stats = defaultdict(Counter)
@@ -298,6 +303,8 @@ def export_metrics(path):
         fields = [('mono_ns', '<u8'), ('role', 'S4')]
         fields += ([(k, '<u4') for k in FIELDS] if firmware else
                    [('metric', 'S24'), ('seq', '<i4'), ('value', '<f8')])
+        if firmware and metadata.get('protocol') == 'PM1':
+            fields = fields[:-5]
         dtype = np.dtype(fields)
         size, tail = divmod(source.stat().st_size, dtype.itemsize)
         if tail:
@@ -320,8 +327,8 @@ def export_metrics(path):
             role = name.decode()
             mask = records['role'] == name
             if firmware:
-                for key in FIELDS[4:]:
-                    if key in ('rx_overflow', 'drops'):
+                for key in dtype.names[6:]:
+                    if key in ('rx_overflow', 'drops', 'tag_mac', 'imu_lost'):
                         continue
                     valid = mask & (records[key] != NA)
                     if key in ('queued_us', 'queue_wait_us', 'transfer_us', 'done_us'):

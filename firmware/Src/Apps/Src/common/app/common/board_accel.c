@@ -290,6 +290,12 @@ unsigned board_accel_peek(accel_sample_t *out, unsigned limit, perf_sample_t *ob
         old_errors = errors;
         old_overruns = overruns;
         obs->r.wait = perf_now() - started;
+        obs->r.imu_lost = lost;
+        if (n)
+        {
+            IMU_TIMER->TASKS_CAPTURE[2] = 1;
+            obs->r.imu_age = IMU_TIMER->CC[2] - out[n-1].stamp;
+        }
         if (n)
         {
             obs->r.flags |= PERF_IMU_OK;

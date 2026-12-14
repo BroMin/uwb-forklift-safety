@@ -140,7 +140,7 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
         *lines, tail = (pending + chunk).split(b"\n")
         for line in lines:
             if not dropping and 0 < len(line) <= MAX_REPORT_BYTES:
-                if line.startswith(b"\x00PM1"):
+                if line.startswith((b"\x00PM1", b"\x00PM2")):
                     if metrics is not None:
                         metrics.batch(role, line)
                 else:

@@ -33,7 +33,7 @@ def record(**params):
 def encode(*samples):
     data = b''.join(samples)
     data += crc_hqx(data, 0xffff).to_bytes(2, 'little')
-    return MAGIC + data.replace(b'}', b'}]').replace(b'\n', b'}*')
+    return b'\x00PM2' + data.replace(b'}', b'}]').replace(b'\n', b'}*')
 
 
 class Port:

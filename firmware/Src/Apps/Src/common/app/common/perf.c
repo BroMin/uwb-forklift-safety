@@ -9,7 +9,7 @@
 #define PENDING 12U
 #define BATCH 3U
 #define HISTORY 64U
-_Static_assert(sizeof(perf_record_t) == 35 * 4, "PM1 size");
+_Static_assert(sizeof(perf_record_t) == 40 * 4, "PM2 size");
 static perf_sample_t rx[RX_SLOTS], tag, pending[PENDING];
 static volatile uint32_t session, generation, overflow;
 static uint32_t next_id, last_start, last_imu, drops;
@@ -91,6 +91,7 @@ static perf_sample_t *begin(perf_sample_t *p, uint32_t start)
     p->queued = p->reports_finished = false;
     p->cir_finished = true;
     p->r.start = start;
+    p->r.binary = p->r.crc = 0;
 
     p->r.flags = p->r.enqueue = p->r.report_bytes = p->r.queue_fail = 0;
     p->r.rx_overflow = overflow;
@@ -249,7 +250,7 @@ void perf_poll(void)
     uint32_t batch_generation = generation;
     unsigned used = 0, offset = 5;
     uint16_t crc = 0xffff;
-    memcpy(frame, "\n\0PM1", offset);
+    memcpy(frame, "\n\0PM2", offset);
     while (count && used < BATCH)
     {
         perf_sample_t *p = &pending[tail];

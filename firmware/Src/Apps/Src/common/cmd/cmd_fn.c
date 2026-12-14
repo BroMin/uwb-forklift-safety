@@ -1011,7 +1011,7 @@ REG_FN(f_perf)
     if (sscanf(text, "%*s %1u %c", &enabled, &extra) != 1 || enabled > 1)
         return CMD_FN_RET_KO;
     bool active = perf_enable(enabled != 0);
-    diag_printf("PERF: %u PM1\r\n", (unsigned)active);
+    diag_printf("PERF: %u PM2\r\n", (unsigned)active);
     return active == (enabled != 0) ? CMD_FN_RET_OK : CMD_FN_RET_KO;
 }
 

@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* PM1 wire order, little-endian uint32_t. Elapsed times in us, UINT32_MAX = unavailable. */
+/* PM2 wire order, little-endian uint32_t. Elapsed times in us, UINT32_MAX = unavailable. */
 typedef struct {
     uint32_t id, start, seq, flags, interval;
     uint32_t isr, timestamp, clock, rx_data, diagnostics, rsl, fsl, counters;
@@ -10,6 +10,7 @@ typedef struct {
     uint32_t i2c, conversion, wait, imu_interval;
     uint32_t lstn, base64, enqueue, queue_bytes, report_bytes, queue_fail;
     uint32_t queued, queue_wait, transfer, done, cir_samples, rx_overflow, drops;
+    uint32_t binary, crc, imu_age, imu_lost, mac;
 } perf_record_t;
 
 typedef struct {
