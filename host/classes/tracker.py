@@ -145,9 +145,11 @@ class Tracker:
                 self.psync[name] = self._update_sync_model(self.psync[name], self.model[name])
                 return
 
-            if len(lstn) < 23 or not TAG_MAC <= mac < 65535:
+            # 구형 로그에는 FCS를 생략한 21바이트 Blink도 있다.
+            if len(lstn) < I_T4 + 5 or not TAG_MAC <= mac < 65535:
                 return
-            if mac != TAG_MAC and (not blink_batch(lstn) or frame_sync_id(lstn) is None):
+            if (mac != TAG_MAC or len(lstn) >= 43 and lstn[27] == 0xa8) and (
+                    not blink_batch(lstn) or frame_sync_id(lstn) is None):
                 return
             if mac not in self.by_mac:
                 if len(self.by_mac) >= MAX_SLOTS + 1:
