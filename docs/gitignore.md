@@ -24,18 +24,25 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 | 규칙 | Git에 추가할 수 있는 범위 |
 |---|---|
 | `!README.md`, `!.gitignore` | 해당 이름의 파일. 경로 제한이 없으므로 접근 가능한 하위 폴더의 같은 이름도 허용한다. |
+| 루트 실행 스크립트, `setup.sh`, `setup.bat`, `requirements.txt` | Linux·Windows 실행 파일과 가상환경 설치 설정을 허용한다. |
+| `.venv/` | 각 기기에서 설치한 Python 가상환경을 제외한다. |
 | `!archive/.gitkeep`, `!archive/**` | `archive`의 모든 파일. 하위 폴더와 확장자에 제한이 없으며 `.gitkeep`도 포함한다. |
 | `/data/*` | `data` 바로 아래의 파일과 폴더를 제외한다. 원본 SDK 캐시(`data/sdk-cache/`)와 임시 빌드 폴더(`data/firmware-update-*/`)도 이 규칙으로 제외한다. |
 | `!/data/calib/`, `!/data/calib/**` | `data/calib` 폴더와 그 안의 파일을 다시 허용한다. |
+| `!/data/logs/`, `/data/logs/*`, `!/data/logs/.gitkeep` | 로그 폴더는 유지하고 실제 바이너리 로그와 내보낸 파일은 제외한다. |
 | `!docs/*.png`, `!docs/*.md` | `docs` 바로 아래의 PNG 이미지와 Markdown 문서 |
-| `!firmware/**` | `firmware` 아래의 모든 파일. 아래의 기기별 설정 JSON은 제외한다. |
+| `!firmware/**` | `firmware` 아래의 파일을 허용한다. 기기별 설정 JSON과 Python 캐시는 뒤의 제외 규칙을 따른다. |
 | `/firmware/update_firmware.json` | 기기별 SDK 경로 등을 저장하는 로컬 업데이트 설정 파일을 제외한다. |
+| `!host/classes/viewer.html` | 실시간·재생 웹 뷰어 화면 |
+| `!host/classes/viewer_controls.js`, `!host/classes/viewer_metrics.js` | 지도·그래프 조작과 성능·통신 표 |
 | `!host/*.py` | `host` 바로 아래의 Python 파일 |
-| `!host/analysis/*.py`, `!host/common/*.py` | 분석 도구와 공용 모듈 디렉토리 바로 아래의 Python 파일 |
+| `!host/analysis/*.py`, `!host/classes/*.py`, `!host/common/*.py` | 분석 도구, 실시간 측위 클래스, 공용 모듈 디렉토리 바로 아래의 Python 파일 |
+| `!host/stages/*.py` | 실행 단계 계약과 교체 가능한 구현 |
 | `!tests/run_tests.sh`, `!tests/run_tests.bat`, `!tests/run_tests.py` | 지정한 테스트 실행 파일 3개 |
 | `!tests/firmware/.gitkeep`, `!tests/firmware/*.py` | `tests/firmware` 바로 아래의 `.gitkeep`와 Python 파일 |
-| `!tests/usb_bandwidth.py` | J20 USB 대역폭 실장비 테스트 실행 파일 |
+| `!tests/hardware/usb_bandwidth.py` | J20 USB와 J9 UART 대역폭 실장비 테스트 |
 | `!tests/host/.gitkeep`, `!tests/host/*.py` | `tests/host` 바로 아래의 `.gitkeep`와 Python 파일 |
+| `__pycache__/`, `*.py[co]` | 저장소 전체에서 Python 캐시 폴더와 바이트코드 파일을 제외한다. |
 
 현재 `!docs`는 폴더 접근을 허용하는 규칙이다. 내부 파일 전체를 허용하는 규칙은 아니다. 폴더 접근은 앞의 `!*/`로도 허용되어 있다.
 
@@ -55,7 +62,7 @@ Git은 빈 폴더 자체를 추적하지 않는다. `.gitkeep`는 폴더를 저�
 
 같은 `.gitignore` 안에서는 나중에 일치하는 규칙이 앞선 규칙을 덮어쓴다. 다만 부모 폴더가 제외되어 있으면 그 안의 파일만 허용하는 규칙으로는 다시 포함할 수 없다. 폴더 접근도 허용되어 있는지 함께 확인해야 한다. [패턴 규칙](https://git-scm.com/docs/gitignore#_pattern_format)
 
-현재 `.venv/`, `.idea/`, `__pycache__/`는 기본적으로 제외한다. 그 뒤의 `!archive/**`, `!/data/calib/**`, `!firmware/**`가 각 허용 범위 안의 파일을 다시 포함하므로, 해당 범위 안의 가상환경과 캐시 파일도 추가할 수 있다.
+`__pycache__/`와 `*.py[co]`를 허용 목록 뒤에 두므로 `archive`, `data/calib`, `firmware` 아래의 Python 캐시도 제외한다. 앞쪽의 `.venv/`, `.idea/` 규칙은 뒤의 경로별 허용 규칙에 따라 덮어쓰일 수 있다.
 
 ## 4. 새로운 파일을 추가하는 절차
 

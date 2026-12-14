@@ -3,12 +3,24 @@
 
 .venv/
 .idea/
-__pycache__/
 
 !README.md
 !.gitignore
-!/scan_update_modules.py
-!/run.config
+!/.gitattributes
+!/scan_update_modules.sh
+/run.config
+!/realtime.sh
+!/view_log.sh
+!/binlog_to_csv.sh
+!/update_firmware.sh
+!/setup.sh
+!/requirements.txt
+!/setup.bat
+!/scan_update_modules.bat
+!/realtime.bat
+!/view_log.bat
+!/binlog_to_csv.bat
+!/update_firmware.bat
 
 !archive/.gitkeep
 !archive/**
@@ -18,6 +30,9 @@ __pycache__/
 !/data/calib/**
 !/data/id/
 !/data/id/**
+!/data/logs/
+/data/logs/*
+!/data/logs/.gitkeep
 
 !docs
 !docs/*.png
@@ -28,12 +43,17 @@ __pycache__/
 
 !host/*.py
 !host/analysis/*.py
+!host/classes/*.py
+!host/classes/viewer.html
+!host/classes/viewer_controls.js
+!host/classes/viewer_metrics.js
 !host/common/*.py
+!host/stages/*.py
 
 !tests/run_tests.sh
 !tests/run_tests.bat
 !tests/run_tests.py
-!tests/usb_bandwidth.py
+!tests/hardware/usb_bandwidth.py
 !tests/firmware/.gitkeep
 !tests/firmware/*.py
 !tests/host/.gitkeep
@@ -41,3 +61,7 @@ __pycache__/
 # Raspberry Pi 5 LED Matrix
 !display/README.md
 !display/tests/*.py
+
+# Python bytecode
+__pycache__/
+*.py[co]

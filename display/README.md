@@ -34,16 +34,18 @@ UWB 지게차–작업자 상대 측위 시스템의 방향별 위험 상태를 
 - Language: Python 3
 - LED Library: `adafruit_blinka_raspberry_pi5_piomatter`
 - Dependencies: `numpy`, `adafruit-blinka`, `Adafruit-Blinka-Raspberry-Pi5-Piomatter`
-- Virtual Environment: `~/venvs/blinka_venv`
+- Virtual Environment: 저장소의 `.venv`
 
-### 가상환경 활성화
+### 가상환경과 LED 의존성 설치
 
 ```bash
 cd ~/uwb-forklift-safety
-source ~/venvs/blinka_venv/bin/activate
+./setup.sh
+source .venv/bin/activate
+python -m pip install adafruit-blinka Adafruit-Blinka-Raspberry-Pi5-Piomatter
 ```
 
-가상환경이 활성화되면 터미널 앞에 `(blinka_venv)`가 나타납니다.
+가상환경을 활성화하면 터미널에 `(.venv)`가 표시됩니다. `sh tests/run_tests.sh`는 같은 환경을 사용합니다.
 
 비활성화:
 
@@ -122,7 +124,7 @@ Y_EDGE = [0, 16, 32]
 ```bash
 cd ~/uwb-forklift-safety
 source ~/venvs/blinka_venv/bin/activate
-python display/tests/01_six_zone.py
+python tests/run_tests.py 5
 ```
 
 ### 02_random_zone.py — 랜덤 색상 테스트
@@ -138,12 +140,12 @@ python display/tests/01_six_zone.py
 ```bash
 cd ~/uwb-forklift-safety
 source ~/venvs/blinka_venv/bin/activate
-python display/tests/02_random_zone.py
+python tests/run_tests.py 6
 ```
 
 두 테스트는 동시에 실행하지 않습니다.
 
-종료는 `Ctrl+C`를 사용하며, 종료 시 전체 LED를 OFF 처리합니다.
+각 테스트는 10초 후 전체 LED를 끕니다. 중간에 끝내려면 `Ctrl+C`를 누릅니다.
 
 ## 6. 현재 구현 상태 및 알려진 문제
 

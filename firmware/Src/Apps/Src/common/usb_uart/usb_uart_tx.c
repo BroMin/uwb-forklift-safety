@@ -171,7 +171,7 @@ uint32_t usb_report_session(void)
     return test_output_ready(false) ? Usb.getPortSession() : 0;
 }
 
-void try_queue_cir_report(uint8_t *data, int len)
+void try_queue_usb_report(uint8_t *data, int len)
 {
     if (usb_report_session() && enqueue_tx_msg(data, len, true) == _NO_ERR)
     {

@@ -1,8 +1,4 @@
 add_library(simpletx STATIC simpletx.c task_simpletx.c)
-if(MY_BOARD STREQUAL "DWM3001CDK")
-  target_sources(simpletx PRIVATE tag_accel.c)
-  target_compile_definitions(simpletx PRIVATE SIMPLETX_TAG_ACCEL=1)
-endif()
 target_include_directories(
   simpletx PRIVATE ${PROJECT_BASE}/Src/UWB ./ ../../Inc ../common ${MY_OS}/
 )

@@ -1,4 +1,4 @@
-#include "tag_accel.h"
+#include "board_accel.h"
 #include "nrf_gpio.h"
 #include "nrf_twim.h"
 #include "qtime.h"
@@ -87,7 +87,7 @@ static void configure_pin(uint32_t pin)
                  NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_S0D1, NRF_GPIO_PIN_NOSENSE);
 }
 
-void tag_accel_start(void)
+void board_accel_start(void)
 {
     if (ACCEL_BUS->ENABLE)
         return;
@@ -113,7 +113,7 @@ void tag_accel_start(void)
     }
 }
 
-void tag_accel_stop(void)
+void board_accel_stop(void)
 {
     if (!sensor_ready)
         return;
@@ -125,7 +125,7 @@ void tag_accel_stop(void)
     nrf_gpio_cfg_default(ACCEL_SDA);
 }
 
-bool tag_accel_read(int16_t axes_mg[3])
+bool board_accel_read(int16_t axes_mg[3])
 {
     if (!sensor_ready)
         return false;

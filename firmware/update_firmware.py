@@ -33,7 +33,7 @@ import zipfile
 from typing import NamedTuple, Optional
 
 
-# JSON 설정 파일을 처음 생성할 때 사용하는 기본값.
+#[1]: 기기별 JSON 설정의 기본값
 DIRECTORY_SDK = Path(r"\DW3_QM33_SDK\SDK\Firmware\DW3_QM33_SDK_1.1.1")
 
 DIRECTORY_SOURCE = Path(__file__).resolve().parent
@@ -44,7 +44,7 @@ BUILD_JOBS       = 4
 DEVICE           = "nrf52833_xxaa"
 FIRMWARE_HEX     = "DWM3001CDK-CLI-FreeRTOS.hex"
 
-# 원본의 이전 빌드 결과와 개발 환경은 임시 SDK에 가져오지 않는다.
+#[2]: 임시 SDK 복사에서 제외할 이전 빌드 결과와 개발 환경
 SDK_IGNORED_NAMES = {"BuildOutput", ".git", ".venv", "__pycache__"}
 
 
@@ -105,6 +105,8 @@ def load_settings():
 
 
 class FirmwareFile(NamedTuple):
+    """SDK에 반영할 프로젝트 파일의 상대경로와 변경 전후 바이트를 담는다."""
+
     source: Path
     relative: Path
     content: bytes
@@ -171,7 +173,7 @@ def run_jlink(executable, commands, *, serial=None, device=None, auto_connect=No
     return output
 
 
-#[1]: Target Boards Scanning & Selection
+#[3]: 업데이트 대상 보드 검색과 선택
 def parse_boards(output):
     """ShowEmuList 출력에서 일련번호와 설명을 추출한다.
 
@@ -225,7 +227,7 @@ def select_boards(boards, requested=None):
     return [serials[index - 1] for index in indices]
 
 
-#[2]: Firmware Files & SDK Build
+#[4]: 프로젝트 파일 반영과 SDK 빌드
 def is_link(path):
     """심볼릭 링크와 Windows junction을 포함한 재분석 지점을 확인한다."""
     if path.is_symlink():
@@ -650,7 +652,7 @@ def build_sdk(sdk, cmake, make, jobs):
     return hex_file
 
 
-#[3]: Selected Boards Firmware Update
+#[5]: 선택한 보드에 펌웨어 기록
 def flash_boards(executable, serials, hex_file):
     """선택한 보드를 차례대로 기록한다. 한 보드라도 실패하면 중단한다."""
     filename = hex_file.as_posix()
@@ -678,7 +680,9 @@ def confirm_path(question):
 
 
 def main():
+    """대상 보드와 파일을 확인한 뒤 임시 SDK를 빌드하고 선택한 보드에 기록한다."""
     try:
+        #[1]: 장치 검색과 대상 선택
         print("장치 검색 중...", flush=True)
         load_settings()
         executable = find_tool("JLink.exe", "JLinkExe")
@@ -688,6 +692,7 @@ def main():
             print("취소했습니다.")
             return 0
 
+        #[2]: SDK 경로와 변경 파일 확인
         sdk = Path(DIRECTORY_SDK).expanduser()
         if not sdk.is_absolute() and not sdk.root:
             raise UpdateError("update_firmware.json의 DIRECTORY_SDK에 SDK 절대경로를 적어주세요.")
@@ -697,10 +702,11 @@ def main():
         if not confirm_path("위 경로와 변경 파일을 확인했습니다. 빌드와 펌웨어 업데이트를 진행할까요?"):
             print("취소했습니다.")
             return 0
+        #[3]: 임시 SDK 빌드와 펌웨어 기록
         cmake, make = check_build_tools()
         with temporary_sdk(sdk, files) as staging:
             hex_file = build_sdk(staging, cmake, make, BUILD_JOBS)
-            # 빌드 중 분리된 보드가 있으면 어떤 보드도 기록하기 전에 중단한다.
+            #[3-1]: 펌웨어를 쓰기 전에 선택한 보드가 모두 연결되어 있는지 다시 확인
             connected = scan_boards(executable)
             select_boards(connected, selected)
             flash_boards(executable, selected, hex_file)

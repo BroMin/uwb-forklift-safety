@@ -11,7 +11,6 @@
  */
 
 /* Includes */
-#include <math.h>
 #include "listener.h"
 #include "deca_dbg.h"
 #include "circular_buffer.h"
@@ -25,17 +24,6 @@
 
 #define NODE_MALLOC qmalloc
 #define NODE_FREE   qfree
-
-/* For 64 MHz PRF the RX code is 9. */
-#define RX_CODE_THRESHOLD 8
-/* Constant A for PRF of 16 MHz. See User Manual for more information. */
-#define ALPHA_PRF_16 113.8
-/* Constant A for PRF of 64 MHz. See User Manual for more information. */
-#define ALPHA_PRF_64 120.7
-/* 10log10(2^21) = 63.2    See User Manual for more information. */
-#define LOG_CONSTANT_C0 63.2
-/* 10log10(2^17) = 51.175  See User Manual for more information. */
-#define LOG_CONSTANT_D0_E0 51.175
 
 /** @brief holds all Listener's process parameters. */
 static listener_info_t *psListenerInfo = NULL;
@@ -63,62 +51,32 @@ static void rxtx_listener_configure(dwt_config_t *pdwCfg, uint16_t frameFilter)
     dwt_configureframefilter(DWT_FF_DISABLE, 0);
 }
 
-static void listener_rssi_cal(int *rsl100, int *fsl100)
+/* Q8.8 dBm to the centi-dBm used by the CLI reports. */
+static int power_centi_dbm(int16_t power)
 {
-    dwt_nlos_alldiag_t all_diag;
-    uint8_t D;
-    dwt_config_t *dwt_config = get_dwt_config();
+    int value = (int)power * 100 / 256;
+    return value >= -12000 && value <= 0 ? value : 0;
+}
 
-    /* All float variables used for recording different diagnostic results and probability. */
-    float ip_alpha, log_constant = 0;
-    float ip_f1, ip_f2, ip_f3, ip_n, ip_cp, ip_rsl, ip_fsl;
-
-    uint32_t dev_id = dwt_readdevid();
-
-    if ((dev_id == (uint32_t)DWT_DW3000_DEV_ID) || (dev_id == (uint32_t)DWT_DW3000_PDOA_DEV_ID))
+static uint16_t listener_diagnostics(int *rsl100, int *fsl100)
+{
+    dwt_cirdiags_t diag = {0};
+    int16_t power;
+    *rsl100 = 0;
+    *fsl100 = 0;
+    if (dwt_readdiagnostics_acc(&diag, DWT_ACC_IDX_IP_M) != DWT_SUCCESS || diag.accumCount == 0)
     {
-        log_constant = LOG_CONSTANT_C0;
+        return UINT16_MAX;
     }
-    else
+    if (dwt_calculate_rssi(&diag, DWT_ACC_IDX_IP_M, &power) == DWT_SUCCESS)
     {
-        log_constant = LOG_CONSTANT_D0_E0;
+        *rsl100 = power_centi_dbm(power);
     }
-
-    /* Select IPATOV to read Ipatov diagnostic registers from API function dwt_nlos_alldiag(). */
-    all_diag.diag_type = IPATOV;
-    dwt_nlos_alldiag(&all_diag);
-    ip_alpha = (dwt_config->rxCode > RX_CODE_THRESHOLD) ? (-(ALPHA_PRF_64 + 1)) : -(ALPHA_PRF_16);
-    /* The number of preamble symbols accumulated.  */
-    ip_n = all_diag.accumCount;
-    /* The First Path Amplitude (point 1) magnitude value (it has 2 fractional bits). */
-    ip_f1 = all_diag.F1 / 4;
-    /* The First Path Amplitude (point 2) magnitude value (it has 2 fractional bits). */
-    ip_f2 = all_diag.F2 / 4;
-    /* The First Path Amplitude (point 3) magnitude value (it has 2 fractional bits). */
-    ip_f3 = all_diag.F3 / 4;
-    ip_cp = all_diag.cir_power;
-
-    D = all_diag.D * 6;
-
-    /* For IPATOV. */
-    ip_n *= ip_n;
-    ip_f1 *= ip_f1;
-    ip_f2 *= ip_f2;
-    ip_f3 *= ip_f3;
-
-    /* For the CIR Ipatov. */
-    ip_rsl = 10 * log10((float)ip_cp / ip_n) + ip_alpha + log_constant + D;
-    ip_fsl = 10 * log10(((ip_f1 + ip_f2 + ip_f3) / ip_n)) + ip_alpha + D;
-    if ((ip_rsl < -120) || (ip_rsl > 0))
+    if (dwt_calculate_first_path_power(&diag, DWT_ACC_IDX_IP_M, &power) == DWT_SUCCESS)
     {
-        ip_rsl = 0;
+        *fsl100 = power_centi_dbm(power);
     }
-    if ((ip_fsl < -120) || (ip_fsl > 0))
-    {
-        ip_fsl = 0;
-    }
-    *rsl100 = (int)(ip_rsl * 100);
-    *fsl100 = (int)(ip_fsl * 100);
+    return diag.FpIndex;
 }
 
 static void listener_timeout_cb(const dwt_cb_data_t *rxd)
@@ -207,12 +165,15 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
             dwt_readrxdata((uint8_t *)&p->msg, p->rxDataLen, 0);
         }
 
-        listener_rssi_cal(&p->rsl100, &p->fsl100);
+        uint16_t fp_index_q6 = listener_diagnostics(&p->rsl100, &p->fsl100);
+#ifndef USB_ENABLE
+        (void)fp_index_q6;
+#endif
         /* RTOS : listenerTask can be not started yet. */
         if (listener_task_started())
         {
 #ifdef USB_ENABLE
-            hold_rx = listener_hold_rx_for_cir(p);
+            hold_rx = listener_hold_rx_for_cir(p, fp_index_q6);
 #endif
             head = (head + 1) & (size - 1);
             /* ISR level : do not need to protect. */

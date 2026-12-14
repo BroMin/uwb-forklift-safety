@@ -1,41 +1,58 @@
-"""DWM3001CDK 일련번호표를 읽고 연결된 USB 시리얼 포트를 찾는다."""
+"""
+DWM3001CDK의 등록 정보와 연결된 USB 포트를 대조해 시리얼 연결을 준비함
+일련번호표 읽기 → 그룹·역할별 포트 찾기 → 시리얼 포트 열기
+"""
+
+from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable
 import json
 import os
 from pathlib import Path
 import re
+from types import ModuleType
+from typing import TYPE_CHECKING, Literal
 
 from .constants import BAUD, J9_USB_VID, J20_USB_ID
+
+if TYPE_CHECKING:
+    from serial.tools.list_ports_common import ListPortInfo
 
 
 SERIAL_MAP = Path(__file__).resolve().parents[2] / "data" / "id" / "usb_serial_numbers.json"
 
 
-# USB 식별자와 일련번호를 정규화한다.
+# USB 포트 식별과 일련번호 비교
 
-def is_j9(port):
+def is_j9(port: ListPortInfo):
+    """USB 열거 결과의 제조사 ID로 J9의 J-Link 포트를 판별함."""
     return port.vid == J9_USB_VID
 
 
-def is_j20(port):
+def is_j20(port: ListPortInfo):
+    """USB 열거 결과의 제조사 ID와 제품 ID로 J20 CDC 포트를 판별함."""
     return (port.vid, port.pid) == J20_USB_ID
 
 
-def j9_serial_number(value):
+def j9_serial_number(value: object):
+    """1~12자리 숫자 문자열의 선행 0을 빼서 등록 번호와 비교함. 형식이 다르면 빈 문자열."""
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
         return value.lstrip("0")
     return ""
 
 
-def j20_serial_number(value):
+def j20_serial_number(value: object):
+    """C~F로 시작하는 12자리 16진수 문자열을 대문자로 맞춤. 형식이 다르면 빈 문자열."""
     if isinstance(value, str) and re.fullmatch(r"[C-F][0-9A-F]{11}", value, re.IGNORECASE):
         return value.upper()
     return ""
 
 
-def unique_json_keys(pairs):
-    """같은 JSON 키를 두 번 선언하면 설정을 거부한다."""
+# JSON 등록표 읽기
+
+def unique_json_keys(pairs: list[tuple[str, object]]):
+    """JSON 객체의 키·값 쌍을 딕셔너리로 변환하고, 키가 반복되면 오류를 냄."""
     result = {}
     for key, value in pairs:
         if key in result:
@@ -44,8 +61,13 @@ def unique_json_keys(pairs):
     return result
 
 
-def load_serial_map(path, warnings):
-    """그룹·역할별 J9/J20 번호와 등록 MODE를 읽는다."""
+def load_serial_map(path: Path, warnings: list[str]):
+    """
+    일련번호표에서 그룹·역할별 J9/J20 번호와 등록 MODE를 읽음
+    path: 등록표 경로, warnings: 읽기·검증 경고를 추가할 목록
+    반환: {(그룹, 역할): (J9 번호, J20 번호)}, {(그룹, 역할): MODE}
+    """
+    #[1]: 등록표를 열고 JSON 객체인지 확인함
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
     except FileNotFoundError:
@@ -57,6 +79,7 @@ def load_serial_map(path, warnings):
         warnings.append(f"{path.name}의 최상위 항목은 코드별 객체여야 합니다.")
         return {}, {}
 
+    #[2]: 그룹과 역할을 순회하며 번호와 MODE를 모음
     serial_map = {}
     mode_values = {}
     for group, modules in data.items():
@@ -68,6 +91,7 @@ def load_serial_map(path, warnings):
             if not isinstance(entry, dict):
                 warnings.append(f"{group}-{role} 항목은 J9/J20 객체여야 합니다.")
                 continue
+            #---[2-1]: J9/J20 번호를 비교용 형식으로 바꾸고, 미등록 값은 빈 문자열로 보관함
             numbers = []
             for port, normalize in (("J9", j9_serial_number), ("J20", j20_serial_number)):
                 value = entry.get(port)
@@ -77,9 +101,11 @@ def load_serial_map(path, warnings):
                 if number:
                     use_by_number[port, number].append(role)
                 numbers.append(number)
+            #---[2-2]: 번호 쌍과 등록된 MODE를 각각 보관함
             serial_map[group, role] = tuple(numbers)
             if entry.get("MODE") not in (None, "", "-"):
                 mode_values[group, role] = entry["MODE"]
+        # 같은 그룹 안에서 동일한 포트 종류와 번호를 둘 이상의 역할에 등록했는지 확인함
         for (port, number), roles in use_by_number.items():
             if len(roles) > 1:
                 codes = ", ".join(f"{group}-{role}" for role in roles)
@@ -87,8 +113,25 @@ def load_serial_map(path, warnings):
     return serial_map, mode_values
 
 
-def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=(), serial_map_path=SERIAL_MAP):
-    """한 그룹에서 일련번호가 유일하게 일치하는 역할별 포트를 반환한다."""
+# 역할별 포트 검색과 연결
+
+def find_uwb_ports(
+    list_ports: ModuleType,
+    group: str,
+    roles: Iterable[str],
+    *,
+    transport: Literal["J9", "J20"] = "J20",
+    optional_roles: Collection[str] = (),
+    serial_map_path: Path = SERIAL_MAP,
+):
+    """
+    지정한 그룹의 일련번호표와 현재 USB 목록을 대조해 역할별 포트를 찾음
+    list_ports: comports()를 제공하는 pyserial 모듈, group: PI4 같은 그룹 코드
+    roles: 확인할 역할, optional_roles: 미연결 경고를 생략할 역할
+    transport: 조회할 커넥터, serial_map_path: 일련번호표 경로
+    반환: {역할: 포트 경로}, {역할: 등록 번호}, 경고 목록
+    """
+    #[1]: 선택한 그룹에서 J9 또는 J20 번호만 꺼냄
     warnings = []
     serial_map, _ = load_serial_map(serial_map_path, warnings)
     port_index, normalize, is_connector = {
@@ -101,12 +144,14 @@ def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=
         warnings.append(f"{serial_map_path.name}에 {group} 그룹이 없습니다.")
         return {}, registered, warnings
 
+    #[2]: 등록 번호의 중복 횟수를 세고, 연결된 포트를 같은 일련번호 형식으로 모음
     counts = Counter(number for number in registered.values() if number)
     devices = defaultdict(list)
     for port in list_ports.comports():
         if is_connector(port) and (number := normalize(port.serial_number)):
             devices[number].append(port.device)
 
+    #[3]: 등록과 연결 양쪽에서 번호가 하나씩 일치하는 역할만 선택함
     selected = {}
     for role in (*roles, *optional_roles):
         number = registered.get(role)
@@ -127,12 +172,20 @@ def find_uwb_ports(list_ports, group, roles, *, transport="J20", optional_roles=
     return selected, registered, warnings
 
 
-def open_serial_port(serial, port, *, timeout, baudrate=BAUD, write_timeout=None):
-    """시리얼 포트를 열기 전에 DTR을 설정해 J20 CDC 수신을 준비한다."""
+def open_serial_port(
+    serial: ModuleType, port: str, *, timeout: float | None, baudrate: int = BAUD, write_timeout: float | None = None,
+):
+    """
+    지정한 경로의 시리얼 포트를 열어 연결 객체를 반환함
+    serial: Serial을 제공하는 pyserial 모듈, port: 장치 경로
+    timeout/write_timeout: 읽기·쓰기 대기 시간 [s], baudrate: 시리얼 설정값 [baud]
+    """
+    #[1]: 읽기·쓰기 조건을 설정함. POSIX에서는 다른 프로세스와 포트가 겹치지 않도록 단독으로 엶
     connection = serial.Serial(
         baudrate=baudrate, timeout=timeout, write_timeout=write_timeout,
         exclusive=True if os.name == "posix" else None,
     )
+    #[2]: J20 CDC가 포트 열림을 인식하도록 연결을 열기 전에 DTR을 올림
     connection.dtr = True
     connection.rts = False
     connection.port = port

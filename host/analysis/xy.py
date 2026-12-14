@@ -37,11 +37,11 @@ from .position import ANCHORS, MASTER, SLAVES, build_models, parse, unwrap_seq
 
 NAMES = (MASTER, *SLAVES)
 A = np.array([ANCHORS[n] for n in NAMES], dtype=np.float64)
-# 이 분석 도구는 역행렬을 계산할 때 앵커 배치를 검증한다.
+#[1]: 이 분석 도구는 역행렬을 계산할 때 앵커 배치를 검증한다.
 estimate_xy = make_xy_solver(A, check_rank=False)
 
 
-# 원시 보고에서 왕복 측정량과 거리차를 얻는다.
+#[2]: 원시 보고에서 왕복 측정량과 거리차를 얻는다.
 
 def extract(path):
     """로그에서 ToF1 중앙값과 TDoA 중앙값을 뽑는다."""
@@ -112,7 +112,7 @@ def extract(path):
         rep.append((g, r[0], g_ss[k], r[2], r[3]))
         k += 1
 
-    # --- 태그 시계 모델 (256 배수 정렬 + 불연속 최장구간)
+    #[1]: 태그 시계 모델 (256 배수 정렬 + 불연속 최장구간)
     best = None
     span = max(1, len(tx))
     for c in range(-(span // SEQ_WRAP + 4), span // SEQ_WRAP + 5):
@@ -144,7 +144,7 @@ def extract(path):
     mt = [p[0] for p in pts]
     mo = [p[1] for p in pts]
 
-    # --- ToF1
+    #[2]: ToF1
     tofs = []
     for gb, t1, _, t4, pseq in rep:
         gp = gb - ((gb - pseq) % SEQ_WRAP)
@@ -166,10 +166,10 @@ def extract(path):
     t = t[np.abs(t - med) < 3 * mad]
     tof1 = float(np.median(t)) * CNT_M
 
-    # --- TDoA (position 재사용)
+    #[3]: TDoA (position 재사용)
     tx2, sync2, tags2 = parse(path)
     models, _ = build_models(tx2, sync2, CLOCK_WINDOW)
-    # 비트 오류로 MAC 이 깨진 프레임이 섞일 수 있다.
+    #[4]: 비트 오류로 MAC 이 깨진 프레임이 섞일 수 있다.
     # 가장 많이 잡힌 태그를 고른다.
     mac = max(tags2, key=lambda m: sum(len(v) for v in tags2[m].values()))
     tag = tags2[mac]
@@ -195,7 +195,7 @@ def extract(path):
     return {'tof1': tof1, 'tdoa': np.array(tdoa), 'n': len(t)}
 
 
-# 좌표 계산과 실측점 보정
+#[3]: 좌표 계산과 실측점 보정
 
 def solve(tof1, tdoa, K, DELTA, gn=8):
     """보정값을 적용해 마스터까지의 거리와 태그 좌표를 계산한다."""
@@ -205,6 +205,7 @@ def solve(tof1, tdoa, K, DELTA, gn=8):
 
 
 def main():
+    """측위 로그 하나를 분석하거나 참값을 지정한 여러 로그로 보정값을 계산한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument('log', nargs='?')
     ap.add_argument('--k', type=float, default=None)
@@ -233,6 +234,7 @@ def main():
             sys.exit(1)
 
         def cost(K, D):
+            """보정 후보에 따른 계산 좌표와 참값의 오차를 계산한다."""
             s = 0.0
             for e, t in data:
                 p, _ = solve(e['tof1'], e['tdoa'], K, D)

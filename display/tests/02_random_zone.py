@@ -1,9 +1,12 @@
+"""Pi 5 LED 매트릭스의 여섯 구역 색상을 1초마다 바꾼다."""
+
+import argparse
 import time
 import random
 import numpy as np
 import adafruit_blinka_raspberry_pi5_piomatter as piomatter
 
-# Panel configuration
+#[1]: 패널 해상도와 하드웨어 설정
 WIDTH = 64
 HEIGHT = 32
 
@@ -25,7 +28,7 @@ matrix = piomatter.PioMatter(
     geometry=geometry
 )
 
-# RBG color correction
+#[2]: 패널 보정 색상과 구역 경계
 OFF = (0, 0, 0)
 
 COLORS = {
@@ -48,12 +51,12 @@ previous_colors = [[None] * 3 for _ in range(2)]
 
 
 def update_random_zones():
+    """각 구역의 직전 색을 제외한 후보 중에서 새 색을 골라 표시한다."""
     framebuffer[:] = OFF
 
     for row in range(2):
         for col in range(3):
 
-            # Choose a different color from previous state
             available = [
                 name for name in COLORS
                 if name != previous_colors[row][col]
@@ -74,7 +77,7 @@ def update_random_zones():
 
     print()
 
-    # 1-pixel black boundaries
+    #[1]: 구역 사이 1픽셀 소등
     framebuffer[16, :, :] = OFF
     framebuffer[:, 21, :] = OFF
     framebuffer[:, 43, :] = OFF
@@ -82,15 +85,25 @@ def update_random_zones():
     matrix.show()
 
 
-try:
-    print("Random 6-zone display running")
-    print("Ctrl+C to exit")
+def main():
+    """--seconds에 지정한 양의 정수 시간만큼 색을 갱신한다. 생략하면 Ctrl+C까지 유지한다."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, help="점등 시간 [초]")
+    args = parser.parse_args()
+    if args.seconds is not None and args.seconds <= 0:
+        parser.error("--seconds는 양의 정수여야 합니다.")
+    deadline = time.monotonic() + args.seconds if args.seconds is not None else float("inf")
+    try:
+        print("Random 6-zone display running")
+        print("Ctrl+C to exit")
+        while (remaining := deadline - time.monotonic()) > 0:
+            update_random_zones()
+            time.sleep(min(INTERVAL, remaining))
+    finally:
+        framebuffer[:] = OFF
+        matrix.show()
+        print("Display OFF")
 
-    while True:
-        update_random_zones()
-        time.sleep(INTERVAL)
 
-finally:
-    framebuffer[:] = OFF
-    matrix.show()
-    print("Display OFF")
+if __name__ == "__main__":
+    main()

@@ -11,31 +11,97 @@
 #include "qplatform.h"
 #include "EventManager.h"
 #include "deca_dbg.h"
-#ifdef SIMPLETX_TAG_ACCEL
-#include "tag_accel.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "qirq.h"
+#include <stdio.h>
+#include <string.h>
+#ifdef BOARD_ACCEL_ENABLED
+#include "board_accel.h"
 #endif
 
 #define SIMPLETX_TASK_STACK_SIZE 2048
-#define TX_INTERVAL_MS 75
+#define TX_INTERVAL_MS 75U
+#define TX_SLEEP_SLICE_MS 20U
+#define IDLE_SYNC_INTERVAL_MS 200U
+#ifdef BOARD_ACCEL_ENABLED
+#define TAG_IMU_DEFAULT 1U
+#else
+#define TAG_IMU_DEFAULT 0U
+#endif
 
 static struct qthread *simpletx_thread = NULL;
 static uint8_t *simpletx_stack = NULL;
 static volatile int simpletx_exit = 0;
+/* Period and IMU enable are read together by the TX task. */
+static volatile uint32_t tag_settings = (TX_INTERVAL_MS << 1) | TAG_IMU_DEFAULT;
+static uint32_t tag_period_request_id;
+
+static bool apply_wireless_period(const tag_period_t *period)
+{
+    if (period->request_id == tag_period_request_id)
+    {
+        return false;
+    }
+    unsigned int lock = qirq_lock();
+    tag_period_request_id = period->request_id;
+    tag_settings = ((uint32_t)period->period_ms << 1) | (tag_settings & 1U);
+    qirq_unlock(lock);
+    return true;
+}
 
 static void SimpleTXTask(void *arg)
 {
     (void)arg;
-    simpletx_exit = 0;
-#ifdef SIMPLETX_TAG_ACCEL
-    tag_accel_start();
+#ifdef BOARD_ACCEL_ENABLED
+    bool imu_started = false;
 #endif
+    const uint32_t tick_rate = configTICK_RATE_HZ;
     while (!simpletx_exit) {
-        simpletx_send_frame();
-        // Let the UART control and flush tasks run between sends.
-        qtime_msleep_yield(TX_INTERVAL_MS);
+        const uint32_t settings = tag_settings;
+        tag_period_t period = {tag_period_request_id, (uint16_t)(settings >> 1)};
+        const bool use_imu = (settings & 1U) != 0;
+#ifdef BOARD_ACCEL_ENABLED
+        if (use_imu != imu_started)
+        {
+            if (use_imu) board_accel_start();
+            else board_accel_stop();
+            imu_started = use_imu;
+        }
+#endif
+        const uint32_t started = (uint32_t)qtime_get_uptime_ticks();
+        simpletx_send_frame(&period, use_imu);
+        apply_wireless_period(&period);
+        /* Wait from this Blink's start and listen for changes during long periods. */
+        uint32_t effective_settings = tag_settings;
+        uint32_t next_idle_listen_ms = IDLE_SYNC_INTERVAL_MS;
+        bool slept = false;
+        while (!simpletx_exit && tag_settings == effective_settings)
+        {
+            const uint32_t elapsed_ticks = (uint32_t)qtime_get_uptime_ticks() - started;
+            const uint32_t elapsed_ms = elapsed_ticks * 1000U / tick_rate;
+            const uint32_t period_ms = effective_settings >> 1;
+            if (elapsed_ms >= period_ms)
+                break;
+            const uint32_t remaining = period_ms - elapsed_ms;
+            if (elapsed_ms >= next_idle_listen_ms && remaining >= SIMPLETX_IDLE_LISTEN_MS)
+            {
+                next_idle_listen_ms = elapsed_ms + IDLE_SYNC_INTERVAL_MS;
+                simpletx_listen_while_idle(&period);
+                if (apply_wireless_period(&period))
+                {
+                    effective_settings = tag_settings;
+                }
+                continue;
+            }
+            qtime_msleep_yield(remaining < TX_SLEEP_SLICE_MS ? remaining : TX_SLEEP_SLICE_MS);
+            slept = true;
+        }
+        if (!slept && !simpletx_exit)
+            qtime_msleep_yield(1);
     }
-#ifdef SIMPLETX_TAG_ACCEL
-    tag_accel_stop();
+#ifdef BOARD_ACCEL_ENABLED
+    board_accel_stop();
 #endif
     simpletx_exit = 2;
     while (simpletx_exit == 2) qtime_msleep_yield(1);
@@ -64,6 +130,7 @@ void simpletx_helper(void const *argument)
         diag_printf("TAG: qmalloc failed\r\n");
         return;
     }
+    simpletx_exit = 0;
     simpletx_thread = qthread_create(SimpleTXTask, NULL, "SimpleTX",
                                      simpletx_stack, SIMPLETX_TASK_STACK_SIZE, PRIO_RxTask);
     if (!simpletx_thread) {
@@ -74,8 +141,32 @@ void simpletx_helper(void const *argument)
     diag_printf("TAG: thread ok\r\n");
 }
 
+REG_FN(f_tagcfg)
+{
+    const char *args = text + strcspn(text, " \t");
+    args += strspn(args, " \t");
+    if (*args)
+    {
+        unsigned imu, period_ms;
+        char extra;
+        if (strpbrk(args, " \t") == NULL || sscanf(args, "%1u %5u %c", &imu, &period_ms, &extra) != 2 ||
+            imu > TAG_IMU_DEFAULT || period_ms < 1 || period_ms > TAG_PERIOD_MAX_MS)
+            return CMD_FN_RET_KO;
+        tag_settings = (period_ms << 1) | imu;
+    }
+    const uint32_t settings = tag_settings;
+    diag_printf("TAGCFG: %u %u\r\n", (unsigned)(settings & 1U), (unsigned)(settings >> 1));
+    return CMD_FN_RET_OK;
+}
+
+const struct command_s known_subcommands_simpletx[] __attribute__((section(".known_app_subcommands"))) = {
+    {"TAGCFG", mAPP, f_tagcfg, "Read/set tag settings: TAGCFG <imu 0/1> <period ms>"},
+};
+static const struct subcommand_group_s simpletx_subcommands = {
+    "SIMPLETX Options", known_subcommands_simpletx, 1};
+
 const app_definition_t known_app_simpletx[] __attribute__((section(".known_apps"))) = {
-    {"SIMPLETX", mAPP, simpletx_helper, simpletx_terminate, waitForCommand, command_parser, NULL}
+    {"SIMPLETX", mAPP, simpletx_helper, simpletx_terminate, waitForCommand, command_parser, &simpletx_subcommands}
 };
 
 REG_FN(f_simpletx)

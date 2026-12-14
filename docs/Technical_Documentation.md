@@ -340,12 +340,22 @@ if (g_sync_master) {
 
 | 파일 | 용도 |
 |---|---|
-| `logger.py` | RX1~RX4의 J20 보고를 앵커 이름과 함께 한 파일에 기록 |
+| `realtime.py` | `device_group`에 맞춰 J20 앵커 수신, CIR 수집, 실시간 측위·웹 표시와 선택적 로그 저장 |
+| `view_log.py` | 바이너리 로그의 좌표·IMU·CIR을 브라우저에서 재생 |
+| `binlog_to_csv.py` | 바이너리 로그의 종류·앵커·시간 범위를 지정해서 CSV로 변환 |
+| `analysis/replay.py` | 바이너리 로그 또는 기존 TXT·CSV로 좌표·산포 재계산 |
 | `analysis/position.py` | 배치 분석 — 로그 파일 → 동기 품질과 좌표 |
-| `realtime.py` | **실시간 측위** — `run.config`에서 선택한 시리얼 포트 수신, CSV 저장, 그래프 |
 | `uwb_sync_analysis.py` | 동기 품질 분석 (외부 비콘 방식용, 참고) |
 | `uwb_benchmark.py` | 연산 부하 측정 |
 | `tsync_offset.py` / `tsync_analysis.py` | CLI TSYNC 검증 (기각된 방식, 근거 보존) |
+
+`run.config`의 `save_logs`가 `true`이면 좌표, 센서와 앵커 원문을 `data/logs`의 실행별 `.binlog`에 저장한다.
+파일 헤더에는 형식 버전, 측위 설정, 장치 식별 정보, 호스트 버전과 시작 시각을 둔다.
+각 레코드에는 종류·앵커·호스트 시각·단조 시계 [ns]·길이·CRC를 붙인다.
+펌웨어의 `STAT`·`LSTAT` 응답과 호스트 누적 카운터를 별도 레코드로 남긴다.
+CIR에는 디코딩한 I/Q를 넣고, 태그 가속도는 세 축 정수 [mg]로 저장한다.
+`save_logs`가 `false`여도 실시간 웹 화면에 좌표와 센서 데이터가 표시된다.
+좌표를 다시 구할 때는 저장소 루트에서 `python3 -m host.analysis.replay <로그 경로>`를 실행한다.
 
 ---
 
@@ -418,8 +428,8 @@ if (g_sync_master) {
 | 이상치 (P95 71.6cm) | 원인 미규명 | `rsl` 필터로 개선되는지 확인 |
 | 태그 참값 | "대략 (−1.3, −0.2)" | cm 단위 실측 |
 
-`realtime.py` 는 **보정 전 원시 dt 를 CSV 에 저장**하므로, δ 가 확정되면
-`--replay` 로 기존 데이터를 전부 재계산할 수 있다.
+`realtime.py`는 보정 전 시각차와 왕복 측정량을 CSV에 저장한다.
+δ가 확정되면 `python3 -m host.analysis.replay <측위 CSV 경로> --delta <미터>`로 재계산할 수 있다.
 
 ### 9-2. 구조적 한계
 

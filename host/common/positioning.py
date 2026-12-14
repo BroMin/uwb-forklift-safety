@@ -1,67 +1,137 @@
-"""실시간 측위와 로그 분석이 공유하는 시각 및 좌표 계산."""
+"""실시간 측위와 로그 재계산이 공유하는 시각·좌표 계산.
+
+#[1]: 실행 시작 시 앵커 좌표와 보정값을 읽고, 거리로부터 좌표를 구할 행렬과 앵커 간 전파 시간을 준비한다.
+#[2]: Tracker가 동기 표본으로 시계 오프셋을 예측하고, 보정한 수신 시각을 앵커별 거리로 환산한다.
+#[3]: 거리에서 선형 최소제곱으로 초기 좌표를 구한다. 실시간과 재계산은 거리 잔차를 반복 보정한다.
+#[4]: 계산한 좌표의 중앙값과 P95 거리를 구해 산포를 요약한다.
+"""
+
+from bisect import bisect_right
+from operator import itemgetter
 
 import numpy as np
 
-from .constants import C, U
+from .constants import C, CLOCK_MAX_AGE_S, U
 
 
-def tof_cnt(p, q):
-    """두 좌표 [m] 사이의 전파 시간을 UWB 카운트 단위로 환산한다."""
+def prepare_positioning(config, tag_k: float | None, delta: float | None, *, positioner=None):
+    """실행에 사용할 거리 보정값과 좌표 계산 함수를 준비한다.
+
+    입력
+        config (RunConfig)          — 앵커 순서·좌표와 기본 보정값
+        tag_k, delta (float | None) — 태그 왕복 측정량과 슬레이브 거리차 보정값 [m]
+        positioner (Positioner | None) — 선택한 좌표 계산 모듈
+    """
+    tag_k = config.tag_k_m if tag_k is None else tag_k
+    delta = config.ant_delay_m if delta is None else delta
+    if not (np.isfinite(tag_k) and np.isfinite(delta)):
+        raise ValueError('--delta와 --k에는 유한한 값을 지정하세요.')
+    if positioner is not None:
+        return tag_k, delta, positioner.build(config)
+    roles = (config.master, *config.slaves)
+    return tag_k, delta, make_xy_solver([config.anchor_positions_m[name] for name in roles])
+
+
+def tof_cnt(p, q) -> float:
+    """앵커 좌표 p, q (각각 길이 2인 배열 [m]) 사이의 전파 시간을 UWB 카운트로 반환한다."""
     return float(np.hypot(p[0] - q[0], p[1] - q[1]) / C / U)
 
 
-def fit_predict(xs, ys, x, *, min_samples=2):
-    """첫 표본을 원점으로 옮겨 선형회귀를 풀고 x에서의 값을 예측한다."""
+def fit_predict(xs, ys, x, *, min_samples: int = 2):
+    """동기 표본에 선형 회귀를 적용해 x에서의 시계 오프셋을 예측한다.
+
+    입력
+        xs, ys (시퀀스) — 시각과 대응하는 오프셋 [count]
+        x (int | float) — 예측할 시각 [count]
+        min_samples (int) — 필요한 최소 표본 수
+    """
     n = len(xs)
     if n < min_samples:
         return np.nan
+
+    #[1]: 큰 시각값을 실수로 변환하기 전에 첫 표본을 빼서 정밀도를 보존
     x0, y0 = xs[0], ys[0]
-    a = np.fromiter((value - x0 for value in xs), float, n)
-    b = np.fromiter((value - y0 for value in ys), float, n)
-    sa = a.sum()
-    d = n * (a @ a) - sa * sa
-    if d == 0:
+    times   = np.fromiter((value - x0 for value in xs), float, n)
+    offsets = np.fromiter((value - y0 for value in ys), float, n)
+    time_sum = times.sum()
+    denominator = n * (times @ times) - time_sum * time_sum
+    if denominator == 0:
         return np.nan
-    k = (n * (a @ b) - sa * b.sum()) / d
-    return y0 + k * (x - x0) + (b.sum() - k * sa) / n
+
+    #[2]: 기울기와 절편으로 요청 시각의 오프셋 계산
+    offset_sum = offsets.sum()
+    slope = (n * (times @ offsets) - time_sum * offset_sum) / denominator
+    return y0 + slope * (x - x0) + (offset_sum - slope * time_sum) / n
 
 
-# 거리에서 좌표로
+def latest_sync_offset(samples: list, timestamp: int) -> int | None:
+    """시각순 Sync 표본 samples에서 timestamp 이하의 가장 최근 실측 오프셋 [count]을 구한다."""
+    index = bisect_right(samples, timestamp, key=itemgetter(0)) - 1
+    if index < 0:
+        return None
+    received, offset = samples[index]
+    return offset if (timestamp - received) * U <= CLOCK_MAX_AGE_S else None
 
-def _linear_terms(positions):
-    return 2.0 * (positions[1:] - positions[0]), (positions ** 2).sum(1)
+
+def _linear_geometry(positions: np.ndarray):
+    """positions (앵커 좌표 배열 [m])에서 기준 앵커를 뺀 좌표와 제곱거리 항을 구한다."""
+    position_sq = (positions ** 2).sum(axis=1)
+    return 2.0 * (positions[1:] - positions[0]), position_sq[1:] - position_sq[0]
 
 
-def _range_rhs(position_sq, ranges):
-    # 첫 앵커의 제곱거리 식을 나머지에서 빼 공통 이차항을 없앤다.
-    return position_sq[1:] - position_sq[0] - ranges[1:]**2 + ranges[0]**2
+def _range_rhs(position_sq_diff: np.ndarray, ranges):
+    """앵커 제곱거리 차와 ranges (측정 거리 [m])로 선형 방정식의 우변을 만든다."""
+    return position_sq_diff - ranges[1:]**2 + ranges[0]**2
 
 
 def solve_xy(positions, ranges):
-    """주어진 앵커 좌표와 거리 [m]로 선형 최소제곱 해를 구한다."""
-    matrix, position_sq = _linear_terms(np.asarray(positions, dtype=np.float64))
-    rhs = _range_rhs(position_sq, np.asarray(ranges, dtype=np.float64))
+    """positions (앵커 좌표 배열 [m])와 ranges (거리 배열 [m])로 선형 최소제곱 좌표를 계산한다."""
+    matrix, position_sq_diff = _linear_geometry(np.asarray(positions, dtype=np.float64))
+    rhs = _range_rhs(position_sq_diff, np.asarray(ranges, dtype=np.float64))
     return np.linalg.lstsq(matrix, rhs, rcond=None)[0]
 
 
-def make_xy_solver(positions, *, check_rank=True):
-    """앵커 배치로 행렬을 한 번 계산하고, 거리 배열을 받는 좌표 함수를 만든다."""
+def make_xy_solver(positions, *, check_rank: bool = True):
+    """positions (앵커 좌표 배열 [m])로 반복 측위에 쓸 함수를 만든다.
+
+    check_rank가 참이면 앵커 배치로 2차원 좌표를 구할 수 있는지 먼저 검사한다.
+    """
+    #[1]: 고정된 앵커 배치에서 초기 좌표를 구하는 항을 한 번만 계산
     positions = np.asarray(positions, dtype=np.float64)
-    matrix, position_sq = _linear_terms(positions)
+    matrix, position_sq_diff = _linear_geometry(positions)
     if check_rank and np.linalg.matrix_rank(matrix) != 2:
         raise ValueError('앵커 배치로 2차원 좌표를 계산할 수 없습니다.')
     projection = np.linalg.inv(matrix.T @ matrix) @ matrix.T
 
-    def estimate_xy(ranges, iterations=6):
-        # 선형 초기해에서 시작해 각 앵커까지의 거리 잔차를 줄인다.
-        point = projection @ _range_rhs(position_sq, ranges)
+    def estimate_xy(ranges, iterations: int = 6):
+        """ranges (앵커별 거리 배열 [m])로 초기 좌표를 구하고 iterations회 반복 보정한다."""
+        #[1-1]: 선형 초기 좌표에서 앵커별 거리 잔차를 반복 보정
+        point = projection @ _range_rhs(position_sq_diff, ranges)
         for _ in range(iterations):
             offsets = point - positions
             distances = np.linalg.norm(offsets, axis=1)
             try:
-                point = point - np.linalg.lstsq(offsets / distances[:, None], distances - ranges, rcond=None)[0]
+                correction = np.linalg.lstsq(offsets / distances[:, None], distances - ranges, rcond=None)[0]
             except np.linalg.LinAlgError:
                 break
+            point = point - correction
         return point
 
     return estimate_xy
+
+
+def position_spread(points):
+    """좌표 중앙값과 중앙값으로부터의 평균 거리(P95 미만), P95 거리를 미터 단위로 반환한다.
+
+    입력
+        points (array-like) — 한 개 이상의 (x, y) 좌표 [m], 형태 (N, 2)
+    """
+    xy = np.asarray(points, dtype=float)
+    if not len(xy):
+        raise ValueError('좌표 데이터가 한 행도 없습니다.')
+    median_xy = np.median(xy, axis=0)
+    offsets_m = np.hypot(xy[:, 0] - median_xy[0], xy[:, 1] - median_xy[1])
+    p95_m = np.percentile(offsets_m, 95)
+    inliers = offsets_m[offsets_m < p95_m]
+    mean_m = inliers.mean() if inliers.size else p95_m
+    return median_xy, mean_m, p95_m
