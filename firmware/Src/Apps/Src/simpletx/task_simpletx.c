@@ -58,6 +58,11 @@ static void SimpleTXTask(void *arg)
 #endif
     const uint32_t tick_rate = configTICK_RATE_HZ;
     while (!simpletx_exit) {
+        if (simpletx_run_bench())
+        {
+            perf_poll();
+            continue;
+        }
         const uint32_t settings = tag_settings;
         tag_period_t period = {tag_period_request_id, (uint16_t)(settings >> 1)};
         const bool use_imu = (settings & 1U) != 0;
@@ -147,6 +152,17 @@ void simpletx_helper(void const *argument)
     diag_printf("TAG: thread ok\r\n");
 }
 
+REG_FN(f_bench)
+{
+    unsigned interval, count, hz;
+    char extra;
+    if (sscanf(text, "%*s %6u %5u %3u %c", &interval, &count, &hz, &extra) != 3 ||
+        !simpletx_bench(interval, count, hz))
+        return CMD_FN_RET_KO;
+    diag_printf("BENCH: %u %u %u\r\n", interval, count, hz);
+    return CMD_FN_RET_OK;
+}
+
 REG_FN(f_tagcfg)
 {
     const char *args = text + strcspn(text, " \t");
@@ -166,10 +182,11 @@ REG_FN(f_tagcfg)
 }
 
 const struct command_s known_subcommands_simpletx[] __attribute__((section(".known_app_subcommands"))) = {
+    {"BENCH", mAPP, f_bench, "Single tag: BENCH <us> <count> <Hz>"},
     {"TAGCFG", mAPP, f_tagcfg, "Read/set tag settings: TAGCFG <imu 0/1> <period ms>"},
 };
 static const struct subcommand_group_s simpletx_subcommands = {
-    "SIMPLETX Options", known_subcommands_simpletx, 1};
+    "SIMPLETX Options", known_subcommands_simpletx, 2};
 
 const app_definition_t known_app_simpletx[] __attribute__((section(".known_apps"))) = {
     {"SIMPLETX", mAPP, simpletx_helper, simpletx_terminate, waitForCommand, command_parser, &simpletx_subcommands}

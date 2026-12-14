@@ -97,12 +97,14 @@ uint32_t listener_get_cir_window(void)
 static bool is_tag_blink(const rx_listener_pckt_t *packet)
 {
     const uint8_t *data = packet->msg.data;
-    return (packet->rxDataLen == 23 || packet->rxDataLen == 31 || packet->rxDataLen == 39 ||
+    unsigned len = packet->rxDataLen;
+    bool batch = len >= 43 && len <= 127 && (len-43)%6 == 0 && data[27] == 0xa8 && data[28] == 1;
+    return (batch || packet->rxDataLen == 23 || packet->rxDataLen == 31 || packet->rxDataLen == 39 ||
             packet->rxDataLen == 31 + SYNC_ID_BYTES || packet->rxDataLen == 39 + SYNC_ID_BYTES) &&
            data[0] == 0x41 && data[1] == 0x88 &&
            data[3] == 0x26 && data[4] == 0x00 &&
            data[5] == 0xFF && data[6] == 0xFF &&
-           data[7] == 0x02 && data[8] == 0x00;
+           (data[8] || data[7] >= 2) && !(data[7] == 0xff && data[8] == 0xff);
 }
 
 #ifdef BOARD_ACCEL_ENABLED

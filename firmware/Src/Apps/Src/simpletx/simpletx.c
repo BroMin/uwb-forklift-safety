@@ -30,6 +30,127 @@
  *    idx 15~20 ≠ 0  →  동기 프레임 수신 성공
  * ------------------------------------------------------------------ */
 
+#include "usb_uart_tx.h"
+
+#ifndef TAG_MAC
+#define TAG_MAC 2U
+#endif
+static volatile uint16_t tag_mac = TAG_MAC;
+static volatile unsigned bench_left;
+static unsigned bench_interval, bench_rate;
+static uint32_t bench_target;
+static bool bench_start;
+
+static uint32_t ticks_us(unsigned us)
+{
+    return (uint32_t)((uint64_t)us * 1248U / 5U);
+}
+
+/* 41 bytes of metadata and two FCS bytes leave room for 14 xyz triples. */
+static uint8_t blink[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff};
+static void transmit(uint32_t target, uint16_t version, uint32_t sync_id, const uint8_t rx[5])
+{
+    perf_sample_t *obs = perf_tag_begin(blink[2]);
+    uint16_t mac = tag_mac, hz = board_accel_hz(), lost = board_accel_drops();
+    if (obs)
+        obs->r.mac = mac;
+    accel_sample_t samples[14];
+    unsigned count = board_accel_peek(samples, 14, obs);
+    memcpy(blink+7, &mac, 2);
+    blink[15] = (uint8_t)sync_id;
+    for (unsigned i = 0; i < 5; ++i)
+        blink[16+i] = rx ? rx[4-i] : 0;
+    sync_id_write(blink+21, sync_id);
+    blink[27] = 0xa8;
+    blink[28] = 1;
+    memcpy(blink+29, &version, 2);
+    memcpy(blink+31, &hz, 2);
+    memset(blink+33, 0, 6);
+    if (count)
+    {
+        memcpy(blink+33, &samples[0].seq, 2);
+        memcpy(blink+35, &samples[0].stamp, 4);
+    }
+    memcpy(blink+39, &lost, 2);
+    for (unsigned i = 0; i < count; ++i)
+        memcpy(blink+41+6*i, samples[i].xyz, 6);
+    unsigned len = 43+6*count;
+    dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+    dwt_writetxdata(len-2, blink, 0);
+    dwt_writetxfctrl(len, 0, 0);
+    dwt_setdelayedtrxtime(target);
+    bool ok = (int32_t)(target - dwt_readsystimestamphi32()) > 0 &&
+              dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
+    while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
+    {
+        int32_t left = (int32_t)(target - dwt_readsystimestamphi32());
+        if (left > (int32_t)ticks_us(2000))
+            qtime_msleep_yield(1);
+        if (left < -(int32_t)ticks_us(3000))
+            ok = false;
+    }
+    if (ok)
+    {
+        uint8_t actual[5];
+        dwt_readtxtimestamp(actual);
+        blink[9] = blink[2]++;
+        for (unsigned i = 0; i < 5; ++i)
+            blink[10+i] = actual[4-i];
+        board_accel_consume(count);
+    }
+    else
+    {
+        dwt_forcetrxoff();
+        if (obs)
+            obs->r.flags |= PERF_TX_FAILED;
+    }
+    dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+    if (obs)
+    {
+        obs->reports_finished = true;
+        perf_finish(obs);
+    }
+}
+
+bool simpletx_bench(unsigned us, unsigned count, unsigned hz)
+{
+    if (!count)
+    {
+        bench_left = 0;
+        return true;
+    }
+    if (bench_left || us < 1000 || us > 100000 || count > 60000 ||
+        !board_accel_valid_rate(hz) || hz*us > 13000000U)
+        return false;
+    bench_interval = us;
+    bench_rate = hz;
+    bench_start = true;
+    bench_left = count;
+    return true;
+}
+
+bool simpletx_run_bench(void)
+{
+    if (!bench_left)
+        return false;
+    if (!usb_report_session())
+    {
+        bench_left = 0;
+        return false;
+    }
+    if (bench_start)
+    {
+        bench_start = false;
+        board_accel_rate(bench_rate);
+        bench_target = dwt_readsystimestamphi32() + ticks_us(3000);
+    }
+    transmit(bench_target, 0, 0, NULL);
+    bench_target += ticks_us(bench_interval);
+    if (bench_left)
+        --bench_left;
+    return true;
+}
+
 #define TX_FCS_LEN     2U
 #define TX_LEGACY_LEN  23U
 #define TX_ACCEL_LEN   8U
