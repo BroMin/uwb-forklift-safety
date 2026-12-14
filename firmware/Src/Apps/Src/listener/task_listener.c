@@ -46,8 +46,7 @@ static task_signal_t listenerTask;
 #ifdef USB_ENABLE
 #define CIR_SAMPLE_BYTES 6
 #define CIR_MAX_SAMPLES DWT_CIR_LEN_IP_PRF64
-#define CIR_HEADER_BYTES 64
-#define CIR_BASE64_BYTES (4 * (CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES / 3))
+#define CIR_HEADER_BYTES 16
 #define TAG_RELAY_TIMEOUT_MS 24000U
 
 /* One pending capture per board. Report processing runs outside the radio ISR. */
@@ -63,7 +62,14 @@ static uint16_t cir_fp_index_q6;
 static uint16_t cir_first_sample;
 static int cir_rsl100;
 static int cir_fsl100;
-static uint8_t cir_line[CIR_HEADER_BYTES + CIR_BASE64_BYTES + 2];
+static uint8_t cir_line[CIR_HEADER_BYTES + CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES];
+static uint16_t cir_mac;
+static volatile unsigned imu_rate = 50;
+
+void listener_imu_rate(unsigned rate)
+{
+    imu_rate = rate;
+}
 
 void listener_set_cir(bool enabled)
 {
@@ -105,37 +111,24 @@ static bool is_tag_blink(const rx_listener_pckt_t *packet)
 #ifdef BOARD_ACCEL_ENABLED
 static void report_anchor_accel(const rx_listener_pckt_t *packet, perf_sample_t *obs)
 {
-    static uint32_t last_poll_us;
-    if (!usb_report_session() || !is_tag_blink(packet))
-    {
+    static accel_sample_t samples[16];
+    static uint8_t payload[10 + sizeof(samples)];
+    if (!usb_report_session() || !board_accel_hz())
         return;
-    }
-
-    /* Poll at most once per sensor period, outside the radio callback. */
-    const uint32_t now_us = (uint32_t)qtime_get_uptime_us();
-    if (now_us - last_poll_us < 20000U)
-    {
+    unsigned n = board_accel_peek(samples, 16, obs);
+    if (!n)
         return;
-    }
-    last_poll_us = now_us;
-
-    int16_t axes[3];
-    uint32_t started = obs ? perf_now() : 0;
-    bool ok = board_accel_read(axes, obs);
-    if (obs)
-        obs->r.wait = perf_now() - started;
-    if (!ok)
-    {
-        return;
-    }
-    const uint8_t *ts = packet->timeStamp;
-    char line[48];
-    const int len = snprintf(line, sizeof(line), "ANCHORIMU: %02X %02X%02X%02X%02X%02X %d %d %d\r\n",
-                             packet->msg.data[2], ts[4], ts[3], ts[2], ts[1], ts[0], axes[0], axes[1], axes[2]);
-    if (len > 0 && len < (int)sizeof(line))
-    {
-        queue_observed_report((uint8_t *)line, len, true, obs);
-    }
+    uint16_t hz = board_accel_hz(), lost = board_accel_drops();
+    payload[0] = packet ? packet->msg.data[2] : 0;
+    if (packet)
+        memcpy(payload+1, packet->timeStamp, 5);
+    else
+        memset(payload+1, 0, 5);
+    memcpy(payload+6, &hz, 2);
+    memcpy(payload+8, &lost, 2);
+    memcpy(payload+10, samples, sizeof(*samples)*n);
+    if (queue_wire(WIRE_ACCEL, payload, 10 + sizeof(*samples)*n, obs))
+        board_accel_consume(n);
 }
 #endif
 
@@ -160,6 +153,7 @@ bool listener_hold_rx_for_cir(const rx_listener_pckt_t *packet, uint16_t fp_inde
     cir_capture_session = cir_session;
     cir_capture_window = cir_window;
     cir_seq = packet->msg.data[2];
+    memcpy(&cir_mac, packet->msg.data+7, 2);
     memcpy(cir_ts, packet->timeStamp, sizeof(cir_ts));
     cir_fp_index_q6 = fp_index_q6;
     cir_rsl100 = packet->rsl100;
@@ -237,41 +231,17 @@ static void report_pending_cir(uint16_t samples)
     }
     if (samples && cir_capture_session == cir_session && listener_get_cir())
     {
-        /* Expand backwards so capture and Base64 share one buffer. */
-        static const char symbols[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        uint8_t *payload = cir_line + CIR_HEADER_BYTES;
-        unsigned int groups = samples * CIR_SAMPLE_BYTES / 3;
         uint32_t started = cir_obs ? perf_now() : 0;
-        for (unsigned int group = groups; group > 0;)
-        {
-            --group;
-            const uint8_t *raw = payload + 3 * group;
-            uint32_t value = ((uint32_t)raw[0] << 16) | ((uint32_t)raw[1] << 8) | raw[2];
-            uint8_t *out = payload + 4 * group;
-            out[0] = symbols[value >> 18];
-            out[1] = symbols[(value >> 12) & 63];
-            out[2] = symbols[(value >> 6) & 63];
-            out[3] = symbols[value & 63];
-        }
-
+        memcpy(cir_line, &cir_mac, 2);
+        cir_line[2] = cir_seq;
+        memcpy(cir_line+3, cir_ts, 5);
+        memcpy(cir_line+8, &cir_first_sample, 2);
+        memcpy(cir_line+10, &cir_fp_index_q6, 2);
+        int16_t signal[2] = {cir_rsl100, cir_fsl100};
+        memcpy(cir_line+12, signal, 4);
         if (cir_obs)
-            cir_obs->r.base64 = perf_now() - started;
-        char header[CIR_HEADER_BYTES];
-        int header_size = snprintf(header, sizeof(header), "CIR2: %02X %02X%02X%02X%02X%02X %u %u %u %d %d ",
-                                   cir_seq, cir_ts[4], cir_ts[3], cir_ts[2], cir_ts[1], cir_ts[0],
-                                   (unsigned)samples, (unsigned)cir_first_sample, (unsigned)cir_fp_index_q6,
-                                   cir_rsl100, cir_fsl100);
-        if (header_size > 0 && header_size < (int)sizeof(header))
-        {
-            uint8_t *line = payload - header_size;
-            memcpy(line, header, header_size);
-            payload[4 * groups] = '\r';
-            payload[4 * groups + 1] = '\n';
-            if (cir_capture_session == cir_session && listener_get_cir())
-            {
-                queue_observed_report(line, header_size + 4 * groups + 2, true, cir_obs);
-            }
-        }
+            cir_obs->r.binary += perf_now() - started;
+        queue_wire(WIRE_CIR, cir_line, CIR_HEADER_BYTES + 6*samples, cir_obs);
     }
     if (cir_obs)
     {
@@ -368,8 +338,6 @@ static void sync_tx_once(void)
     uint8_t  ts[5] = {0};
     uint32_t guard = SYNC_TX_GUARD;
     bool     ok;
-    char     line[48];
-    int      n;
     uint16_t length = SYNC_FRAME_LEN;
 
     unsigned int lock = qirq_lock();
@@ -419,14 +387,11 @@ static void sync_tx_once(void)
 
     if (ok)
     {
-        n = sprintf(line, "TXTS: %02X 0x%02X%02X%02X%02X%02X ID=%08lX\r\n",
-                    (unsigned)(uint8_t)id, ts[4], ts[3], ts[2], ts[1], ts[0], (unsigned long)id);
+        uint8_t report[9];
+        memcpy(report, &id, 4);
+        memcpy(report+4, ts, 5);
+        queue_wire(WIRE_TX, report, sizeof(report), NULL);
     }
-    else
-    {
-        n = sprintf(line, "TXTS: TIMEOUT\r\n");
-    }
-    port_tx_msg((uint8_t *)line, n);
 
     id++;
 }
@@ -434,77 +399,20 @@ static void sync_tx_once(void)
 extern const struct command_s known_subcommands_listener;
 
 #define LISTENER_TASK_STACK_SIZE_BYTES 2048
-#define MAX_PRINT_FAST_LISTENER        (6)
 
-/**
- * @brief function to report to PC the Listener data received
- * 'JSxxxx{"LSTN":[RxBytes_hex,..,],"TS40":"0xTimeStamp40_Hex","O":Offset_dec}'
- */
-static error_e send_to_pc_listener_info(uint8_t *data, uint8_t size, uint8_t *ts, int16_t cfo,
-                                         int mode, int rsl100, int fsl100, perf_sample_t *obs)
+static void report_rx(const rx_listener_pckt_t *p, perf_sample_t *obs)
 {
+    if (p->rxDataLen < 11 || p->rxDataLen > 127)
+        return;
     uint32_t started = obs ? perf_now() : 0;
-    error_e ret = _ERR_Cannot_Alloc_Memory;
-
-    uint32_t cnt, flag_plus = 0;
-    uint16_t hlen;
-    int cfo_pphm;
-    char *str;
-    mode = 1; /* 모드 1로 고정 — 전체 패킷 출력 */
-
-    if (mode == 0)
-    {
-        /* Speed is a priority. */
-        if (size > MAX_PRINT_FAST_LISTENER)
-        {
-            flag_plus = 1;
-            size = MAX_PRINT_FAST_LISTENER;
-        }
-
-        str = qmalloc(MAX_STR_SIZE);
-    }
-    else
-    {
-        str = qmalloc(MAX_STR_SIZE + MAX_STR_SIZE);
-    }
-
-    /* 21 is an overhead. */
-    size = MIN((sizeof(str) - 21) / 3, size);
-
-    if (str)
-    {
-        cfo_pphm = (int)((float)cfo * (CLOCK_OFFSET_PPM_TO_RATIO * 1e6 * 100));
-        /* Reserve space for length of JS object. */
-        hlen = sprintf(str, "JS%04X", 0x5A5A);
-        sprintf(&str[strlen(str)], "{\"LSTN\":[");
-
-        /* Loop over the received data. */
-        for (cnt = 0; cnt < size; cnt++)
-        {
-            sprintf(&str[strlen(str)], "%02X,", data[cnt]);
-        }
-
-        if (flag_plus)
-        {
-            sprintf(&str[strlen(str)], "+,");
-        }
-
-        sprintf(&str[strlen(str) - 1], "],\"TS40\":\"0x%02X%02X%02X%02X%02X\",", ts[4], ts[3], ts[2], ts[1], ts[0]);
-        sprintf(&str[strlen(str)], "\"O\":%d", cfo_pphm);
-        sprintf(&str[strlen(str)], ",\"rsl\":%d.%02d,\"fsl\":%d.%02d", rsl100 / 100, (rsl100 * -1) % 100, fsl100 / 100, (fsl100 * -1) % 100);
-        sprintf(&str[strlen(str)], "%s", "}\r\n");
-        sprintf(&str[2], "%04X", strlen(str) - hlen);
-        str[hlen] = '{';
-        if (obs)
-            obs->r.lstn = perf_now() - started;
-        ret = queue_observed_report((uint8_t *)str, strlen(str), false, obs);
-
-        qfree(str);
-    }
-    else if (obs)
-        ++obs->r.queue_fail;
-
-    return (ret);
+    uint8_t bytes[11+127];
+    int16_t fields[3] = {p->clock_offset, p->rsl100, p->fsl100};
+    memcpy(bytes, p->timeStamp, 5);
+    memcpy(bytes+5, fields, sizeof(fields));
+    memcpy(bytes+11, p->msg.data, p->rxDataLen);
+    if (obs)
+        obs->r.binary += perf_now() - started;
+    queue_wire(WIRE_RX, bytes, 11+p->rxDataLen, obs);
 }
 
 /**
@@ -545,6 +453,8 @@ static void ListenerTask(void *arg)
             break;
         }
 #ifdef USB_ENABLE
+        if (board_accel_hz() != imu_rate)
+            board_accel_rate(imu_rate);
         uint32_t awake = perf_active() ? perf_now() : 0;
         uint16_t cir_samples = read_pending_cir(awake);
 #endif
@@ -582,13 +492,7 @@ static void ListenerTask(void *arg)
             if (obs && obs->r.task == UINT32_MAX)
                 obs->r.task = (int32_t)(awake - obs->r.start) < 0 ? perf_now() - obs->r.start : awake - obs->r.start;
 
-            send_to_pc_listener_info(pRx_listener_Pckt->msg.data,
-                                     pRx_listener_Pckt->rxDataLen,
-                                     pRx_listener_Pckt->timeStamp,
-                                     pRx_listener_Pckt->clock_offset,
-                                     listener_get_mode(),
-                                     pRx_listener_Pckt->rsl100,
-                                     pRx_listener_Pckt->fsl100, obs);
+            report_rx(pRx_listener_Pckt, obs);
 
 #ifdef USB_ENABLE
             if (g_sync_master)
@@ -733,7 +637,7 @@ void listener_helper(void const *argument)
 }
 
 #ifdef USB_ENABLE
-#define LISTENER_SUBCOMMAND_COUNT 5
+#define LISTENER_SUBCOMMAND_COUNT 6
 #else
 #define LISTENER_SUBCOMMAND_COUNT 2
 #endif

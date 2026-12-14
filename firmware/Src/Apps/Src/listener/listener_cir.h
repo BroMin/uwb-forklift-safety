@@ -5,6 +5,7 @@
 #include "perf.h"
 
 #ifdef USB_ENABLE
+void listener_imu_rate(unsigned rate);
 void listener_set_cir(bool enabled);
 bool listener_get_cir(void);
 bool listener_set_cir_window(unsigned before, unsigned after);

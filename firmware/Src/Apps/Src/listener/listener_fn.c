@@ -19,6 +19,7 @@
 #include "EventManager.h"
 #include "listener.h"
 #include "listener_cir.h"
+#include "board_accel.h"
 #include "reporter.h"
 #include "qmalloc.h"
 #include "qirq.h"
@@ -37,6 +38,17 @@ extern volatile bool g_sync_master;
 
 #ifdef USB_ENABLE
 static const char COMMENT_CIR[] = {"Enable/disable J20 CIR reports for tag Blinks. Usage: CIR 1"};
+
+REG_FN(f_imurate)
+{
+    unsigned hz;
+    char extra;
+    if (sscanf(text, "%*s %3u %c", &hz, &extra) != 1 || !board_accel_valid_rate(hz))
+        return CMD_FN_RET_KO;
+    listener_imu_rate(hz);
+    diag_printf("IMURATE: %u\r\n", hz);
+    return CMD_FN_RET_OK;
+}
 
 REG_FN(f_cir)
 {
@@ -160,6 +172,7 @@ const struct command_s known_subcommands_listener[] __attribute__((section(".kno
     {"LSTAT", mAPP, f_lstat,  COMMENT_LSTAT},
     {"SYNCM", mAPP, f_syncm,  COMMENT_SYNCM},
 #ifdef USB_ENABLE
+    {"IMURATE", mAPP, f_imurate, "Set accelerometer ODR in Hz (0 off)"},
     {"CIR", mAPP, f_cir, COMMENT_CIR},
     {"CIRWIN", mAPP, f_cirwin, "Read/set CIR window: CIRWIN <before> <from first path>"},
     {"TAGPERIOD", mAPP, f_tagperiod, "Relay a tag period in Sync: TAGPERIOD <hex request ID> <ms>"},
