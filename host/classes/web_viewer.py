@@ -420,7 +420,8 @@ class WebViewer:
                     comparison = list(islice(tag._comparison, max(0, len(tag._comparison) - limit), None))
                     state.update(comparison=comparison, comparison_rows=tag._comparison_rows,
                                  comparison_bad=tag._comparison_bad)
-                state.update(tag_mac=mac, tags=sorted(self._tags))
+                state.update(tag_mac=mac, tags=sorted(self._tags),
+                             latest_tags={k: history._points[-1] for k, history in self._tags.items() if history._points})
                 if incremental:
                     state['graph_revision'] = self._graph_revision
             if include_metrics and metrics_after != self._performance_revision:

@@ -159,6 +159,7 @@ b{font-weight:500;color:#fff}
       <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
     </div>
     <div id=map-controls>
+      <label>태그 MAC <select id=tag-select><option>2</option></select></label>
       <label>보기 <select id=map-mode><option value=2d>2D</option><option value=3d>3D</option></select></label>
       <label>원점 <select id=map-origin><option value=config>설정 원점</option><option value=centroid>앵커 중심</option></select></label>
       <button type=button id=reset-map>보기 초기화</button>
@@ -374,6 +375,14 @@ function drawMap(visible){
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
       else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
+  }
+  for(const [mac,point] of Object.entries(sensorFrame.latest_tags??{})){
+    if(Number(mac)===sensorFrame.tag_mac || sensorFrame.server_time-point[0]>2)continue;
+    const [x,y]=P(point[1],point[2]);
+    if(mapOffscreen(x,y))continue;
+    mc.fillStyle='hsl('+((Number(mac)*137)%360)+' 70% 70%)';
+    mc.beginPath();mc.arc(x,y,5,0,Math.PI*2);mc.fill();
+    mc.fillText('T'+mac,x+7,y-6);
   }
   if(TRUE){
     mc.strokeStyle='#E24B4A';mc.lineWidth=2;
@@ -1004,6 +1013,11 @@ function drawLatestGraphs(){
   drawCir(sensorFrame.server_time);
 }
 
+const tagSelect=document.getElementById('tag-select');
+tagSelect.onchange=()=>{
+  graphRevision=-1;
+  refresh();
+};
 async function tick(){
   //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
   const replay=duration!==null;
@@ -1029,6 +1043,7 @@ async function tick(){
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
+    url.searchParams.set('tag',tagSelect.value);
     url.searchParams.set('points',mapTrail);
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
     if(fetchMetrics)url.searchParams.set('performance','1');
@@ -1052,6 +1067,11 @@ async function tick(){
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
+      if(j.tags?.length && j.tags.join()!==Array.from(tagSelect.options,o=>o.value).join()){
+        tagSelect.replaceChildren(...j.tags.map(mac=>new Option(mac,mac)));
+        if(j.tags.includes(j.tag_mac))tagSelect.value=String(j.tag_mac);
+        else{tagSelect.onchange();return;}
+      }
       latestFrame=j;
       if(graphsPaused)drawPositionSummary();
       else drawLatestGraphs();
