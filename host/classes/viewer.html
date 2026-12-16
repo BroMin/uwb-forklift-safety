@@ -466,6 +466,17 @@ function drawTs(series){
   tc.restore();
 }
 function med(a){const b=[...a].sort((x,y)=>x-y);return b[b.length>>1];}
+function meanPower(frame,key){
+  const values=[];
+  for(const name of sensorAnchors){
+    const signal=frame.signal?.[name];
+    const value=signal?signal[key+'_dbm']:frame.cir?.[name]?.[key+'_cdbm']/100;
+    if(Number.isFinite(value) && value>=-120 && value<0)values.push(value);
+  }
+  if(!values.length)return '—';
+  const mean=values.reduce((sum,value)=>sum+value,0)/values.length;
+  return mean.toFixed(1)+' dBm ('+values.length+'/'+sensorAnchors.length+')';
+}
 function stats(series){
   const rows=[['파일',latestFrame.file||'—'],['좌표 수',series?.rows.toLocaleString()??'—']];
   const rec=series?.points.slice(-400)??[];
@@ -483,21 +494,17 @@ function stats(series){
     if(outside===undefined && mapProjection){
       outside=series.points.slice(-mapTrail).filter(point=>mapOffscreen(...mapProjection(point[1],point[2]))).length;
     }
-    const weak=Number.isFinite(last[4]) && last[4]<-70;
     rows.push(['중앙값',positionText(mx,my)+'m'],
               ['TWR 거리',ds.length?med(ds).toFixed(3)+'m':'—'],
               ['산포 중앙',(spread[Math.floor(spread.length*.5)]*100).toFixed(1)+'cm'],
               ['산포 P95',(spread[Math.floor(spread.length*.95)]*100).toFixed(1)+'cm'],
-              ['화면 밖',(outside??0)+' / 제외 '+series.bad],
-              ['RSL',Number.isFinite(last[4])?last[4].toFixed(1)+'dBm'+(weak?' 약함':''):'—',weak]);
+              ['화면 밖',(outside??0)+' / 제외 '+series.bad]);
     if(TRUE){
       const error=Math.hypot(mx-TRUE[0],my-TRUE[1]);
       rows.push(['참값',positionText(...TRUE)+'m'],['편향',(error*100).toFixed(1)+'cm']);
     }
   }else rows.push(['좌표',series?series.label+' 좌표 없음':'표시할 위치를 선택하세요.']);
-  const signal=latestFrame.signal?.[MASTER];
-  const fsl=signal?signal.fsl_dbm:latestFrame.cir?.[MASTER]?.fsl_cdbm/100;
-  rows.push(['FSL · '+MASTER,Number.isFinite(fsl) && fsl<0?fsl.toFixed(1)+' dBm':'—']);
+  rows.push(['RSL 평균',meanPower(latestFrame,'rsl')],['FSL 평균',meanPower(latestFrame,'fsl')]);
 
   positionValues.replaceChildren(...rows.map(([label,value,weak])=>{
     const row=document.createElement('tr'), heading=document.createElement('th');
