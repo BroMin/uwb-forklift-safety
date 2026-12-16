@@ -85,3 +85,86 @@ class PortSetupTests(unittest.TestCase):
             setup.poll()
             self.assertFalse(channel.starting)
             self.assertTrue(self.controls.snapshot()['SCHEDULE']['accepted'])
+
+
+class CirRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.controls = DeviceControl()
+        self.send = Mock(return_value=True)
+        self.clock = self.enterContext(patch('time.monotonic', return_value=0.0))
+        self.errors = self.enterContext(redirect_stderr(StringIO()))
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+        self.channel = self.enterContext(self.controls.connect('RX3', self.send, starting=True))
+        self.setup = PortSetup(self.controls, self.channel, SimpleNamespace(pending=False), None, None)
+        for reply in ('CIR: 1', 'CIRWIN: 32 128'):
+            self.setup.poll()
+            self.setup.observe(reply)
+        self.setup.poll()
+        self.send.reset_mock()
+
+    def blink(self, second):
+        self.clock.return_value = second
+        self.setup.activity('blink')
+        self.setup.poll()
+
+    def test_silence_and_isolated_blinks_do_not_rearm_capture(self):
+        self.blink(0)
+        self.blink(10)
+        self.clock.return_value = 20
+        self.setup.poll()
+        for second in range(25, 35):
+            self.blink(second)
+            self.setup.activity('cir')
+        self.send.assert_not_called()
+
+    def test_recovery_waits_for_real_samples_and_limits_writes(self):
+        for second in range(7):
+            self.blink(second)
+            self.setup.observe('CIR: 1')
+        self.send.assert_called_once_with(b'CIR 1\r')
+        self.assertNotIn('복구 확인', self.output.getvalue())
+        self.blink(7)
+        self.assertEqual(self.send.call_count, 2)
+        self.setup.activity('cir')
+        self.assertIn('[RX3] CIR 수신 복구 확인', self.output.getvalue())
+        self.assertEqual(self.errors.getvalue().count('재요청'), 2)
+
+    def test_manual_off_survives_late_ack_and_missing_off_reply(self):
+        with patch.object(self.channel.condition, 'wait_for', return_value=False):
+            with self.assertRaises(TimeoutError):
+                self.controls.set(dict(role='RX3', cir=False))
+        self.setup.observe('CIR: 1')
+        for second in range(12):
+            self.blink(second)
+        self.assertEqual([call.args[0] for call in self.send.call_args_list], [b'CIR 0\r']*2)
+        self.send.side_effect = lambda command: self.channel.observe('CIR: 1') is not None
+        self.controls.set(dict(role='RX3', cir=True))
+        self.send.reset_mock()
+        for second in range(12, 15):
+            self.blink(second)
+        self.send.assert_called_once_with(b'CIR 1\r')
+
+    def test_manual_command_has_priority(self):
+        with self.channel.command_lock:
+            for second in range(4):
+                self.blink(second)
+        self.send.assert_not_called()
+        self.blink(4)
+        self.send.assert_called_once_with(b'CIR 1\r')
+
+    def test_only_valid_blink_and_cir_drive_recovery(self):
+        from host.classes.realtime_session import handle_anchor_report
+        from host.common import telemetry as wire
+
+        sensors = SensorLog()
+        tracker = Mock(master='RX1')
+        rx = bytes([wire.RX]) + wire.RX_HEADER.pack(bytes(5), 0, -7000, -7100)
+        tag = bytes.fromhex('41 88 01 26 00 FF FF 02 00') + bytes(14)
+        sync = tag[:7] + b'\x01' + tag[8:]
+        cir = bytes([wire.CIR]) + wire.CIR_HEADER.pack(2, 1, bytes(5), 0, 64, -7000, -7100)
+        self.assertIsNone(handle_anchor_report('RX3', rx + sync, tracker, sensors))
+        self.assertIsNone(handle_anchor_report('RX3', cir + bytes(6), tracker, sensors))
+        self.assertIsNone(handle_anchor_report('RX3', 'CIR: 1', tracker, sensors))
+        self.assertEqual(handle_anchor_report('RX3', rx + tag, tracker, sensors), 'blink')
+        self.assertEqual(handle_anchor_report('RX3', cir + bytes(12), tracker, sensors), 'cir')
+        self.assertEqual(sensors.cir_counts['RX3'], 1)

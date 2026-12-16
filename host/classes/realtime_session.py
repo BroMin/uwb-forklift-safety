@@ -27,14 +27,19 @@ from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
 
 
-def handle_anchor_report(name: str, line: str, tracker: Tracker,
+CIR_MISSING_S = 2.0
+BLINK_GAP_S = 1.5
+CIR_RETRY_S = 5.0
+
+
+def handle_anchor_report(name: str, line: str | bytes, tracker: Tracker,
                          sensors: SensorLog, logger: Logger | None = None, *, received_ns=None,
                          monitor: PortMonitor | None = None, controls: DeviceControl | None = None, metrics=None):
-    """앵커 보고 한 줄을 저장하고 CIR·동기 보정·측위·가속도 처리로 연결한다.
+    """보고를 저장하고 CIR 수신 감시에 사용할 'blink', 'cir' 또는 None을 반환한다.
 
     입력
         name (str)            — 보고를 보낸 앵커 이름
-        line (str)            — 줄바꿈을 제거한 J20 수신 보고
+        line (str | bytes)    — 줄바꿈을 제거한 J20 수신 보고 또는 검증된 UW1 패킷
         tracker (Tracker)     — 앵커들이 공유하는 측위기
         sensors (SensorLog)   — CIR과 가속도 처리 및 웹 표시
         logger (Logger | None) — 원시 보고 기록기
@@ -47,8 +52,10 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
     with sensors.lock:
         #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
         if isinstance(line, bytes) and line[0] in (wire.CIR, wire.ACCEL):
-            if sensors.record_binary(name, line) and monitor is not None:
-                monitor.cir_report()
+            if sensors.record_binary(name, line):
+                if monitor is not None:
+                    monitor.cir_report()
+                return 'cir'
             return
         is_cir = isinstance(line, str) and line.startswith(('CIR: ', 'CIR2: '))
         if is_cir:
@@ -57,7 +64,7 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
             elif sensors.record_cir(name, line):
                 if monitor is not None:
                     monitor.cir_report()
-                return
+                return 'cir'
 
         #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
         if isinstance(line, str) and line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
@@ -75,12 +82,15 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
             return
         ts, frame, rsl, fsl = received
         mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
-        if mac != TAG_MAC and (not 2 < mac < 65535 or not wire.blink_batch(frame)):
+        if not TAG_MAC <= mac < 65535:
+            return
+        batch = wire.blink_batch(frame)
+        if mac != TAG_MAC and not batch:
             return
         if metrics is not None:
             metrics.blink(name, frame[2], mac)
         primary = name == tracker.master
-        if primary and controls is not None and (batch := wire.blink_batch(frame)):
+        if primary and controls is not None and batch:
             controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
         elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
             controls.observe_tag_period(*period)
@@ -88,6 +98,9 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         has_imu = sensors.record_accel(name, ts, frame, primary=primary)
         if monitor is not None:
             monitor.blink_report(has_imu)
+        if (frame[:2] == [0x41, 0x88] and frame[3:7] == [0x26, 0, 0xff, 0xff]
+                and (len(frame) in (23, 31, 37, 39, 45) or batch)):
+            return 'blink'
 
 
 def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
@@ -132,7 +145,8 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                 if isinstance(line, str):
                     setup.observe(line)
                 if performance is None:
-                    handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor, controls=controls, metrics=metrics)
+                    event = handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor,
+                                                 controls=controls, metrics=metrics)
                 else:
                     started = time.monotonic_ns()
                     if line and first_report:
@@ -144,11 +158,13 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                         performance.checkpoint(f'first_measurement.{name}', started)
                         performance.checkpoint('first_measurement', started)
                         first_measurement = False
-                    handle_anchor_report(name, line, tr, sensors, logger, received_ns=started,
-                                         monitor=monitor, controls=controls, metrics=metrics)
+                    event = handle_anchor_report(name, line, tr, sensors, logger, received_ns=started,
+                                                 monitor=monitor, controls=controls, metrics=metrics)
                     sampled = (sampled + 1) % 16
                     if sampled == 1:
                         performance.observe(timing, started, time.monotonic_ns())
+                if event:
+                    setup.activity(event)
     except (OSError, ValueError) as error:
         print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
     finally:
@@ -195,6 +211,44 @@ class PortSetup:
         self.next_counters = float('inf')
         self.attempts = 0
         self.deadline = 0
+        self.missing_since = None
+        self.last_blink = None
+        self.next_recovery = 0
+        self.recovering = False
+
+    def activity(self, event):
+        """앵커별로 유효한 CIR 없이 Blink가 연속 수신되는 시간을 잰다."""
+        if not self.channel.cir_requested:
+            self.missing_since = self.last_blink = None
+            self.recovering = False
+            return
+        if event == 'cir':
+            self.missing_since = None
+            # 응답을 놓쳐도 실제 파형이 도착하면 화면의 꺼짐 표시를 해제한다.
+            if self.channel.state.get('cir') is not True and not self.channel.command_lock.locked():
+                self.channel.observe_state({'cir': True})
+            if self.recovering:
+                print(f'[{self.channel.role}] CIR 수신 복구 확인')
+                self.recovering = False
+            return
+        now = time.monotonic()
+        if self.missing_since is None or now - self.last_blink > BLINK_GAP_S:
+            self.missing_since = now
+        self.last_blink = now
+
+    def recover_cir(self, now):
+        """같은 USB 청크의 CIR까지 처리한 뒤에도 누락이 이어지면 해당 앵커만 다시 켠다."""
+        if (self.missing_since is None or now < self.next_recovery
+                or self.last_blink - self.missing_since < CIR_MISSING_S or now - self.last_blink > BLINK_GAP_S):
+            return
+        sent = self.channel.retry_cir()
+        if sent is None:
+            return
+        self.recovering = True
+        self.next_recovery = now + CIR_RETRY_S
+        self.next_counters = max(self.next_counters, now + 0.5)
+        result = '재요청' if sent else '재요청 전송 실패'
+        print(f'[{self.channel.role}] Blink 수신 중 CIR 누락 · CIR 1 {result}', file=sys.stderr)
 
     def poll(self):
         """USB 청크를 읽기 전, 응답을 확인했거나 제한 시간이 지났을 때만 다음 명령을 보낸다."""
@@ -209,11 +263,13 @@ class PortSetup:
             self.attempts = 0
         if not self.commands:
             self.channel.starting = False
+            self.recover_cir(now)
             if now < self.next_counters or self.channel.command_lock.locked():
                 return
-            self.next_counters = now + 5
             self.commands.append((b'LSTAT\r', 'RX Events', None))
         command, key, _ = self.commands[0]
+        if key == 'RX Events':
+            self.next_counters = now + 5
         self.attempts += 1
         self.deadline = now + (2 if key in ('Info', 'RX Events') else 0.5)
         if not self.channel.send(command):

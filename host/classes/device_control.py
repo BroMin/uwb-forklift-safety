@@ -27,6 +27,8 @@ class PortControl:
         self.command_lock = Lock()
         self.closed = False
         self.starting = starting
+        # 사용자 의도는 늦게 도착한 장치 응답과 별개로 유지한다.
+        self.cir_requested = role in ANCHOR_ROLES
         self.state = {}
         self.revision = 0
         self.observed_at = {}
@@ -35,6 +37,13 @@ class PortControl:
         """command의 쓰기를 직렬화하고 닫힌 포트에서는 전송을 거절한다."""
         with self.write_lock:
             return not self.closed and self.write(command)
+
+    def retry_cir(self) -> bool | None:
+        """수동 명령과 겹치면 건너뛴다. 수신 스레드에서 응답 대기를 하지 않는다."""
+        with self.write_lock:
+            if self.closed or not self.cir_requested or self.command_lock.locked():
+                return None
+            return self.write(b'CIR 1\r')
 
     def observe(self, line: str) -> dict | None:
         """응답 한 줄에서 SDK가 앞에 붙인 명령 에코를 걷어내고 확인된 설정을 갱신한다."""
@@ -81,6 +90,8 @@ class PortControl:
         if not self.command_lock.acquire(blocking=False):
             raise RuntimeError('이 장치의 이전 설정을 확인 중입니다.')
         try:
+            if 'cir' in expected:
+                self.cir_requested = expected['cir']
             with self.condition:
                 revision = self.revision
             attempts = 2 if retry else 1
