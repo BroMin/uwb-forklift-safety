@@ -84,13 +84,15 @@ set(CONFIG_QLOG_LEVEL 3)
 # Include external libraries
 include(${COMMON_PATH}/uwbstack.cmake)
 include(${COMMON_PATH}/dwt_uwbdriver.cmake)
-# Generate a build-only copy. The driver header fixes the CIR transfer size at 16.
-# At 32 samples the SPI transaction is still <= 195 bytes including dummy and header.
+# Read the default Ipatov window in one transaction. The driver and the
+# platform share the same limit, including a dummy byte and two address bytes.
 if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
   set(dw_source "${UWB_DRIVER_SOURCE_PATH}/dw3000/dw3000_device.c")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${dw_source}")
   file(READ "${dw_source}" dw_text)
-  string(REPLACE "CHUNK_CIR_NB_SAMP" "32U" dw_fast "${dw_text}")
+  set(cir_chunk 160)
+  math(EXPR cir_spi_bytes "6 * ${cir_chunk} + 3")
+  string(REPLACE "CHUNK_CIR_NB_SAMP" "${cir_chunk}U" dw_fast "${dw_text}")
   string(FIND "${dw_fast}" "static int ull_readdiagnostics_acc(" diag_start)
   if(diag_start LESS 0 OR dw_text STREQUAL dw_fast)
     message(FATAL_ERROR "Unexpected DW3000 driver. Check CIR and diagnostic registers.")
@@ -155,6 +157,21 @@ target_compile_definitions(
 )
 
 target_compile_definitions(qplatform PRIVATE CONFIG_QPLATFORM_IMPL_NRF)
+
+# Keep the SDK intact. The stock 200-byte staging buffers reject longer reads.
+if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
+  set(spi_source "${PROJECT_BASE}/${LIBS_PATH}/uwb-stack/libs/qplatform/qm33_qhal_common/src/qplatform.c")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spi_source}")
+  file(READ "${spi_source}" spi_text)
+  string(REPLACE "#define DATA_BUFFER_SIZE 200" "#define DATA_BUFFER_SIZE ${cir_spi_bytes}"
+                 spi_fast "${spi_text}")
+  if(spi_fast STREQUAL spi_text)
+    message(FATAL_ERROR "Unexpected QPlatform SPI buffer size. Check DW3000 CIR transfers.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c" "${spi_fast}")
+  set_source_files_properties("${spi_source}" TARGET_DIRECTORY qplatform PROPERTIES HEADER_FILE_ONLY TRUE)
+  target_sources(qplatform PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c")
+endif()
 
 target_link_libraries(qhal PUBLIC HAL)
 
