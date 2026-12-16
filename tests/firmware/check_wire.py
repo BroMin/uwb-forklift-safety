@@ -99,6 +99,42 @@ def verify(path):
                 assert wire.decode(rotated[1:length-1]) == bytes([kind]) + payload
     print(f"UW1 verified: {checks} cases")
 
+    # Simulate a configured CDC port at the HAL boundary. Verify that a busy
+    # endpoint leaves the tail untouched, then drain both sides of the wrap.
+    for name, result in (("UsbGetState", 3), ("is_uart_allowed", 0)):
+        addr = symbols[name]["st_value"] & ~1
+        cpu.hook_add(UC_HOOK_CODE, stub, result, addr, addr)
+    capacity = symbols["ubuf"]["st_size"]
+    pending = symbols["tx_pending"]["st_value"]
+    chunks = []
+
+    def transmit(cpu, address, size, context):
+        buf, n = cpu.reg_read(UC_ARM_REG_R0), cpu.reg_read(UC_ARM_REG_R1)
+        assert buf == symbols["ubuf"]["st_value"] and 0 < n <= capacity
+        chunks.append(bytes(cpu.mem_read(buf, n)))
+        stub(cpu, address, size, 1)
+
+    addr = symbols["deca_usb_transmit"]["st_value"] & ~1
+    cpu.hook_add(UC_HOOK_CODE, transmit, None, addr, addr)
+    for length in (1, capacity - 1, capacity, capacity + 1, 1137, 3263, size - 1):
+        payload = random.randbytes(length)
+        tail = size - 7
+        head = (tail + length) % size
+        data = payload.ljust(size, b'\xa5')
+        cpu.mem_write(ring - 4, pack("<HH", head, tail) + data[7:] + data[:7])
+        chunks.clear()
+        expected = [payload[i:i + capacity] for i in range(0, length, capacity)]
+        for i in range(len(expected) + 2):
+            cpu.mem_write(pending, bytes([i == 0]))
+            cpu.reg_write(UC_ARM_REG_SP, 0x20020000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x7fff1)
+            cpu.emu_start(symbols["flush_report_buf"]["st_value"], 0x7fff0, count=500000)
+            assert cpu.reg_read(UC_ARM_REG_PC) == 0x7fff0
+            assert chunks == expected[:i]
+            consumed = min(i * capacity, length)
+            assert unpack("<HH", cpu.mem_read(ring - 4, 4)) == (head, (tail + consumed) % size)
+    print(f"USB flush verified: 7 lengths, {capacity} bytes per submission")
+
 
 if __name__ == "__main__":
     verify(sys.argv[1])

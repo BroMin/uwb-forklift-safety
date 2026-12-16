@@ -149,7 +149,7 @@ void perf_imu_sample(perf_sample_t *p)
 }
 
 /* Called with the TX mutex held. Match the last enqueued byte even across ring wrap,
- * mixed CLI messages and 512-byte USB splits. Keep the callback constant time. */
+ * mixed CLI messages and USB transfer boundaries. Keep the callback constant time. */
 void perf_usb_mark(perf_sample_t *p, uint32_t started, unsigned depth, unsigned len)
 {
     uint32_t now = perf_now();

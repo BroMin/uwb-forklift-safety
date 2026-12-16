@@ -46,7 +46,7 @@
 #define USB_UART_TX_TIMEOUT_MS      ((USB_REPORT_BUFSIZE * 10) / 115)
 #define UART_TX_CHUNK_SIZE          64
 #ifdef USB_ENABLE
-#define USB_UART_TX_BUFFER_SIZE     512
+#define USB_UART_TX_BUFFER_SIZE     1024
 #else
 #define USB_UART_TX_BUFFER_SIZE     UART_TX_CHUNK_SIZE
 #endif
