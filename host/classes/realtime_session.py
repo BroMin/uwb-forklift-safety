@@ -1,7 +1,7 @@
 """앵커 수신 스레드, 측위 기록, 실시간 웹 뷰어를 한 실행 동안 관리한다."""
 
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 import sys
 import threading
@@ -21,7 +21,7 @@ from ..common.constants import I_MAC, LOG_DIR, PI_GROUPS
 from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
 from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
-from ..common.sensors import TAG_MAC, SensorLog, cir_output, parse_tag_period, serial_report_lines
+from ..common.sensors import TAG_MAC, SensorLog, parse_tag_period, serial_report_lines
 from ..common.serial import find_uwb_ports, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
@@ -119,22 +119,18 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
         def send(command):
             return request_status(connection, command, monitor=monitor)
 
-        board = controls.connect(name, send) if controls else nullcontext()
-
-        with MonitorCommand(name, send, metrics) as ack, cir_output(connection, monitor=monitor), board as channel:
-            if channel is not None:
-                channel.send(b'CIRWIN\r')
-                controls.start_anchor(name, channel)
-            status = None
-            if logger is not None or metrics is not None:
-                status = collect_device_status(connection, name, logger, metrics=metrics, monitor=monitor,
-                                               send=channel.send if channel else None)
+        controls = controls or DeviceControl()
+        with (controls.connect(name, send, starting=True) as channel,
+              MonitorCommand(name, channel.send, metrics, retries=2) as ack, ExitStack() as cleanup):
+            cleanup.callback(channel.send, b'CIR 0\r')
+            setup = PortSetup(controls, channel, ack, logger, metrics)
             first_report = first_measurement = True
             timing = f'report.{name}'
             sampled = 0
-            for line in serial_report_lines(connection, stop, monitor=monitor, metrics=metrics, role=name, ack=ack):
-                if channel is not None and isinstance(line, str):
-                    channel.observe(line)
+            for line in serial_report_lines(connection, stop, monitor=monitor, metrics=metrics, role=name,
+                                            ack=ack, poll=setup.poll):
+                if isinstance(line, str):
+                    setup.observe(line)
                 if performance is None:
                     handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor, controls=controls, metrics=metrics)
                 else:
@@ -153,8 +149,6 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
                     sampled = (sampled + 1) % 16
                     if sampled == 1:
                         performance.observe(timing, started, time.monotonic_ns())
-                if status is not None and isinstance(line, str):
-                    status(line)
     except (OSError, ValueError) as error:
         print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
     finally:
@@ -165,17 +159,12 @@ def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl
     """등록한 태그의 J20에서 설정 응답을 읽는다. 태그 앱은 실행 중인 상태를 사용한다."""
     try:
         with open_serial_port(serial, port, timeout=0.2, write_timeout=1) as connection:
-            with controls.connect('TAG', lambda command: request_status(connection, command)) as channel:
-                with MonitorCommand('TAG', channel.send, metrics) as ack:
-                    channel.send(b'TAGID\r' if controls.schedule else b'TAGCFG\r')
-                    if metrics is not None:
-                        status = collect_device_status(connection, 'TAG', None, send=channel.send, metrics=metrics)
-                    for line in serial_report_lines(connection, stop, metrics=metrics, role='TAG', ack=ack):
-                        if not isinstance(line, str):
-                            continue
-                        channel.observe(line)
-                        if metrics is not None:
-                            status(line)
+            with (controls.connect('TAG', lambda cmd: request_status(connection, cmd), starting=True) as channel,
+                  MonitorCommand('TAG', channel.send, metrics, retries=2) as ack):
+                setup = PortSetup(controls, channel, ack, None, metrics)
+                for line in serial_report_lines(connection, stop, metrics=metrics, role='TAG', ack=ack, poll=setup.poll):
+                    if isinstance(line, str):
+                        setup.observe(line)
     except (serial.SerialException, OSError, ValueError) as error:
         print(f'[TAG] J20 제어 연결 실패 ({port}): {error}', file=sys.stderr)
 
@@ -191,36 +180,65 @@ def request_status(connection, command: bytes, *, monitor: PortMonitor | None = 
         return False
 
 
-def collect_device_status(connection, name: str, logger: Logger | None, *, monitor: PortMonitor | None = None,
-                          send=None, metrics=None):
-    """name 앵커의 버전을 한 번 읽고 LISTENER 수신 카운터를 5초 간격으로 읽는다."""
-    if send is None:
-        def send(command):
-            return request_status(connection, command, monitor=monitor)
+class PortSetup:
+    """한 포트의 수신 루프에서 명령 응답을 확인하며 센서 보고를 계속 처리한다."""
 
-    response = DeviceStatus()
-    deadline = time.monotonic() + 2 if send(b'STAT\r') else 0
-    next_counters = float('inf')
+    def __init__(self, controls, channel, ack, logger, metrics):
+        self.channel = channel
+        self.ack = ack
+        self.logger = logger
+        self.metrics = metrics
+        self.commands = deque(controls.startup_commands(channel.role))
+        if logger is not None or metrics is not None:
+            self.commands.append((b'STAT\r', 'Info', None))
+        self.status = DeviceStatus()
+        self.next_counters = float('inf')
+        self.attempts = 0
+        self.deadline = 0
 
-    def observe(line: str):
-        """측위 입력을 막지 않고 보고 한 줄에서 장치 응답을 확인한다."""
-        nonlocal response, deadline, next_counters
+    def poll(self):
+        """USB 청크를 읽기 전, 응답을 확인했거나 제한 시간이 지났을 때만 다음 명령을 보낸다."""
+        if self.ack.pending:
+            return
         now = time.monotonic()
-        if line and now < deadline and (info := response.feed(line)) is not None:
-            if logger is not None:
-                logger.record_device_info(name, info)
-            if metrics is not None:
-                metrics.device_info(name, info)
-            deadline = 0
-            if info.get('Info', {}).get('Current App') == 'LISTENER':
-                next_counters = now
-        if now >= next_counters:
-            next_counters = now + 5
-            if send(b'LSTAT\r'):
-                response = DeviceStatus()
-                deadline = now + 2
+        if self.attempts and now < self.deadline:
+            return
+        if self.attempts == 3:
+            command, _, _ = self.commands.popleft()
+            print(f'[{self.channel.role}] {command.decode().strip()} 응답 미확인 (3회 시도)', file=sys.stderr)
+            self.attempts = 0
+        if not self.commands:
+            self.channel.starting = False
+            if now < self.next_counters or self.channel.command_lock.locked():
+                return
+            self.next_counters = now + 5
+            self.commands.append((b'LSTAT\r', 'RX Events', None))
+        command, key, _ = self.commands[0]
+        self.attempts += 1
+        self.deadline = now + (2 if key in ('Info', 'RX Events') else 0.5)
+        if not self.channel.send(command):
+            self.deadline = 0
 
-    return observe
+    def observe(self, line):
+        """현재 명령에 해당하는 새 응답만 인정한다. 이전 단계의 에코와 통계는 건너뛴다."""
+        state = self.channel.observe(line)
+        if not self.attempts:
+            return
+        _, key, expected = self.commands[0]
+        if key in ('Info', 'RX Events'):
+            info = self.status.feed(line)
+            if not info or key not in info:
+                return
+            if self.logger is not None:
+                self.logger.record_device_info(self.channel.role, info)
+            if self.metrics is not None:
+                self.metrics.device_info(self.channel.role, info)
+            if info.get('Info', {}).get('Current App') == 'LISTENER':
+                self.next_counters = 0
+        elif not state or key not in state or (expected is not None and state[key] != expected):
+            return
+        self.commands.popleft()
+        self.attempts = 0
 
 
 def discover_anchors(list_ports, group: str, roles: tuple[str, ...]) -> Devices:

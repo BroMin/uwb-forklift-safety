@@ -200,7 +200,7 @@ class SensorReportTests(unittest.TestCase):
             realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM2", "RX2",
                                     tracker, stop, sensors, monitor=monitor)
         counts, buffers = monitor.sample()
-        self.assertEqual(counts[:2], (len(payload), len(b"PERF 0\rCIR 1\rCIR 0\r")))
+        self.assertEqual(counts[:2], (len(payload), len(b"PERF 0\rCIR 0\r")))
         self.assertEqual(counts[2:], (1, 1, 1))
         self.assertEqual(buffers, (0, len(payload) - 30, 0, 30))
 
@@ -263,18 +263,19 @@ class SensorReportTests(unittest.TestCase):
                     report = 'JS0000{"LSTN":[%s],"TS40":"0x%010X","O":0,"rsl":-75.0,"fsl":-76.0}' % (
                         ",".join(f"{value:02X}" for value in frame), ts,
                     )
-                    expected_reports.extend(((anchor, 'CIR: 1'), (anchor, report)))
+                    expected_reports.extend(((anchor, 'CIR: 1'), (anchor, 'CIRWIN: 32 128'), (anchor, report)))
                     expected_local_axes[anchor] = [200 + 4 * i, -24, 960]
                     axes = " ".join(map(str, expected_local_axes[anchor]))
                     local = f"ANCHORIMU: 7F {ts:010X} {axes}"
-                    stream = f"CIR: 1\r\n{report}\r\n{local}\r\n{cir_line(1016)}\r\n".encode()
+                    stream = f"{report}\r\n{local}\r\n{cir_line(1016)}\r\n".encode()
                     stop = Event()
-                    connection = SimulatedSerial(stop, [stream[start:start + 251] for start in range(0, len(stream), 251)])
+                    responses = [b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n']
+                    connection = SimulatedSerial(stop, responses + [stream[n:n + 251] for n in range(0, len(stream), 251)])
                     with (patch.object(realtime_session, "open_serial_port", return_value=connection),
                           redirect_stdout(io.StringIO())):
                         realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
                     tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0)
-                    self.assertEqual(connection.commands, [b"PERF 0\r", b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+                    self.assertEqual(connection.commands, [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"STAT\r", b"CIR 0\r"])
                     self.assertTrue(connection.closed)
                 counts, accel, latest = log.status()
             with log.path.open("rb") as source:
@@ -331,7 +332,10 @@ class SensorReportTests(unittest.TestCase):
         frame = ",".join(f"{byte:02X}" for byte in tag_frame())
         stream = (f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
                   + cir_line(1016) + "\r\n").encode()
-        port = SimulatedSerial(session.stop, [stream])
+        port = SimulatedSerial(session.stop, [
+            b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n',
+            b'IMURATE: 400\r\n', stream,
+        ])
         modules = {"serial": SimpleNamespace(SerialException=OSError), "serial.tools": SimpleNamespace(list_ports=None)}
         with TemporaryDirectory() as directory:
             destination = Path(directory) / "uwb_logs"
@@ -362,7 +366,8 @@ class SensorReportTests(unittest.TestCase):
         tx = b'TXTS: 1A 0x0000001234\r\n'
         length_prefixed = b'JS%04X' % len(status)
         lines = status.split(b'\r\n', 1)
-        chunks = [length_prefixed + lines[0] + b'\r\n' + tx + lines[1] + b'\r\n',
+        chunks = [b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n',
+                  length_prefixed + lines[0] + b'\r\n' + tx + lines[1] + b'\r\n',
                   b'JS%04X' % len(counters) + counters + b'\r\n']
         port = SimulatedSerial(stop, chunks)
         with TemporaryDirectory() as directory:
@@ -374,7 +379,7 @@ class SensorReportTests(unittest.TestCase):
                 read_header(stream)
                 device = [json.loads(entry.payload) for _, entry in read_records(stream, kinds={'device'})
                           if entry.kind == 'device']
-        self.assertEqual(port.commands, [b'PERF 0\r', b'CIR 1\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
+        self.assertEqual(port.commands, [b'PERF 0\r', b'CIR 1\r', b'CIRWIN\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
         tr.on_txts.assert_called_once_with(0x1A, 0x1234)
         self.assertEqual(device[0]['Info']['Version'], '1.1.0')
         self.assertEqual(device[1]['RX Events'], {'CRCG': 51, 'CRCB': 7})

@@ -3,7 +3,6 @@
 import base64
 import binascii
 from collections import Counter
-from contextlib import contextmanager
 import re
 from struct import Struct
 from threading import RLock
@@ -121,19 +120,21 @@ def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
-def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None):
+def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None, poll=None):
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
     while not stop.is_set():
+        if ack is not None:
+            ack.check()
+        if poll is not None:
+            poll()
         waiting = connection.in_waiting
         if metrics is not None:
             started = time.monotonic_ns()
         chunk = connection.read(min(waiting or 1, 65536))
         if metrics is not None:
             metrics.received(role, len(chunk), started)
-        if ack is not None:
-            ack.check()
         if monitor is not None:
             monitor.received(len(chunk), waiting)
         if not chunk:
@@ -166,25 +167,6 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
         pending = b"" if dropping else tail
         if monitor is not None:
             monitor.assembled(len(pending))
-
-
-@contextmanager
-def cir_output(connection, *, monitor=None):
-    """connection (시리얼 연결)의 CIR 출력을 켜고 수신이 끝나면 끈다."""
-    try:
-        size = connection.write(b"CIR 1\r")
-        if monitor is not None:
-            monitor.sent(size)
-        if size != len(b"CIR 1\r"):
-            raise OSError("CIR 켜기 명령을 모두 보내지 못했습니다.")
-        yield
-    finally:
-        try:
-            size = connection.write(b"CIR 0\r")
-            if monitor is not None:
-                monitor.sent(size)
-        except OSError:
-            pass
 
 
 class SensorLog:

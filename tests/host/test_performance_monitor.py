@@ -102,7 +102,8 @@ class PerformanceTests(unittest.TestCase):
         stop = Event()
         frame = '41,88,0A,26,00,FF,FF,02,00,01,02'
         lstn = f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
-        port = Port(stop, b'PERF 1\rPERF: 1 PM1\r\n\n' + encode(record()) + b'\n' + lstn.encode())
+        port = Port(stop, b'PERF 1\rPERF: 1 PM1\r\n\n' + encode(record()) + b'\n' + lstn.encode(),
+                    b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n')
         tracker = Mock(master='RX1')
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             sink = PerformanceMonitor(tmp, {}, {})
@@ -111,7 +112,7 @@ class PerformanceTests(unittest.TestCase):
                                SensorLog(), metrics=sink)
             sink.close()
             self.assertTrue(port.closed)
-            self.assertEqual(port.commands, [b'PERF 1\r', b'CIR 1\r', b'STAT\r', b'CIR 0\r', b'PERF 0\r'])
+            self.assertEqual(port.commands, [b'PERF 1\r', b'CIR 1\r', b'CIRWIN\r', b'STAT\r', b'CIR 0\r', b'PERF 0\r'])
             self.assertEqual(sink.acks, {'RX1': 'enabled'})
             tracker.on_lstn.assert_called_once()
             self.assertEqual(sink.stats['RX1']['blinks'], 1)

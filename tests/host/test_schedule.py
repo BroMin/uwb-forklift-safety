@@ -28,7 +28,10 @@ class ScheduleTests(unittest.TestCase):
             return True
 
         with controller.connect('RX1', send) as channel:
-            controller.start_anchor('RX1', channel)
+            commands = list(controller.startup_commands('RX1'))
+            self.assertEqual(commands[-1][0], schedule_command(**controller.schedule))
+            channel.send(commands[-1][0])
+            self.assertTrue(controller.snapshot()['SCHEDULE']['accepted'])
             result = controller.set(dict(role='SCHEDULE', period_ms=20, hz=400, delays={'3': 4000, '2': 2000}))
             self.assertTrue(result['accepted'])
             self.assertEqual(result['confirmed'], {})

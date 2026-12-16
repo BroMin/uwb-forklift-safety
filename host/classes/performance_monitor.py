@@ -72,25 +72,33 @@ def rss_bytes():
 class MonitorCommand:
     """공유 J20 수신 루프에서 PERF 응답을 관찰한다. 구버전 무응답이 측위를 막지 않는다."""
 
-    def __init__(self, role, send, metrics):
+    def __init__(self, role, send, metrics, *, retries=0):
         self.role, self.send, self.metrics = role, send, metrics
         self.expected = metrics is not None
         self.pending = True
+        self.retries = retries
+        self.interval = 0.5 if retries else 2
 
     def __enter__(self):
-        self.deadline = time.monotonic() + 2
         if self.expected:
             self.metrics.acks[self.role] = 'pending'
-        if not self.send(b'PERF 1\r' if self.expected else b'PERF 0\r'):
-            self.check(force=True)
+        self.request()
         return self
+
+    def request(self):
+        self.deadline = time.monotonic() + self.interval
+        if not self.send(b'PERF 1\r' if self.expected else b'PERF 0\r'):
+            self.deadline = 0
 
     def observe(self, line):
         reply = line.rsplit('\r', 1)[-1].strip()
         if reply not in ('PERF: 1 PM1', 'PERF: 0 PM1', 'PERF: 1 PM2', 'PERF: 0 PM2'):
             return False
-        self.pending = False
         active = reply.startswith('PERF: 1')
+        if self.pending and active != self.expected and self.retries:
+            self.deadline = 0
+            return True
+        self.pending = False
         if self.expected:
             self.metrics.acks[self.role] = 'enabled' if active else 'rejected'
         if active != self.expected:
@@ -101,6 +109,10 @@ class MonitorCommand:
 
     def check(self, force=False):
         if self.pending and (force or time.monotonic() >= self.deadline):
+            if not force and self.retries:
+                self.retries -= 1
+                self.request()
+                return
             self.pending = False
             if self.expected:
                 self.metrics.acks[self.role] = 'unconfirmed'

@@ -365,7 +365,7 @@ class J20HostTests(unittest.TestCase):
         tracker.on_lstn.assert_called_once()
         self.assertEqual(tracker.on_lstn.call_args.kwargs["raw"], 0x1235)
         port.close.assert_called_once()
-        self.assertEqual([call.args[0] for call in port.write.call_args_list], [b"PERF 0\r", b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+        self.assertEqual([call.args[0] for call in port.write.call_args_list], [b"PERF 0\r", b"CIR 0\r"])
 
     def test_realtime_records_four_fragmented_j20_reports_for_analysis_by_default(self):
         reports = {"COM1": b"TXTS: 1A 0x0000001234\r\n"}
