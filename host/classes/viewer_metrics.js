@@ -104,6 +104,40 @@ function updateMetricTables(details,tables){
   while(grid.children.length>tables.length)grid.lastElementChild.remove();
 }
 
+function setupSystemStatus(panel){
+  // 그래프 요청 및 계측 설정과 독립적으로 보이는 동안만 1초마다 읽는다.
+  panel.hidden=false;
+  let pending=false, timer;
+  async function poll(){
+    clearTimeout(timer);
+    if(pending || !panel.open || document.hidden)return;
+    pending=true;
+    try{
+      const response=await fetch('/system',{cache:'no-store',signal:AbortSignal.timeout(3000)});
+      if(!response.ok)throw new Error(response.status);
+      const s=await response.json();
+      const cpu=s.process_cpu_pct===null?'측정 중':metric(s.cpu_pct,'%',1);
+      const temperature=s.cpu_temp_c===null?'미지원':metric(s.cpu_temp_c,' °C',1);
+      const ram=s.ram_total>0 && Number.isFinite(s.ram_used)
+        ?metric(s.ram_used/s.ram_total*100,'%',1)+' · '+(s.ram_used/2**30).toFixed(1)+' / '+(s.ram_total/2**30).toFixed(1)+' GiB'
+        :'—';
+      updateMetricTables(panel,[['시스템 · 1초 간격',['항목','사용량'],[
+        ['CPU 부하',cpu],['CPU 온도',temperature],['RAM',ram],
+        ['프로세스 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
+        ['프로세스 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
+      ],{wide:true},'프로세스 CPU는 코어 1개를 100%로 표시합니다.']]);
+    }catch{
+      metricsMessage(panel,'호스트 상태를 확인할 수 없습니다. 다시 연결하는 중입니다.');
+    }finally{
+      pending=false;
+      if(panel.open && !document.hidden)timer=setTimeout(poll,1000);
+    }
+  }
+  panel.ontoggle=poll;
+  document.addEventListener('visibilitychange',poll);
+  panel.open=true;
+}
+
 function metricsMessage(details,message){
   const content=details.querySelector('.metrics-content');
   if(content.firstElementChild?.tagName==='P' && content.textContent===message)return;

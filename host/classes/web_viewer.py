@@ -19,6 +19,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
+from .system_status import SystemStatus
 from ..common.constants import ANCHOR_ROLES
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 
@@ -246,6 +247,7 @@ class WebViewer:
         self.recording_id = recording_id
         self.live = playback is None if live is None else live
         self.controls = controls if self.live else None
+        self.system_status = SystemStatus() if self.live else None
         self.config = config
         self._span    = span
         self._trail   = trail
@@ -590,6 +592,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                         self.send_header('Cache-Control', 'no-store')
                         self.end_headers()
                         return
+                elif url.path == '/system' and viewer.system_status is not None:
+                    result = viewer.system_status.snapshot()
                 elif url.path == '/controls' and viewer.controls is not None:
                     result = dict(ports=viewer.controls.snapshot(), code_required=self.control_code_required())
                 else:

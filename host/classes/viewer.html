@@ -86,6 +86,8 @@ canvas[tabindex]:active{cursor:grabbing}
 .metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid #58584b}
 .metrics-content th{font-weight:500}
 .metrics-content thead,.metrics-total{background:#26261e}
+#system-panel table{min-width:0;white-space:normal}
+#system-panel td{font-variant-numeric:tabular-nums}
 .metrics-content .metrics-position{min-width:0;table-layout:fixed;white-space:normal}
 .metrics-position th:first-child{width:32%}
 .metrics-position td{word-break:keep-all}
@@ -254,6 +256,10 @@ b{font-weight:500;color:#fff}
     </details>
     <section id=performance-panel aria-labelledby=performance-title>
       <h2 id=performance-title>성능 지표</h2>
+      <details id=system-panel hidden>
+        <summary>시스템 상태 · 수신 호스트</summary>
+        <div class=metrics-content><p>시스템 상태 확인 중</p></div>
+      </details>
       <details id=position-summary open>
         <summary>측위 요약</summary>
         <div class=metrics-content>
@@ -868,6 +874,7 @@ tagForm.onsubmit=event=>{
   applyDeviceSettings('SCHEDULE',{period_ms:tagPeriod.valueAsNumber,hz:Number(tagImu.value),delays});
 };
 if(duration===null){
+  setupSystemStatus(document.getElementById('system-panel'));
   refreshDeviceSettings();
   deviceControls.ontoggle=()=>{if(deviceControls.open)refreshDeviceSettings();};
   setInterval(()=>{if(deviceControls.open)refreshDeviceSettings();},1500);
