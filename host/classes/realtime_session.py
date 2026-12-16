@@ -340,6 +340,7 @@ class RealtimeSession:
         self.tag_thread = None
         self.recent  = deque(maxlen=400)
         self.recent_tags = {TAG_MAC: self.recent}
+        self.terminal_fixes = {}
 
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
@@ -372,7 +373,7 @@ class RealtimeSession:
         print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
 
     def publish_fixes(self, show: bool):
-        """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 터미널에도 출력한다."""
+        """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 다음 터미널 출력에 쓸 좌표를 갱신한다."""
         tr = self.tracker
         results = tr.drain_tagged() if isinstance(tr, Tracker) else (
             (TAG_MAC, fix, ranges) for fix, ranges in tr.drain(with_comparison=True))
@@ -391,11 +392,7 @@ class RealtimeSession:
                 self.recent_tags[mac] = deque(maxlen=400)
             self.recent_tags[mac].append((x, y))
             if show:
-                mx, my = self.config.anchor_positions_m[tr.master]
-                dx, dy = x - mx, y - my
-                print(f'\rTAG {mac} ({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
-                      f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
-                      f'rsl {min(rsls):6.1f}dBm', end='')
+                self.terminal_fixes[mac] = x, y, d1, rsls
 
     def process_position(self, wall: float, seq: int, x: float, y: float, d1: float, *, tag_mac=TAG_MAC) -> None:
         """완성된 좌표로 생성한 표시 상태가 바뀌면 실시간 뷰어와 로그에 전달한다."""
@@ -438,35 +435,61 @@ class RealtimeSession:
         return None
 
     def print_status(self, elapsed: float):
-        """측위 시작 후 elapsed초 동안의 수신 통계, 시계 모델, CIR 건수와 태그 가속도를 출력한다."""
-        #[1]: 좌표 산출과 앵커별 동기 상태
+        """실행 시간 elapsed [s]와 직전 1초의 태그별 최신 좌표, 수신·시스템 상태를 함께 출력한다."""
         tr = self.tracker
         stats = tr.stat
+        lines = [f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
+                 f'태그 {stats["tag"]:,}  좌표 {stats["fix"]:,}  ({stats["fix"] / max(elapsed, 1):.0f}/s)']
+
+        #[1]: 새 좌표만 표시하고 이전 초의 좌표는 반복하지 않는다.
+        for mac, (x, y, d1, rsls) in sorted(self.terminal_fixes.items()):
+            mx, my = self.config.anchor_positions_m[tr.master]
+            dx, dy = x - mx, y - my
+            lines.append(f'TAG {mac} ({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
+                         f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
+                         f'rsl {min(rsls):6.1f}dBm')
+        self.terminal_fixes.clear()
         if isinstance(tr, Tracker):
             with tr.lock:
                 for mac, tag in tr.by_mac.items():
                     if mac != TAG_MAC:
-                        print(f"TAG {mac} Blink 보고 {tag.stat['tag']}  좌표 {tag.stat['fix']}")
+                        lines.append(f"TAG {mac} Blink 보고 {tag.stat['tag']}  좌표 {tag.stat['fix']}")
         model_sizes = ' '.join(f'{name}:{len(tr.model[name])}' for name in tr.slaves)
-        shifts      = ' '.join(str(tr.shift[name]) for name in tr.slaves)
-        print(f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
-              f'태그 {stats["tag"]:,}  좌표 {stats["fix"]:,}  ({stats["fix"] / max(elapsed, 1):.0f}/s)')
-        print(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
-        print(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
-              f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
+        shifts = ' '.join(str(tr.shift[name]) for name in tr.slaves)
+        lines.append(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
+        lines.append(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
+                     f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
 
         #[2]: CIR 수신 건수와 마지막 태그 가속도
         cir_counts, accel, _ = self.sensors.status()
-        print('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in tr.roles))
+        lines.append('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in tr.roles))
         if accel is None:
-            print('          태그 가속도 수신 대기')
-            return
-        received, seq, (x_mg, y_mg, z_mg) = accel
-        age = time.monotonic() - received
-        if age < 1.0:
-            print(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+            lines.append('          태그 가속도 수신 대기')
         else:
-            print(f'          마지막 태그 가속도 {age:.1f}초 전')
+            received, seq, (x_mg, y_mg, z_mg) = accel
+            age = time.monotonic() - received
+            if age < 1.0:
+                lines.append(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+            else:
+                lines.append(f'          마지막 태그 가속도 {age:.1f}초 전')
+
+        #[3]: 웹과 같은 호스트 측정값을 사용하고 PERF도 한 번에 출력한다.
+        system = self.viewer.system_status.snapshot()
+        cpu = system['cpu_pct']
+        temp = system['cpu_temp_c']
+        total = system['ram_total']
+        load = f'{cpu:.1f}%' if cpu is not None else '—'
+        heat = f'{temp:.1f}°C' if temp is not None else '미지원'
+        ram = f'{system["ram_used"] / total * 100:.1f}%' if total else '—'
+        lines.append(f'          시스템 CPU {load}  RAM {ram}  온도 {heat}')
+        if self.metrics is not None:
+            for name in ('cpu_pct', 'cpu_temp_c', 'ram_used', 'ram_total'):
+                if system[name] is not None:
+                    self.metrics.value('system_' + name, system[name])
+            summary = self.metrics.tick(emit=False)
+            if summary:
+                lines.append(summary)
+        print('\n'.join(lines), flush=True)
 
     def receive(self, serial, ports: dict, tag_port: str | None = None):
         """serial (pyserial)로 ports의 앵커별 수신을 시작하고 좌표와 상태를 주기적으로 갱신한다."""
@@ -486,24 +509,24 @@ class RealtimeSession:
                                                daemon=True)
             self.tag_thread.start()
 
-        #[2]: 10 ms마다 좌표와 웹 지표를 갱신하고, 0.3초마다 파일과 터미널 상태를 갱신
-        started = last_refresh = time.monotonic()
+        #[2]: 좌표와 웹 갱신, 기록 파일 비우기, 터미널 출력을 독립적으로 실행
+        started = last_flush = last_print = time.monotonic()
         while True:
             time.sleep(0.01)
             self.publish_fixes(show=not self.quiet)
-            if self.metrics is not None:
-                self.metrics.tick()
             if not any(thread.is_alive() for thread in self.readers):
                 raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
             now = time.monotonic()
-            if now - last_refresh < 0.3:
+            if now - last_flush >= 0.3:
+                self.save_counters()
+                if self.logger is not None:
+                    self.logger.flush()
+                last_flush = now
+            else:
                 self.publish_performance()
-                continue
-            self.save_counters()
-            if self.logger is not None:
-                self.logger.flush()
-            self.print_status(now - started)
-            last_refresh = now
+            if now - last_print >= 1:
+                self.print_status(now - started)
+                last_print = now
 
     def publish_performance(self, *, measure: bool = False) -> dict | None:
         """웹에 새 성능·통신 집계를 전달한다. measure가 참이면 집계 시간 [ns]도 잰다."""
@@ -612,6 +635,7 @@ class RealtimeSession:
             else:
                 self.sensors = SensorLog(on_sensor=self.viewer.publish_sensor)
             resources.callback(self.sensors.close)
+            self.viewer.system_status.snapshot()
             self.print_start(registered.get('TAG'), tag_port)
             if self.metrics is not None and tag_port is None:
                 print('계측 대상은 연결된 앵커입니다. 태그 내부 계측에는 태그 J20 연결이 필요합니다.')

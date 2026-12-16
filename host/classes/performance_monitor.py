@@ -230,11 +230,11 @@ class PerformanceMonitor:
             self.last_seq[role, mac] = seq
             counts[f"tag_{mac}_blinks"] += 1
 
-    def tick(self):
-        """직전 1초의 처리량과 지연을 출력하고 원본 파일을 비운다."""
+    def tick(self, *, emit=True):
+        """1초간의 계측 결과를 집계한다. emit=False이면 터미널 요약에 넣을 문자열을 반환한다."""
         now = time.monotonic()
         seconds = now - self.last_tick
-        if seconds < 1:
+        if seconds <= 0 or (emit and seconds < 1):
             return
         cpu = time.process_time()
         self.value('cpu_pct', 100 * (cpu - self.last_cpu) / seconds)
@@ -270,7 +270,10 @@ class PerformanceMonitor:
             lines.append(f'{role}  누적 {counts["records"]}  CIR {counts["cir_captured"]}/{counts["cir_request"]}'
                          f'  큐 실패 {counts["queue_fail"]}  계측 누락 {counts["drops"]}'
                          f'  손상 {counts["bad_frames"]}  USB {speed/1000:.1f} KB/s  평균/P99  ' + '  '.join(details))
-        print('\n'.join(lines))
+        summary = '\n'.join(lines)
+        if not emit:
+            return summary
+        print(summary)
 
     def close(self):
         """수신 스레드가 종료한 뒤 통계 파일을 생성한다."""

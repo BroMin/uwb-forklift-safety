@@ -82,6 +82,41 @@ class PipelineStageTests(unittest.TestCase):
         self.assertEqual(data['durations']['positioning.solve'],
                          {'count': 1, 'mean_ms': 0.8, 'max_ms': 0.8, 'min_ms': 0.8, 'last_ms': 0.8})
 
+    def test_terminal_once_per_second_preserves_all_fixes_and_flushes(self):
+        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
+        args = SimpleNamespace(mode=None, quiet=False, port=0, span=None, trail=400, true_xy=None)
+        tracker = Tracker(0., 0., config, lambda _: np.array([0.3, 0.4]))
+        session = RealtimeSession(args, config, tracker)
+        session.logger = session.sensors = Mock()
+        session.sensors.status.return_value = ({}, None, {})
+        session.metrics = Mock()
+        session.metrics.tick.return_value = '[PERF] summary'
+        session.viewer.system_status.snapshot = Mock(return_value=dict(
+            cpu_pct=20., ram_used=50, ram_total=100, cpu_temp_c=55.))
+        tracker.drain_tagged = Mock(side_effect=[
+            [(mac, (100., i, x, 0., 1., [0.]*3, [-72.]*4), None) for mac, x in batch]
+            for i, batch in enumerate([[(2, 1.), (3, 2.)], [(2, 3.)], [], [], []])
+        ])
+        with (patch('host.classes.realtime_session.threading.Thread'),
+              patch('host.classes.realtime_session.time.sleep', side_effect=[None]*5 + [KeyboardInterrupt]),
+              patch('host.classes.realtime_session.time.monotonic', side_effect=[0., .31, .65, 1., 1.99, 2.]),
+              patch.object(session.viewer, 'publish_fix') as publish, patch('builtins.print') as output):
+            with self.assertRaises(KeyboardInterrupt):
+                session.receive(None, {'RX1': 'COM1'})
+        self.assertEqual(output.call_count, 2)
+        first, second = [call.args[0] for call in output.call_args_list]
+        self.assertIn('TAG 2 ( +3.000', first)
+        self.assertIn('TAG 3 ( +2.000', first)
+        self.assertNotIn('TAG 2 ( +1.000', first)
+        self.assertNotIn('TWR', second)
+        self.assertIn('CPU 20.0%  RAM 50.0%  온도 55.0°C', first)
+        self.assertIn('[PERF] summary', second)
+        self.assertEqual(session.metrics.tick.call_count, 2)
+        session.metrics.tick.assert_called_with(emit=False)
+        self.assertEqual(publish.call_count, 3)
+        self.assertEqual(session.logger.record_fix.call_count, 3)
+        self.assertEqual(session.logger.flush.call_count, 4)
+
     def test_realtime_checks_metrics_every_10_ms_and_records_at_status_interval(self):
         config = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False)
         args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
