@@ -42,6 +42,15 @@ def imu_window(samples, wall: float, since=None) -> dict:
     return dict(samples=rows, latest=samples[end - 1] if end else None)
 
 
+def twr_window(points, wall: float) -> list:
+    """지도 궤적 개수와 별개로 현재 시각까지 10초간의 유효한 TWR 거리 [s, m]를 반환한다."""
+    key = itemgetter(0)
+    end = bisect_right(points, wall, key=key)
+    start = bisect_left(points, wall - GRAPH_WINDOW_S, hi=end, key=key)
+    rows = points[start:end] if isinstance(points, list) else islice(points, start, end)
+    return [(row[0], row[3]) for row in rows if row[3] is not None]
+
+
 def add_viewer_options(parser):
     """웹 서버 포트와 화면 옵션을 등록한다.
 
@@ -190,8 +199,9 @@ class TagHistory:
     """태그별 위치와 센서 이력. 앵커 자체 IMU는 모든 태그가 공유한다."""
 
     def __init__(self, trail):
-        self._points  = deque(maxlen=max(TRAIL_MAX, trail))
-        self._comparison = deque(maxlen=self._points.maxlen)
+        self._trail_limit = max(TRAIL_MAX, trail)
+        self._points = deque()
+        self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._cir     = {}
         self._signal  = {}
@@ -200,6 +210,12 @@ class TagHistory:
         self._bad     = 0
         self._comparison_rows = 0
         self._comparison_bad  = 0
+
+    def append_point(self, points, row):
+        """지도용 개수와 TWR용 시간 범위를 모두 벗어난 좌표만 버린다."""
+        points.append(row)
+        while len(points) > self._trail_limit and points[0][0] < row[0] - GRAPH_WINDOW_S:
+            points.popleft()
 
 
 class WebViewer:
@@ -281,14 +297,14 @@ class WebViewer:
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                tag._points.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                tag.append_point(tag._points, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
                 tag._rows += 1
             else:
                 tag._bad += 1
             if comparison is not None:
                 x, y, d1 = comparison
                 if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                    tag._comparison.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                    tag.append_point(tag._comparison, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
                     tag._comparison_rows += 1
                 else:
                     tag._comparison_bad += 1
@@ -402,7 +418,7 @@ class WebViewer:
                     tag = TagHistory(self._trail)
                 points = list(islice(tag._points, max(0, len(tag._points) - limit), None))
                 since = options.get('imu_since')
-                state = dict(pts=points, file=self.filename, rows=tag._rows, bad=tag._bad,
+                state = dict(pts=points, twr=twr_window(tag._points, now), file=self.filename, rows=tag._rows, bad=tag._bad,
                              cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
@@ -418,7 +434,8 @@ class WebViewer:
                     state['view'] = tag._view
                 if 'include_comparison' in options:
                     comparison = list(islice(tag._comparison, max(0, len(tag._comparison) - limit), None))
-                    state.update(comparison=comparison, comparison_rows=tag._comparison_rows,
+                    state.update(comparison=comparison, comparison_twr=twr_window(tag._comparison, now),
+                                 comparison_rows=tag._comparison_rows,
                                  comparison_bad=tag._comparison_bad)
                 state.update(tag_mac=mac, tags=sorted(self._tags),
                              latest_tags={k: history._points[-1] for k, history in self._tags.items() if history._points})

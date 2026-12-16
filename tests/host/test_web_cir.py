@@ -73,9 +73,12 @@ class WebViewerTests(unittest.TestCase):
         self.assertEqual(update['imu'], data['imu'][-201:])
         self.assertEqual(update['anchor_imu']['RX4']['samples'], data['anchor_imu']['RX4']['samples'][-201:])
         self.assertEqual(len(data['pts']), 400)
+        for key, distance in (('twr', 3), ('comparison_twr', 4)):
+            self.assertEqual(len(data[key]), 1001)
+            self.assertEqual((data[key][0], data[key][-1]), ((102, distance), (112, distance)))
         with patch('host.classes.web_viewer.time.time', return_value=123):
             stale = viewer.snapshot(query=query)
-        self.assertEqual(stale['imu'], [])
+        self.assertEqual((stale['imu'], stale['twr'], stale['comparison_twr']), ([], [], []))
         self.assertEqual(len(stale['pts']), 400)
 
     def test_rejects_invalid_sensor_rows_and_axes(self):

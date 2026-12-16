@@ -95,6 +95,7 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual(len(frame['pts']), 400)
             self.assertEqual(frame['pts'][0][0], 1)
             self.assertEqual(len(frame['imu']), 500)
+            self.assertEqual(len(frame['twr']), 500)
             self.assertEqual(frame['imu'][0]['wall_s'], 0)
             playback = LogPlayback(fix, trail=475)
             update = playback.snapshot(4, imu_since=3.95)
@@ -113,6 +114,8 @@ class PlaybackTests(unittest.TestCase):
             playback = LogPlayback(log.path)
             for seconds, limit, count in ((2100, 1000, 1000), (2100, 2000, 2000), (400, 2000, 401)):
                 state = playback.snapshot(seconds, point_limit=limit, include_comparison=True)
+                for key in ('twr', 'comparison_twr'):
+                    self.assertEqual([item[0] for item in state[key]], list(range(seconds-10, seconds+1)))
                 for key in ('pts', 'comparison'):
                     self.assertEqual(len(state[key]), count)
                     self.assertEqual(state[key][0][0], seconds - count + 1)

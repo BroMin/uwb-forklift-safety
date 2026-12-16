@@ -16,7 +16,7 @@ from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fi
 from ..common.constants import I_MAC, I_SEQ
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
-from .web_viewer import LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record
+from .web_viewer import LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record, twr_window
 
 
 def matching_sensor_log(csv_path):
@@ -326,6 +326,7 @@ class LogPlayback:
             'duration':    self.duration,
             'pts':         self.points[max(0, n_points - limit):n_points],
             'point_limit': limit,
+            'twr':         twr_window(self.points, wall),
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
             'cir':         latest,
@@ -342,6 +343,7 @@ class LogPlayback:
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - limit):end],
+                         comparison_twr=twr_window(self.comparison, wall),
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
         if include_performance:
             state['performance'] = performance

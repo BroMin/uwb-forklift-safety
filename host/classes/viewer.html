@@ -174,7 +174,7 @@ b{font-weight:500;color:#fff}
     <output id=comparison-status role=status></output>
     <output id=postprocessing-status role=status></output>
     <figure id=twr-panel class=graph-panel>
-      <figcaption class=graph-caption><h2>TWR 거리</h2><span id=twr-series class=graph-meta></span></figcaption>
+      <figcaption class=graph-caption><h2>TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2><span id=twr-series class=graph-meta></span></figcaption>
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
@@ -308,8 +308,8 @@ if(cirSync.checked)cirSync.onchange();
 
 function positionSeries(frame){
   return [
-    {...predicted,points:frame.pts,rows:frame.rows??0,bad:frame.bad??0},
-    {...unpredicted,points:frame.comparison??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
+    {...predicted,points:frame.pts,twr:frame.twr??[],rows:frame.rows??0,bad:frame.bad??0},
+    {...unpredicted,points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
   ].filter(series=>series.toggle.checked);
 }
 
@@ -423,15 +423,12 @@ function drawTs(series){
   tc.clearRect(0,0,ts.width,ts.height);
   twrSeries.textContent=series?.label??'';
   if(!series)return;
-  const rec=series.points.slice(-400).filter(p=>Number.isFinite(p[3]));
-  if(rec.length<2)return;
-  const so=rec.map(p=>p[3]).sort((a,b)=>a-b);
-  let lo=so[Math.floor(so.length*0.02)],hi=so[Math.floor(so.length*0.98)];
+  const rec=series.twr, end=sensorFrame.server_time;
+  const so=rec.map(p=>p[1]).sort((a,b)=>a-b);
+  let lo=so[Math.floor(so.length*0.02)]??0,hi=so[Math.floor(so.length*0.98)]??1;
   if(trueRange!==null){lo=Math.min(lo,trueRange);hi=Math.max(hi,trueRange);}
   const m=Math.max(0.05,(hi-lo)*0.15);lo-=m;hi+=m;
-  const end=Math.max(...rec.map(point=>point[0]));
-  const start=Math.min(-.1,...rec.map(point=>point[0]-end));
-  const plot=twrView.chart(58,ts.width-16,12,ts.height-22,start,0,lo,hi);
+  const plot=twrView.chart(58,ts.width-16,12,ts.height-22,-GRAPH_WINDOW,0,lo,hi);
   const {X,Y}=plot;
   drawTimeGrid(tc,plot,y=>y.toFixed(2)+'m');
   clipPlot(tc,plot);
@@ -441,8 +438,12 @@ function drawTs(series){
     tc.setLineDash([]);
   }
   tc.strokeStyle=series.color;tc.lineWidth=1.5;tc.beginPath();
-  rec.forEach((p,i)=>i?tc.lineTo(X(p[0]-end),Y(p[3])):tc.moveTo(X(p[0]-end),Y(p[3])));
+  rec.forEach(([stamp,d],i)=>i?tc.lineTo(X(stamp-end),Y(d)):tc.moveTo(X(stamp-end),Y(d)));
   tc.stroke();
+  if(rec.length===1){
+    tc.fillStyle=series.color;
+    tc.beginPath();tc.arc(X(rec[0][0]-end),Y(rec[0][1]),2.4,0,2*Math.PI);tc.fill();
+  }
   tc.restore();
 }
 function med(a){const b=[...a].sort((x,y)=>x-y);return b[b.length>>1];}
@@ -451,7 +452,7 @@ function stats(series){
   const rec=series?.points.slice(-400)??[];
   if(rec.length){
     const mx=med(rec.map(p=>p[1])),my=med(rec.map(p=>p[2]));
-    const ds=rec.map(p=>p[3]).filter(Number.isFinite);
+    const ds=series.twr.map(p=>p[1]);
     const spread=rec.map(p=>Math.hypot(p[1]-mx,p[2]-my)).sort((a,b)=>a-b);
     const last=rec.at(-1);
     rows.push([series.label,positionText(last[1],last[2])+'m']);
@@ -1030,12 +1031,14 @@ function advanceTime(clock){
   // 새 측정이 없는 구간에서도 그래프 기준 시각은 계속 흘러간다.
   if(!latestFrame.imu || clock<=frameClock)return;
   const end=latestFrame.server_time+(clock-frameClock);
+  const recent=point=>point[0]>=end-GRAPH_WINDOW;
   const samples=rows=>rows.filter(row=>row.wall_s>=end-GRAPH_WINDOW);
   const anchor_imu={};
   for(const [name,series] of Object.entries(latestFrame.anchor_imu??{})){
     anchor_imu[name]={...series,samples:samples(series.samples)};
   }
-  latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu)};
+  latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu),
+               twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent)};
   frameClock=clock;
   if(graphsPaused)drawPositionSummary();
   else drawLatestGraphs();
