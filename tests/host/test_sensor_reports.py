@@ -180,6 +180,78 @@ class SensorReportTests(unittest.TestCase):
                 power = state['signal']['RX1']
                 self.assertEqual((power['rsl_dbm'], power['fsl_dbm']), (-73.5, -81.25))
 
+    def test_wait_for_arrival_then_read_whole_chunks_and_keep_partial_lines(self):
+        class BurstPort(SimulatedSerial):
+            ready = False
+
+            @property
+            def in_waiting(self):
+                return super().in_waiting if self.ready else 0
+
+            def read(self, count):
+                self.ready = False
+                if len(self.chunks) == 1:
+                    self.stop.set()
+                return super().read(count)
+
+        stop = Event()
+        chunks = [b'CIR: 1\r\nSY', b'NCM: 1\r\n']
+        port = BurstPort(stop, chunks)
+        monitor = PortMonitor()
+        timeout = True
+
+        def wait():
+            nonlocal timeout
+            port.ready = not timeout
+            timeout = False
+            return port.ready
+
+        with patch('host.common.sensors.packet_waiter', return_value=wait), \
+             patch.object(port, 'read', wraps=port.read) as read:
+            self.assertEqual(list(serial_report_lines(port, stop, monitor=monitor)), ['CIR: 1', 'SYNCM: 1'])
+        self.assertEqual([call.args[0] for call in read.call_args_list], list(map(len, chunks)))
+        self.assertEqual(monitor.sample()[0][0], sum(map(len, chunks)))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 시리얼 이벤트 전용')
+    def test_windows_wait_cancels_timeout_and_reaps_pending_operation(self):
+        from host.common.serial import packet_waiter
+        from serial import win32
+
+        class Port:
+            __module__ = 'serial.serialwin32'
+            timeout = .2
+            _port_handle = 40
+            _overlapped_read = SimpleNamespace(hEvent=41)
+
+        with patch.multiple(win32, SetCommMask=Mock(return_value=True), ResetEvent=Mock(return_value=True),
+                            WaitCommEvent=Mock(side_effect=[False, True]),
+                            GetLastError=Mock(side_effect=[win32.ERROR_IO_PENDING, win32.ERROR_OPERATION_ABORTED]),
+                            WaitForSingleObject=Mock(return_value=258), CancelIoEx=Mock(return_value=True),
+                            GetOverlappedResult=Mock(return_value=False)):
+            wait = packet_waiter(Port())
+            self.assertFalse(wait())
+            self.assertTrue(wait())
+            win32.WaitForSingleObject.assert_called_once_with(41, 200)
+            win32.CancelIoEx.assert_called_once()
+            win32.GetOverlappedResult.assert_called_once()
+            win32.SetCommMask.return_value = False
+            self.assertIsNone(packet_waiter(Port()))
+
+    def test_posix_wait_returns_on_timeout_and_data(self):
+        from host.common.serial import packet_waiter
+
+        class Port:
+            __module__ = 'serial.serialposix'
+            timeout = .2
+
+        port = Port()
+        wait = packet_waiter(port)
+        with patch('select.select', side_effect=[([], [], []), ([port], [], [])]) as poll:
+            self.assertFalse(wait())
+            self.assertTrue(wait())
+            poll.assert_called_with([port], [], [], .2)
+        self.assertIsNone(packet_waiter(SimulatedSerial(Event(), [])))
+
     def test_chunk_reader_recovers_from_oversize_report(self):
         stop = Event()
         line = (cir_line(1016) + "\r\n").encode()

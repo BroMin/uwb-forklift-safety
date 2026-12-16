@@ -172,6 +172,57 @@ def find_uwb_ports(
     return selected, registered, warnings
 
 
+def packet_waiter(connection):
+    """실시간 J20 포트에 데이터가 올 때까지 기다리는 함수를 만든다. 미지원 포트는 기존 읽기를 쓴다."""
+    backend = type(connection).__module__
+    if backend not in ('serial.serialwin32', 'serial.serialposix') or not connection.timeout:
+        return None
+    if backend == 'serial.serialposix':
+        import select
+        return lambda: bool(select.select([connection], [], [], connection.timeout)[0])
+
+    from ctypes import byref, WinError
+    from serial import win32
+
+    handle = getattr(connection, '_port_handle', None)
+    reader = getattr(connection, '_overlapped_read', None)
+    if handle is None or reader is None or not win32.SetCommMask(handle, win32.EV_RXCHAR | win32.EV_ERR):
+        return None
+
+    # 포트당 수신 스레드 하나만 동작한다. 읽기와 대기는 같은 이벤트를 순서대로 쓴다.
+    overlap = win32.OVERLAPPED()
+    overlap.hEvent = reader.hEvent
+    mask, count = win32.DWORD(), win32.DWORD()
+    timeout_ms = max(1, int(connection.timeout * 1000))
+    wait_timeout = 258  # WAIT_TIMEOUT
+    mask_ptr, count_ptr, operation = byref(mask), byref(count), byref(overlap)
+
+    def wait():
+        if not win32.ResetEvent(overlap.hEvent):
+            raise WinError()
+        if win32.WaitCommEvent(handle, mask_ptr, operation):
+            return True
+        error = win32.GetLastError()
+        if error != win32.ERROR_IO_PENDING:
+            raise WinError(error)
+        # 제한 시간이나 중단 시에도 비동기 작업을 회수한 후에만 이벤트를 재사용한다.
+        result = None
+        try:
+            result = win32.WaitForSingleObject(overlap.hEvent, timeout_ms)
+        finally:
+            if result != 0:
+                win32.CancelIoEx(handle, operation)
+            ok = win32.GetOverlappedResult(handle, operation, count_ptr, True)
+        if not ok:
+            error = win32.GetLastError()
+            if result == wait_timeout and error == win32.ERROR_OPERATION_ABORTED:
+                return False
+            raise WinError(error)
+        return True
+
+    return wait
+
+
 def open_serial_port(
     serial: ModuleType, port: str, *, timeout: float | None, baudrate: int = BAUD, write_timeout: float | None = None,
 ):

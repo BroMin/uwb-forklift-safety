@@ -10,6 +10,7 @@ import time
 
 
 from .constants import SYNC_ID_BYTES, TAG_MAC
+from .serial import packet_waiter
 from . import telemetry as wire
 
 ACCEL_FRAME_LEN = 31
@@ -124,14 +125,24 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
+    # 빈 포트에서 1바이트와 나머지를 따로 읽지 않도록 운영체제별 도착 대기를 사용한다.
+    wait = packet_waiter(connection)
+    first = True
     while not stop.is_set():
         if ack is not None:
             ack.check()
         if poll is not None:
             poll()
-        waiting = connection.in_waiting
         if metrics is not None:
             started = time.monotonic_ns()
+        if wait is not None and not first:
+            wait()
+        waiting = connection.in_waiting
+        if wait is not None:
+            first = False
+            # 시작 전 도착한 바이트도 읽고, 이미 비운 버퍼의 지연 알림은 건너뛴다.
+            if not waiting:
+                continue
         chunk = connection.read(min(waiting or 1, 65536))
         if metrics is not None:
             metrics.received(role, len(chunk), started)
