@@ -9,14 +9,21 @@ body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
 #wrap{display:grid;gap:14px;padding:14px;grid-template-columns:minmax(0,1fr)}
 #position{display:flex;flex-direction:column;min-width:0;min-height:0}
 #sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:#58584b transparent;scrollbar-width:thin}
+.splitter{display:none}
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
-  #wrap{flex:1 0 0;min-height:580px;grid-template-rows:minmax(0,1fr);
-    grid-template-columns:46fr 16fr 16fr 22fr}
+  #wrap{flex:1 0 0;min-height:580px;gap:0;grid-template-rows:minmax(0,1fr);
+    grid-template-columns:var(--position,46fr) 14px var(--imu,16fr) 14px var(--cir,16fr) 14px var(--sidebar,22fr)}
   #wrap #position{min-width:420px}
   #wrap #imu{min-width:195px}
   #wrap #cir{min-width:200px}
   #sidebar{min-width:235px;overflow-y:auto}
+  .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
+    background:linear-gradient(#3a3a30,#3a3a30) center/1px 100% no-repeat}
+  .splitter::after{content:"";width:4px;height:36px;border-radius:4px;background:#666658}
+  .splitter:is(:hover,:focus-visible,.dragging)::after{background:#85b7eb}
+  .splitter:is(:hover,:focus-visible,.dragging){background-image:linear-gradient(#85b7eb,#85b7eb)}
+  body:has(.dragging){cursor:col-resize;user-select:none}
 }
 @media(min-width:920px) and (max-width:1199px){
   #wrap{grid-template-columns:minmax(0,2fr) minmax(215px,1fr) minmax(220px,1fr);grid-template-rows:max(580px,100dvh - 28px) auto}
@@ -195,18 +202,24 @@ b{font-weight:500;color:#fff}
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position
+       aria-label="위치와 IMU 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <section id=imu aria-labelledby=imu-title>
     <header class=graph-caption>
       <h2 id=imu-title>IMU · 최근 GRAPH_WINDOW_JSON초</h2>
       <label><input id=imu-sync type=checkbox> X축 연동</label>
     </header>
   </section>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=imu
+       aria-label="IMU와 CIR 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <section id=cir aria-labelledby=cir-title>
     <header class=graph-caption>
       <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
       <label><input id=cir-sync type=checkbox> X축 연동</label>
     </header>
   </section>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
+       aria-label="CIR과 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <aside id=sidebar aria-label="장치 및 성능">
     <details id=device-controls hidden>
       <summary>장치 설정 · J20</summary>
@@ -260,6 +273,7 @@ b{font-weight:500;color:#fff}
 <script>
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
+setupColumns(document.getElementById('wrap'));
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');

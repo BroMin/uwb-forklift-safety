@@ -268,3 +268,85 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   }
   ctx.restore();
 }
+
+//[4]: 데스크톱 열 경계 조절 및 브라우저별 너비 비율 복원
+function setupColumns(wrap){
+  const key='uwb.viewer.columns.v1';
+  const columns=[...wrap.querySelectorAll(':scope > section,:scope > aside')];
+  const bars=wrap.querySelectorAll('.splitter');
+  const widths=()=>columns.map(column=>column.getBoundingClientRect().width);
+  function apply(ratios){
+    columns.forEach((column,i)=>{
+      if(ratios)wrap.style.setProperty('--'+column.id,ratios[i]+'fr');
+      else wrap.style.removeProperty('--'+column.id);
+    });
+  }
+  function save(reset=false){
+    if(reset)apply(null);
+    try{
+      if(reset)localStorage.removeItem(key);
+      else{
+        const sizes=widths(),sum=sizes.reduce((a,b)=>a+b);
+        localStorage.setItem(key,JSON.stringify(sizes.map(size=>size/sum)));
+      }
+    }catch{} // 저장이 제한된 브라우저에서도 현재 화면은 조절 가능
+  }
+  try{
+    const ratios=JSON.parse(localStorage.getItem(key));
+    if(Array.isArray(ratios) && ratios.length===columns.length &&
+       ratios.every(n=>Number.isFinite(n) && n>0 && n<1) &&
+       Math.abs(ratios.reduce((a,b)=>a+b)-1)<0.001)apply(ratios);
+  }catch{}
+
+  bars.forEach((bar,i)=>{
+    let drag=null;
+    function move(sizes,delta){
+      const next=sizes.slice();
+      const step=delta>0?1:-1;
+      const grow=delta>0?i:i+1;
+      let remaining=Math.abs(delta);
+      // 맞닿은 열이 최소 폭에 도달하면 같은 쪽의 다음 열에서 남은 폭을 가져온다.
+      for(let j=grow+step;columns[j] && remaining>0;j+=step){
+        const minimum=parseFloat(getComputedStyle(columns[j]).minWidth);
+        const shift=Math.min(remaining,sizes[j]-minimum);
+        next[grow]+=shift;
+        next[j]-=shift;
+        remaining-=shift;
+      }
+      apply(next);
+    }
+    bar.onpointerdown=event=>{
+      if(event.button!==0 || !event.isPrimary)return;
+      bar.setPointerCapture(event.pointerId);
+      drag={id:event.pointerId,x:event.clientX,sizes:widths()};
+      bar.classList.add('dragging');
+    };
+    bar.onpointermove=event=>{
+      if(drag?.id===event.pointerId)move(drag.sizes,event.clientX-drag.x);
+    };
+    bar.onlostpointercapture=event=>{
+      if(drag?.id!==event.pointerId)return;
+      if(bar.offsetWidth && widths().some((size,j)=>size!==drag.sizes[j]))save();
+      drag=null;
+      bar.classList.remove('dragging');
+    };
+    bar.ondblclick=()=>save(true);
+    bar.onkeydown=event=>{
+      if(event.key==='0')return save(true);
+      if(event.key!=='ArrowLeft' && event.key!=='ArrowRight')return;
+      event.preventDefault();
+      move(widths(),event.key==='ArrowLeft'?-12:12);
+      save();
+    };
+  });
+  const resize=new ResizeObserver(()=>{
+    if(!bars[0].offsetWidth)return;
+    const sizes=widths();
+    bars.forEach((bar,i)=>{
+      const percent=Math.round(100*sizes.slice(0,i+1).reduce((a,b)=>a+b)/sizes.reduce((a,b)=>a+b));
+      bar.setAttribute('aria-valuenow',percent);
+      bar.setAttribute('aria-valuetext',Math.round(sizes[i])+'px');
+    });
+  });
+  columns.forEach(column=>resize.observe(column));
+}
