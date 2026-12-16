@@ -103,8 +103,9 @@ function drawGrid(ctx,plot,labelX,labelY){
     ctx.fillText(labelY(plot.valueY(y)),left-5,y+4);
   }
   ctx.textAlign='center';
-  for(let i=0;i<5;i++){
-    const x=left+(right-left)*i/4;
+  const divisions=right-left<190?2:4;
+  for(let i=0;i<=divisions;i++){
+    const x=left+(right-left)*i/divisions;
     ctx.moveTo(x,top);ctx.lineTo(x,bottom);
     ctx.fillText(labelX(plot.valueX(x)),x,bottom+14);
   }

@@ -6,14 +6,36 @@
 <title>UWB 측위</title>
 <style>
 body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
-#wrap{display:grid;grid-template-columns:minmax(0,min(780px,52%)) minmax(230px,1.06fr) minmax(240px,1fr);grid-template-areas:"position imu cir" "performance performance .";max-width:1640px;gap:14px;padding:14px;align-items:start}
-#position{grid-area:position;min-width:0}
+#wrap{display:grid;gap:14px;padding:14px;grid-template-columns:minmax(0,1fr)}
+#position{display:flex;flex-direction:column;min-width:0;min-height:0}
+#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:#58584b transparent;scrollbar-width:thin}
+@media(min-width:1200px){
+  body{display:flex;flex-direction:column;height:100dvh}
+  #wrap{flex:1 0 0;min-height:580px;grid-template-rows:minmax(0,1fr);
+    grid-template-columns:46fr 16fr 16fr 22fr}
+  #wrap #position{min-width:420px}
+  #wrap #imu{min-width:195px}
+  #wrap #cir{min-width:200px}
+  #sidebar{min-width:235px;overflow-y:auto}
+}
+@media(min-width:920px) and (max-width:1199px){
+  #wrap{grid-template-columns:minmax(0,2fr) minmax(215px,1fr) minmax(220px,1fr);grid-template-rows:max(580px,100dvh - 28px) auto}
+  #sidebar{grid-column:1/-1}
+}
+@media(max-width:919px){
+  #position{height:clamp(630px,95dvh,920px)}
+  #imu,#cir{min-height:800px}
+}
+@media(min-width:620px) and (max-width:919px){
+  #wrap{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #position,#sidebar{grid-column:1/-1}
+}
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
 canvas[tabindex]:active{cursor:grabbing}
 #map,#ts{width:100%}
-#map{aspect-ratio:1}
-#ts{height:200px}
+#map{flex:3 1 0;min-height:0}
+#ts,.imu-chart{height:100%;min-height:0}
 .graph-caption{display:flex;align-items:baseline;justify-content:space-between;gap:4px 10px;min-width:0}
 .graph-caption :is(h2,h3){font-size:14px;font-weight:600;margin:0}
 .graph-meta{color:#a6a398;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
@@ -21,7 +43,7 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-panel{margin:0;padding:8px;min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
 .graph-panel canvas{border:0;border-radius:0}
 #position>.graph-caption{margin-bottom:8px}
-#twr-panel{margin-top:10px}
+#twr-panel{margin-top:10px;flex:1 1 0;min-height:100px;display:grid;grid-template-rows:auto minmax(0,1fr)}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
@@ -36,11 +58,11 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-caption button{cursor:pointer}
 #postprocessing-status{display:block;margin:5px 0;color:#a6a398;font-size:12px}
 #postprocessing-status:empty{display:none}
-#performance-panel{grid-area:performance;min-width:0;display:grid;gap:10px}
+#performance-panel{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
 #performance-panel h2,#performance-panel h3{font-size:14px;margin:0 0 6px;font-weight:600}
 #performance-panel details{min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
 #performance-panel summary{padding:10px 12px;cursor:pointer;font-weight:600}
-.metrics-content{padding:0 12px 12px}
+.metrics-content{padding:0 8px 8px;font-size:13px}
 .metrics-content>p{margin:0;color:#a6a398}
 .metrics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .metrics-group{min-width:0;padding:8px;border:1px solid #3a3a30;border-radius:5px}
@@ -56,36 +78,47 @@ canvas[tabindex]:active{cursor:grabbing}
 .metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid #58584b}
 .metrics-content th{font-weight:500}
 .metrics-content thead,.metrics-total{background:#26261e}
-.metrics-position th:first-child{width:26%}
+.metrics-content .metrics-position{min-width:0;table-layout:fixed;white-space:normal}
+.metrics-position th:first-child{width:32%}
+.metrics-position td{word-break:keep-all}
 .metrics-note{font-size:12px;color:#a6a398;margin:6px 0 0}
-@media(max-width:940px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
-#imu{grid-area:imu;display:grid;gap:8px;min-width:0}
+@media(max-width:940px),(min-width:1200px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
+#imu,#cir{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0;container-type:inline-size}
+#imu{grid-template-rows:auto repeat(5,minmax(0,1fr))}
+.imu-panel{display:grid;grid-template-rows:auto auto minmax(0,1fr);grid-template-columns:minmax(0,1fr);min-height:0}
 .imu-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0 4px}
 .imu-axis{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px}
 .imu-axis b{color:inherit;font-size:12px}
-.imu-axis output{font-size:clamp(12px,1.4vw,17px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.imu-axis output{font-size:clamp(12px,5cqw,17px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .imu-x{color:#85B7EB}.imu-y{color:#5DCAA5}.imu-z{color:#EFBD6C}
 .imu-chart{width:100%}
-#cir{grid-area:cir;align-self:stretch;display:grid;grid-template-rows:auto repeat(4,1fr);gap:8px;min-width:0}
+#cir{grid-template-rows:auto repeat(4,minmax(0,1fr))}
 #imu header,#cir header{flex-wrap:wrap}
 #imu header label,#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:#c9c7bd;cursor:pointer}
 #imu-sync,#cir-sync{margin:0;accent-color:#85b7eb}
-.cir-panel{display:grid;grid-template-rows:auto 1fr;gap:6px}
-.cir-plot{position:relative;min-height:125px}
+.cir-panel{display:grid;grid-template-rows:auto minmax(0,1fr);gap:6px}
+.cir-plot{position:relative;min-height:0}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
 .cir-power{flex-basis:100%;font-size:11px;color:#a6a398;font-variant-numeric:tabular-nums}
 .cir-panel .graph-caption{flex-wrap:wrap}
-@media(max-width:1020px){
-  #wrap{grid-template-columns:minmax(0,1fr) minmax(240px,.47fr);grid-template-areas:"position cir" "imu cir" "performance performance"}
-  #cir{align-self:start}
+@container (max-width:280px){
+  .graph-panel{padding:6px}
+  .graph-caption :is(h2,h3){font-size:12px}
+  .graph-meta,.cir-power{font-size:10px}
+  .imu-values{gap:3px;margin:4px 0}
+  .imu-axis{gap:2px}
+  .imu-axis output{font-size:clamp(11px,5.5cqw,13px)}
 }
-@media(max-width:720px){
-  #wrap{grid-template-columns:minmax(0,1fr);grid-template-areas:"position" "imu" "cir" "performance"}
+@media(max-height:820px){
+  .imu-values{margin:3px 0}
+  #position-series,#map-controls,#position>.graph-caption{margin-bottom:5px}
+  #trail-controls{margin:5px 0}
+  #comparison-status:not(:empty){margin:0;font-size:12px}
 }
 b{font-weight:500;color:#fff}
 .warn{color:#f0997b}
 
-#record-picker,#playback{max-width:1420px;margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#record-picker,#playback{margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
 #record-picker[hidden],#playback[hidden]{display:none}
 #record-picker button,#record-picker select,#playback button,#playback select{background:#303028;border:1px solid #58584b;border-radius:5px;color:#e8e6dd;padding:6px 10px;font:inherit}
 #record-picker select{max-width:100%;min-width:150px}
@@ -96,14 +129,18 @@ b{font-weight:500;color:#fff}
 #playback input{flex:1;min-width:150px;accent-color:#85b7eb}
 #playback output{font-variant-numeric:tabular-nums}
 #notice:not(:empty){margin:10px 14px 0;color:#f0997b}
-#device-controls{margin:14px 14px 0;max-width:1640px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#device-controls{margin-bottom:14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
 #device-controls[hidden],#control-code-row[hidden]{display:none}
 #device-controls>summary{padding:9px 12px;cursor:pointer;font-weight:600}
-.device-options{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:0 12px 12px}
+.device-options{display:grid;gap:10px;padding:0 10px 10px;font-size:13px}
+.device-options :is(label,form,fieldset,input){min-width:0;max-width:100%;box-sizing:border-box}
+.device-options form{border-top:1px solid #3a3a30;padding-top:10px}
+#tag-slots{flex:1 1 12ch}
+#control-message:empty{display:none}
 .device-options label,.device-options form{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
 .device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid #3a3a30;border-radius:5px;margin:0;padding:4px 7px}
-.device-options :is(button,select,input[type=number],input[type=text],input[type=password]){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
-#tag-period,#cir-before,#cir-after{width:6ch}
+.device-options :is(button,select,input:not([type=checkbox])){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+#tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:#efbd6c}
 </style>
 </head>
@@ -126,27 +163,6 @@ b{font-weight:500;color:#fff}
   </select></label>
 </div>
 <div id=notice role=status></div>
-<details id=device-controls hidden>
-  <summary>장치 설정 · J20</summary>
-  <div class=device-options>
-    <fieldset id=cir-inputs><legend>CIR 수집</legend></fieldset>
-    <form id=cir-window>
-      <label>CIR 앞 <input id=cir-before type=number min=0 max=1015 value=32 required></label>
-      <label>뒤(첫 경로 포함) <input id=cir-after type=number min=1 max=1016 value=128 required>개</label>
-      <button id=apply-cir-window type=submit disabled>전체 적용</button>
-      <output id=cir-window-status class=graph-meta></output>
-    </form>
-    <form id=tag-settings>
-      <label>Sync 주기 <input id=tag-period type=number min=5 max=1000 required value=20> ms</label>
-      <label>IMU Hz <select id=tag-imu><option>0</option><option>10</option><option>25</option><option>50</option><option>100</option><option>200</option><option selected>400</option></select></label>
-      <label>MAC:지연(µs) <input id=tag-slots required size=27 value="2:2000" placeholder="2:2000 3:4000"></label>
-      <button id=apply-tag type=submit disabled>적용</button>
-      <output id=tag-settings-status class=graph-meta></output>
-    </form>
-    <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
-    <output id=control-message role=status></output>
-  </div>
-</details>
 <div id=wrap>
   <section id=position aria-labelledby=position-title>
     <header class=graph-caption>
@@ -191,32 +207,55 @@ b{font-weight:500;color:#fff}
       <label><input id=cir-sync type=checkbox> X축 연동</label>
     </header>
   </section>
-  <section id=performance-panel aria-labelledby=performance-title>
-    <h2 id=performance-title>성능 지표</h2>
-    <details id=position-summary open>
-      <summary>측위 요약</summary>
-      <div class=metrics-content>
-        <div class=metrics-scroll>
-          <table class=metrics-position aria-label="측위 요약">
-            <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
-            <tbody id=position-values></tbody>
-          </table>
-        </div>
+  <aside id=sidebar aria-label="장치 및 성능">
+    <details id=device-controls hidden>
+      <summary>장치 설정 · J20</summary>
+      <div class=device-options>
+        <fieldset id=cir-inputs><legend>CIR 수집</legend></fieldset>
+        <form id=cir-window>
+          <label>CIR 앞 <input id=cir-before type=number min=0 max=1015 value=32 required></label>
+          <label>뒤(첫 경로 포함) <input id=cir-after type=number min=1 max=1016 value=128 required>개</label>
+          <button id=apply-cir-window type=submit disabled>전체 적용</button>
+          <output id=cir-window-status class=graph-meta></output>
+        </form>
+        <form id=tag-settings>
+          <label>Sync 주기 <input id=tag-period type=number min=5 max=1000 required value=20> ms</label>
+          <label>IMU Hz <select id=tag-imu><option>0</option><option>10</option><option>25</option><option>50</option><option>100</option><option>200</option><option selected>400</option></select></label>
+          <label>MAC:지연(µs) <input id=tag-slots required size=27 value="2:2000" placeholder="2:2000 3:4000"></label>
+          <button id=apply-tag type=submit disabled>적용</button>
+          <output id=tag-settings-status class=graph-meta></output>
+        </form>
+        <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
+        <output id=control-message role=status></output>
       </div>
     </details>
-    <details id=startup-panel>
-      <summary>시작</summary>
-      <div class=metrics-content></div>
-    </details>
-    <details id=runtime-panel>
-      <summary>런타임</summary>
-      <div class=metrics-content></div>
-    </details>
-    <details id=communication-panel>
-      <summary>통신 · J20</summary>
-      <div class=metrics-content></div>
-    </details>
-  </section>
+    <section id=performance-panel aria-labelledby=performance-title>
+      <h2 id=performance-title>성능 지표</h2>
+      <details id=position-summary open>
+        <summary>측위 요약</summary>
+        <div class=metrics-content>
+          <div class=metrics-scroll>
+            <table class=metrics-position aria-label="측위 요약">
+              <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
+              <tbody id=position-values></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+      <details id=startup-panel>
+        <summary>시작</summary>
+        <div class=metrics-content></div>
+      </details>
+      <details id=runtime-panel>
+        <summary>런타임</summary>
+        <div class=metrics-content></div>
+      </details>
+      <details id=communication-panel>
+        <summary>통신 · J20</summary>
+        <div class=metrics-content></div>
+      </details>
+    </section>
+  </aside>
 </div>
 <script>
 /* VIEWER_CONTROLS */
@@ -966,34 +1005,32 @@ pauseGraphs.onclick=()=>{
   pauseGraphs.textContent=graphsPaused?'그래프 재개':'그래프 일시정지';
   if(!graphsPaused)drawLatestGraphs();
 };
-const positionResize=new ResizeObserver(entries=>{
-  let changed=false;
+// 열 너비를 바꿔도 그래프 비율과 연동된 X축 이동량을 유지한다.
+const chartViews=new Map([mapView,twrView,...imuPanels.map(p=>p.view),...cirPanels.map(p=>p.view)]
+                         .map(view=>[view.canvas,view]));
+const chartResize=new ResizeObserver(entries=>{
+  const scaled=new Set();
+  let position=false,imu=false,cir=false;
   for(const {target:canvas,contentRect} of entries){
     const width=Math.round(contentRect.width),height=Math.round(contentRect.height);
     if(width<=0 || height<=0 || (width===canvas.width && height===canvas.height))continue;
-    const view=canvas===map?mapView:twrView;
-    view.transform.dx*=width/canvas.width;
-    view.transform.dy*=height/canvas.height;
+    const {transform}=chartViews.get(canvas);
+    if(!scaled.has(transform)){
+      transform.dx*=width/canvas.width;
+      transform.dy*=height/canvas.height;
+      scaled.add(transform);
+    }
     canvas.width=width;
     canvas.height=height;
-    changed=true;
+    if(canvas===map || canvas===ts)position=true;
+    else if(canvas.classList.contains('imu-chart'))imu=true;
+    else cir=true;
   }
-  if(changed)drawPositions();
+  if(position)drawPositions();
+  if(imu)drawImuPanels();
+  if(cir)drawCir(sensorFrame.server_time);
 });
-positionResize.observe(map);
-positionResize.observe(ts);
-const cirResize=new ResizeObserver(entries=>{
-  let resized=false;
-  for(const {target:canvas,contentRect} of entries){
-    if(contentRect.width<=0)continue;
-    const height=Math.round(contentRect.height*canvas.width/contentRect.width);
-    if(height<=0 || height===canvas.height)continue;
-    canvas.height=height;
-    resized=true;
-  }
-  if(resized)drawCir(sensorFrame.server_time);
-});
-for(const {canvas} of cirPanels)cirResize.observe(canvas);
+for(const canvas of chartViews.keys())chartResize.observe(canvas);
 predicted.toggle.onchange=drawPositions;
 unpredicted.toggle.onchange=()=>{
   drawPositions();
