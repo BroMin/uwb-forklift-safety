@@ -1,0 +1,83 @@
+"""Check the actual Cortex-M4 UW1 encoder, including wrap and queue rejection.
+
+Run with the same dependencies as check_sync_clock.py and an unstripped ELF.
+"""
+
+from binascii import crc_hqx
+from pathlib import Path
+from random import Random
+from struct import pack, unpack
+import sys
+
+from elftools.elf.elffile import ELFFile
+from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS, UC_HOOK_CODE
+from unicorn.arm_const import (
+    UC_ARM_REG_SP, UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_R0, UC_ARM_REG_R1,
+    UC_ARM_REG_R2, UC_ARM_REG_R3, UC_CPU_ARM_CORTEX_M4,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from host.common import telemetry as wire
+
+
+def verify(path):
+    """Exercise queue_wire in the DWM3001CDK image with a simulated open USB port."""
+    cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
+    cpu.mem_map(0, 512 * 1024)
+    cpu.mem_map(0x20000000, 128 * 1024)
+    with Path(path).open("rb") as file:
+        elf = ELFFile(file)
+        symbols = {s.name: s for s in elf.get_section_by_name(".symtab").iter_symbols()}
+        for segment in elf.iter_segments():
+            if segment["p_type"] == "PT_LOAD" and segment["p_filesz"]:
+                cpu.mem_write(segment["p_vaddr"], segment.data())
+
+    def stub(cpu, address, size, result):
+        cpu.reg_write(UC_ARM_REG_R0, result)
+        cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+
+    for name in ("usb_report_session", "qmutex_lock", "qmutex_unlock", "NotifyFlushTask"):
+        addr = symbols[name]["st_value"] & ~1
+        cpu.hook_add(UC_HOOK_CODE, stub, int(name == "usb_report_session"), addr, addr)
+
+    size = 16384
+    ring = symbols["txHandle"]["st_value"] + symbols["txHandle"]["st_size"] - size
+    random = Random(42)
+    cases = [(wire.RX, random.randbytes(n)) for n in range(22, 139)]
+    cases += [(wire.TX, bytes(range(9))), (wire.ACCEL, b'\n}' * 101),
+              (wire.CIR, b'\n}' * 3056), (wire.CIR, random.randbytes(6112)),
+              (wire.CIR, bytes(976))]
+    for i, (kind, payload) in enumerate(cases):
+        header = wire.HEAD.pack(kind, len(payload))
+        body = header + payload + pack("<H", crc_hqx(header + payload, 0xffff))
+        quoted = body.replace(b'}', b'}]').replace(b'\n', b'}*')
+        expected = b'\n' + wire.MAGIC + quoted + b'\n'
+        for depth in (0, 3800, size - 1):
+            head = size - 1 - (i % 37)
+            tail = (head - depth) % size
+            cpu.mem_write(ring - 4, pack("<HH", head, tail) + b'\xa5' * size)
+            src = 0x2001d000 + i % 4
+            cpu.mem_write(src, payload)
+            for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3),
+                                  (kind, src, len(payload), 0)):
+                cpu.reg_write(reg, value)
+            cpu.reg_write(UC_ARM_REG_SP, 0x20020000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x7fff1)
+            cpu.emu_start(symbols["queue_wire"]["st_value"], 0x7fff0, count=1000000)
+            assert cpu.reg_read(UC_ARM_REG_PC) == 0x7fff0
+            ok = depth == 0 or (depth == 3800 and kind in (wire.RX, wire.TX))
+            assert cpu.reg_read(UC_ARM_REG_R0) == ok
+            length = len(expected) if ok else 0
+            assert unpack("<HH", cpu.mem_read(ring - 4, 4)) == ((head + length) % size, tail)
+            data = bytes(cpu.mem_read(ring, size))
+            rotated = data[head:] + data[:head]
+            assert rotated[length:] == b'\xa5' * (size - length)
+            if ok:
+                assert rotated[:length] == expected
+                assert wire.decode(rotated[1:length-1]) == bytes([kind]) + payload
+    print(f"UW1 verified: {3 * len(cases)} cases")
+
+
+if __name__ == "__main__":
+    verify(sys.argv[1])
