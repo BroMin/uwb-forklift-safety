@@ -49,7 +49,8 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-meta.stale{color:#f0997b}
 .graph-panel{margin:0;padding:8px;min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
 .graph-panel canvas{border:0;border-radius:0}
-#position>.graph-caption{margin-bottom:8px}
+#position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
+#position-title{margin-right:auto}
 #twr-panel{margin-top:10px;flex:1 1 0;min-height:100px;display:grid;grid-template-rows:auto minmax(0,1fr)}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
@@ -61,8 +62,8 @@ canvas[tabindex]:active{cursor:grabbing}
 #trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:#c9c7bd}
 #trail-slider{flex:1;min-width:0;max-width:260px;accent-color:#85b7eb}
 #trail-number{width:5em;box-sizing:border-box;background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
-#map-controls :is(button,select),.graph-caption button{background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
-.graph-caption button{cursor:pointer}
+:is(#map-controls,.graph-caption) :is(button,select){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+.graph-caption :is(button,select){cursor:pointer}
 #postprocessing-status{display:block;margin:5px 0;color:#a6a398;font-size:12px}
 #postprocessing-status:empty{display:none}
 #performance-panel{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
@@ -174,6 +175,15 @@ b{font-weight:500;color:#fff}
   <section id=position aria-labelledby=position-title>
     <header class=graph-caption>
       <h2 id=position-title>위치</h2>
+      <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
+        <select id=refresh-hz>
+          <option value=1>1 Hz</option><option value=5>5 Hz</option>
+          <option value=10>10 Hz</option><option value=15>15 Hz</option>
+          <option value=20>20 Hz</option><option value=25 selected>25 Hz</option>
+          <option value=30>30 Hz</option><option value=50>50 Hz</option>
+          <option value=60>60 Hz</option><option value=100>100 Hz</option>
+        </select>
+      </label>
       <button type=button id=pause-graphs>그래프 일시정지</button>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
@@ -933,8 +943,27 @@ const playback=document.getElementById('playback'), seek=document.getElementById
 const play=document.getElementById('play'), speed=document.getElementById('speed');
 const clock=document.getElementById('clock'), notice=document.getElementById('notice');
 let cursor=0, since=performance.now(), rate=1, playing=false;
-const DATA_INTERVAL_MS=10;
-let timer, request, nextRequestAt=0;
+let timer=null, request, lastRequestAt=-Infinity;
+let dataIntervalMs=10; // 로그 재생은 기존 최소 요청 간격 유지
+if(duration===null){
+  const hz=document.getElementById('refresh-hz');
+  const key='uwb.viewer.refreshHz.v1';
+  try{
+    const saved=localStorage.getItem(key);
+    if(Array.from(hz.options).some(option=>option.value===saved))hz.value=saved;
+  }catch{}
+  dataIntervalMs=1000/Number(hz.value);
+  document.getElementById('live-refresh').hidden=false;
+  hz.onchange=()=>{
+    dataIntervalMs=1000/Number(hz.value);
+    try{localStorage.setItem(key,hz.value);}catch{}
+    // 진행 중인 요청은 끝까지 받고 대기 중인 타이머만 새 간격으로 조정한다.
+    if(timer!==null){
+      clearTimeout(timer);
+      scheduleTick();
+    }
+  };
+}
 let graphRevision=-1, performanceRevision=-1;
 let nextReplayFrame=-Infinity, nextReplayPerformance=-Infinity;
 
@@ -953,7 +982,8 @@ function showControls(t){
   play.textContent=playing?'일시정지':(duration>0 && t>=duration?'처음부터 재생':'재생');
 }
 function scheduleTick(delay=0){
-  timer=setTimeout(tick,Math.ceil(Math.max(delay,nextRequestAt-performance.now())));
+  const remaining=lastRequestAt+dataIntervalMs-performance.now();
+  timer=setTimeout(tick,Math.ceil(Math.max(delay,remaining)));
 }
 function refresh(){
   clearTimeout(timer);
@@ -1134,6 +1164,7 @@ tagSelect.onchange=()=>{
   refresh();
 };
 async function tick(){
+  timer=null;
   //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
   const replay=duration!==null;
   const t=replay?elapsed():0;
@@ -1151,10 +1182,10 @@ async function tick(){
     }
   }
 
-  //[2]: 한 요청의 완료를 기다리고 데이터 요청 사이에 최소 10ms 확보
+  //[2]: 이전 요청이 끝난 뒤 선택한 갱신 간격에 맞춰 다음 요청 시작
   const active=new AbortController();
   request=active;
-  nextRequestAt=performance.now()+DATA_INTERVAL_MS;
+  lastRequestAt=performance.now();
   let retry=false;
   try{
     const url=new URL('/data',location.href);
