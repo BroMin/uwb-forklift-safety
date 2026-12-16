@@ -222,7 +222,7 @@ const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const twrSeries=document.getElementById('twr-series');
 const positionSummary=document.getElementById('position-summary');
 const positionValues=document.getElementById('position-values');
-const IMU_WINDOW=IMU_WINDOW_JSON;
+const GRAPH_WINDOW=GRAPH_WINDOW_JSON;
 const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
 const sensorAnchors=['RX1','RX2','RX3','RX4'];
 const SPAN=SPAN_JSON, TRAIL_MAX=TRAIL_MAX_JSON, POSITION_LIMIT=POSITION_LIMIT_JSON;
@@ -591,7 +591,7 @@ function drawCir(clock){
 function drawImu(panel,frame){
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
   const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
-  const latest=series?.latest, samples=series?.samples??[];
+  const samples=series?.samples??[], latest=samples.at(-1);
   const end=frame.server_time;
   showBlink(meta,latest,end,primary?anchor+' · ':'');
   if(!primary && !latest && frame.duration!==undefined)meta.textContent='표본 없음';
@@ -600,12 +600,10 @@ function drawImu(panel,frame){
     output.textContent=value===undefined?'—':value.toLocaleString('en-US',{signDisplay:'exceptZero'});
   });
 
-  const peak=Math.max(1000,...samples.flatMap(sample=>sample.xyz_mg.map(Math.abs)));
+  let peak=1000;
+  for(const {xyz_mg:[x,y,z]} of samples)peak=Math.max(peak,Math.abs(x),Math.abs(y),Math.abs(z));
   const scale=Math.ceil(peak/500)*500;
-  const window=Math.max(IMU_WINDOW,end-(samples[0]?.wall_s??end));
-  const gaps=samples.slice(1).map((sample,i)=>sample.wall_s-samples[i].wall_s);
-  const gapLimit=gaps.length?Math.max(0.5,1.6*med(gaps)):0.5;
-  const plot=view.chart(58,canvas.width-20,10,canvas.height-22,-window,0,-scale,scale);
+  const plot=view.chart(58,canvas.width-20,10,canvas.height-22,-GRAPH_WINDOW,0,-scale,scale);
   const {X,Y}=plot;
   ctx.clearRect(0,0,canvas.width,canvas.height);
   drawTimeGrid(ctx,plot,y=>Math.round(y).toLocaleString());
@@ -618,7 +616,10 @@ function drawImu(panel,frame){
     let previous=null;
     for(const sample of samples){
       const x=X(sample.wall_s-end),y=Y(sample.xyz_mg[axis]);
-      if(previous===null || sample.wall_s-previous>gapLimit)ctx.moveTo(x,y);
+      if(previous===null || sample.wall_s-previous>0.5){
+        ctx.moveTo(x,y);
+        ctx.fillRect(x-1,y-1,2,2);
+      }
       else ctx.lineTo(x,y);
       previous=sample.wall_s;
     }
@@ -1013,6 +1014,33 @@ function drawLatestGraphs(){
   drawCir(sensorFrame.server_time);
 }
 
+// 400 Hz에서도 처음 열거나 탐색할 때만 10초 전체를 받는다.
+// 경계 시각의 표본은 새 응답으로 교체해 같은 시각의 묶음도 중복 없이 유지한다.
+function mergeImu(frame,previous,since){
+  const cutoff=frame.server_time-GRAPH_WINDOW;
+  const merge=(oldRows=[],rows=[])=>oldRows.filter(row=>row.wall_s>=cutoff && row.wall_s<since).concat(rows);
+  frame.imu=merge(previous.imu,frame.imu);
+  for(const [name,series] of Object.entries(frame.anchor_imu??{})){
+    series.samples=merge(previous.anchor_imu?.[name]?.samples,series.samples);
+  }
+}
+
+let frameClock=0, receivedWall=null;
+function advanceTime(clock){
+  // 새 측정이 없는 구간에서도 그래프 기준 시각은 계속 흘러간다.
+  if(!latestFrame.imu || clock<=frameClock)return;
+  const end=latestFrame.server_time+(clock-frameClock);
+  const samples=rows=>rows.filter(row=>row.wall_s>=end-GRAPH_WINDOW);
+  const anchor_imu={};
+  for(const [name,series] of Object.entries(latestFrame.anchor_imu??{})){
+    anchor_imu[name]={...series,samples:samples(series.samples)};
+  }
+  latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu)};
+  frameClock=clock;
+  if(graphsPaused)drawPositionSummary();
+  else drawLatestGraphs();
+}
+
 const tagSelect=document.getElementById('tag-select');
 tagSelect.onchange=()=>{
   graphRevision=-1;
@@ -1028,6 +1056,7 @@ async function tick(){
   if(replay){
     if(t>=duration){cursor=duration;playing=false;}
     showControls(t);
+    if(!fetchFrame)advanceTime(t);
     if(!fetchFrame && !fetchMetrics){
       const next=Math.min(nextReplayFrame,showMetrics?nextReplayPerformance:Infinity);
       if(playing)scheduleTick(Math.min(250,(next-t)*1000/rate));
@@ -1044,6 +1073,11 @@ async function tick(){
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
     url.searchParams.set('tag',tagSelect.value);
+    const incremental=latestFrame.tag_mac===Number(tagSelect.value) &&
+                      (replay?nextReplayFrame!==-Infinity:graphRevision!==-1);
+    // 무수신 중 흘러간 화면 시각 대신 마지막 서버 응답을 기준으로 50ms 겹쳐 받는다.
+    const imuSince=incremental?receivedWall-0.05:null;
+    if(imuSince!==null)url.searchParams.set('imu_since',imuSince);
     url.searchParams.set('points',mapTrail);
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
     if(fetchMetrics)url.searchParams.set('performance','1');
@@ -1059,7 +1093,10 @@ async function tick(){
     if(request!==active)return;
     if(!response.ok)throw new Error(response.status);
     notice.textContent='';
-    if(response.status===204)return;
+    if(response.status===204){
+      advanceTime(performance.now()/1000);
+      return;
+    }
     const j=await response.json();
     if(request!==active)return;
 
@@ -1072,10 +1109,15 @@ async function tick(){
         if(j.tags.includes(j.tag_mac))tagSelect.value=String(j.tag_mac);
         else{tagSelect.onchange();return;}
       }
+      if(imuSince!==null && j.tag_mac===latestFrame.tag_mac && j.server_time>=imuSince){
+        mergeImu(j,latestFrame,imuSince);
+      }
+      receivedWall=j.server_time;
+      frameClock=replay?t:performance.now()/1000;
       latestFrame=j;
       if(graphsPaused)drawPositionSummary();
       else drawLatestGraphs();
-    }
+    }else if(!replay)advanceTime(performance.now()/1000);
     if(replay?fetchMetrics:j.performance_revision!==undefined){
       if(replay)nextReplayPerformance=j.next_performance??Infinity;
       else performanceRevision=j.performance_revision;

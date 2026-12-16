@@ -14,7 +14,6 @@ import os
 from operator import itemgetter
 import sys
 from pathlib import Path
-from statistics import median
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -25,29 +24,22 @@ from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payl
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
-IMU_WINDOW_S   = 5
-IMU_HISTORY_S  = 40
-IMU_MIN_POINTS = 4
-IMU_MAX_POINTS = 160
+GRAPH_WINDOW_S = 10
 LIMIT_M        = 30.0
 TRAIL_MAX      = 2000
 POSITION_HISTORY = 400
 
 
-def imu_window(samples: list[dict], wall: float) -> dict:
-    """wall [s]까지 최근 5초의 가속도를 읽고, 드물게 수신하면 최대 40초까지 살핀다."""
+def imu_window(samples, wall: float, since=None) -> dict:
+    """기준 시각까지 10초 안의 가속도와 마지막 수신값을 반환한다. since [s]부터 증분 조회할 수 있다."""
     key = itemgetter('wall_s')
     end = bisect_right(samples, wall, key=key)
-    recent = bisect_left(samples, wall - IMU_WINDOW_S, hi=end, key=key)
-    latest = samples[end - 1] if end else None
-    start = recent
-    if end >= 2 and end - recent < IMU_MIN_POINTS:
-        times = [key(sample) for sample in samples[max(0, end - IMU_MIN_POINTS):end]]
-        interval = median(b - a for a, b in zip(times, times[1:]))
-        if interval > IMU_WINDOW_S / IMU_MIN_POINTS and wall - times[-1] <= 1.6 * interval:
-            oldest = bisect_left(samples, wall - IMU_HISTORY_S, hi=end, key=key)
-            start = max(oldest, end - IMU_MIN_POINTS)
-    return dict(samples=samples[max(start, end - IMU_MAX_POINTS):end], latest=latest)
+    cutoff = wall - GRAPH_WINDOW_S
+    if since is not None and since <= wall:
+        cutoff = max(cutoff, since)
+    start = bisect_left(samples, cutoff, hi=end, key=key)
+    rows = samples[start:end] if isinstance(samples, list) else list(islice(samples, start, end))
+    return dict(samples=rows, latest=samples[end - 1] if end else None)
 
 
 def add_viewer_options(parser):
@@ -200,7 +192,7 @@ class TagHistory:
     def __init__(self, trail):
         self._points  = deque(maxlen=max(TRAIL_MAX, trail))
         self._comparison = deque(maxlen=self._points.maxlen)
-        self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
+        self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._cir     = {}
         self._signal  = {}
         self._view    = None
@@ -242,7 +234,7 @@ class WebViewer:
         self._span    = span
         self._trail   = trail
         self._tags = {}
-        self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
+        self._anchor_imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._performance = None
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
@@ -251,7 +243,7 @@ class WebViewer:
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S,
+        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
@@ -314,10 +306,12 @@ class WebViewer:
                 tag._cir[anchor] = record
             elif kind == 'signal':
                 tag._signal[anchor] = record
-            elif kind == 'anchor_imu':
-                self._anchor_imu[anchor].append(record)
             else:
-                tag._imu[anchor].append(record)
+                samples = self._anchor_imu[anchor] if kind == 'anchor_imu' else tag._imu[anchor]
+                samples.append(record)
+                cutoff = record['wall_s'] - GRAPH_WINDOW_S
+                while samples[0]['wall_s'] < cutoff:
+                    samples.popleft()
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -365,6 +359,11 @@ class WebViewer:
             if not 1 <= requested <= TRAIL_MAX:
                 raise ValueError('지도 좌표 개수는 1~2000이어야 합니다.')
             options['point_limit'] = max(POSITION_HISTORY, requested)
+        if 'imu_since' in query:
+            since = float(query['imu_since'][0])
+            if not math.isfinite(since):
+                raise ValueError('IMU 시작 시각은 유한한 수여야 합니다.')
+            options['imu_since'] = since
         if query.get('imu') == ['anchors']:
             options['include_anchor_imu'] = True
         elif query.get('imu') == ['local']:
@@ -402,17 +401,18 @@ class WebViewer:
                 if tag is None:
                     tag = TagHistory(self._trail)
                 points = list(islice(tag._points, max(0, len(tag._points) - limit), None))
+                since = options.get('imu_since')
                 state = dict(pts=points, file=self.filename, rows=tag._rows, bad=tag._bad,
                              cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
-                    state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in tag._imu.items()
+                    state['imu_by_anchor'] = {anchor: imu_window(samples, now, since) for anchor, samples in tag._imu.items()
                                               if samples}
                 else:
-                    imu = imu_window(list(tag._imu[self.config.master]), now)
+                    imu = imu_window(tag._imu[self.config.master], now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
-                    state['anchor_imu'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._anchor_imu.items()
+                    state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()
                                            if samples}
                 if tag._view is not None:
                     state['view'] = tag._view

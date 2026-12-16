@@ -266,7 +266,7 @@ class LogPlayback:
 
     def _snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
                  include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
-                 point_limit: int | None = None):
+                 point_limit: int | None = None, imu_since: float | None = None):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -277,6 +277,7 @@ class LogPlayback:
             include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
             next_update (bool) — 다음으로 표시 데이터가 바뀌는 재생 시각도 반환할지 여부
             point_limit (int | None) — 좌표 종류별로 반환할 최근 표본 수
+            imu_since (float | None) — 이미 받은 가속도를 제외할 때의 시작 시각 [s]
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
         if not math.isfinite(seconds):
@@ -331,13 +332,13 @@ class LogPlayback:
             'signal':      signal,
         }
         if include_anchor_imu:
-            state['imu_by_anchor'] = {anchor: imu_window(samples, wall) for anchor, samples in self.imu.items() if samples}
+            state['imu_by_anchor'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.imu.items() if samples}
         else:
             anchor = self.config.master if self.config else next((name for name in self.imu if self.imu[name]), 'RX1')
-            primary = imu_window(self.imu[anchor], wall)
+            primary = imu_window(self.imu[anchor], wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
-            state['anchor_imu'] = {anchor: imu_window(samples, wall) for anchor, samples in self.anchor_imu.items() if samples}
+            state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
             state.update(comparison=self.comparison[max(0, end - limit):end],

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from host.classes.web_viewer import IMU_MAX_POINTS, WebViewer, add_viewer_options, sensor_log_record
+from host.classes.web_viewer import WebViewer, add_viewer_options, sensor_log_record
 
 
 PAYLOAD = base64.b64encode(b"\x03\0\0\x04\0\0" * 1016).decode("ascii")
@@ -38,20 +38,45 @@ class WebViewerTests(unittest.TestCase):
         viewer.publish_fix(501, -30, 0, 31, [-75])
         for anchor, seq in (("RX1", 12), ("RX4", 13), ("RX1", 20)):
             viewer.publish_sensor(sensor_row(anchor, seq))
-        for i in range(IMU_MAX_POINTS + 1):
+        for i in range(201):
             viewer.publish_sensor(sensor_row("RX1", i, kind="imu", xyz_mg=(-100, i, 1000), wall_s=100 + i/50))
         with patch("host.classes.web_viewer.time.time", return_value=104):
             data = viewer.snapshot()
         self.assertEqual((data["rows"], data["bad"], data["file"], data["server_time"]), (401, 1, "fix_test.csv", 104))
         self.assertEqual((len(data["pts"]), data["pts"][-1]), (400, (500, 1, 2, 2.5, -70)))
         self.assertEqual({name: r["blink_seq"] for name, r in data["cir"].items()}, {"RX1": 20, "RX4": 13})
-        self.assertEqual(len(data["imu"]), IMU_MAX_POINTS)
-        self.assertEqual(data["imu"][0]["blink_seq"], 1)
-        self.assertEqual(data["imu"][-1]["xyz_mg"], [-100, IMU_MAX_POINTS, 1000])
-        with patch("host.classes.web_viewer.time.time", return_value=110):
+        self.assertEqual(len(data["imu"]), 201)
+        self.assertEqual(data["imu"][0]["blink_seq"], 0)
+        self.assertEqual(data["imu"][-1]["xyz_mg"], [-100, 200, 1000])
+        with patch("host.classes.web_viewer.time.time", return_value=115):
             stale = viewer.snapshot()
         self.assertEqual(stale["imu"], [])
         self.assertEqual(stale["latest_imu"], data["imu"][-1])
+
+    def test_ten_seconds_are_independent_of_trail_and_imu_rate(self):
+        viewer = WebViewer(CONFIG, trail=1)
+        for i in range(4801):
+            stamp = 100 + i/400
+            for kind, name in (('imu', 'RX1'), ('anchor_imu', 'RX4')):
+                viewer.publish_sensor(sensor_row(name, i % 256, kind=kind, wall_s=stamp, xyz_mg=[i, 10, -2]))
+            if i % 4 == 0:
+                viewer.publish_fix(stamp, 1, 2, 3, [-72], comparison=(2, 1, 4))
+        query = {'points': ['1'], 'imu': ['local'], 'compare': ['1']}
+        with patch('host.classes.web_viewer.time.time', return_value=112):
+            data = viewer.snapshot(query=query)
+            update = viewer.snapshot(query=dict(query, imu_since=['111.5']))
+            with self.assertRaises(ValueError):
+                viewer.snapshot(query={'imu_since': ['nan']})
+        for rows in (data['imu'], data['anchor_imu']['RX4']['samples']):
+            self.assertEqual(len(rows), 4001)
+            self.assertEqual((rows[0]['wall_s'], rows[-1]['wall_s']), (102, 112))
+        self.assertEqual(update['imu'], data['imu'][-201:])
+        self.assertEqual(update['anchor_imu']['RX4']['samples'], data['anchor_imu']['RX4']['samples'][-201:])
+        self.assertEqual(len(data['pts']), 400)
+        with patch('host.classes.web_viewer.time.time', return_value=123):
+            stale = viewer.snapshot(query=query)
+        self.assertEqual(stale['imu'], [])
+        self.assertEqual(len(stale['pts']), 400)
 
     def test_rejects_invalid_sensor_rows_and_axes(self):
         for row in (sensor_row("RX5", 3), sensor_row("RX1", 9, samples=999), sensor_row("RX1", 9, iq48_base64="bad"),

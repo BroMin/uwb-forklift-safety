@@ -68,13 +68,13 @@ class SimulatedSerial:
 
 
 class SensorReportTests(unittest.TestCase):
-    def test_imu_history_keeps_recent_slow_samples_without_future_data(self):
+    def test_imu_history_uses_only_last_ten_seconds_without_future_data(self):
         slow = [{'wall_s': time} for time in range(0, 51, 10)]
         history = imu_window(slow, 45)
-        self.assertEqual([sample['wall_s'] for sample in history['samples']], [10, 20, 30, 40])
+        self.assertEqual([sample['wall_s'] for sample in history['samples']], [40])
         self.assertEqual(history['latest']['wall_s'], 40)
         dense = [{'wall_s': time} for time in range(51)]
-        self.assertEqual(imu_window(dense, 45)['samples'], dense[40:46])
+        self.assertEqual(imu_window(dense, 45)['samples'], dense[35:46])
 
     def test_legacy_blink_and_non_tag_frame_do_not_report_acceleration(self):
         frame = tag_frame()
