@@ -260,7 +260,7 @@ class ModeChangeTests(unittest.TestCase):
 
     def test_scan_accepts_stat_during_uwb_observation(self):
         row = diagnose.Result("COM4", "C9271905EE87")
-        reader = SimpleNamespace(query=Mock(side_effect=[False, False, True]), info=None,
+        reader = SimpleNamespace(query=Mock(side_effect=[False, False, True, False]), info=None,
                                  app="LISTENER", sync_master=True, send=Mock())
 
         def receive_late_stat():
@@ -274,7 +274,8 @@ class ModeChangeTests(unittest.TestCase):
                                     SimpleNamespace(timeout=1.0, seconds=3.0))
         reader.send.assert_called_once_with(b"STAT")
         self.assertEqual(reader.query.call_args_list,
-                         [call(b"STAT", "info", 0.5), call(b"STAT", "info", 0.5), call(b"SYNCM", "sync_master", 0.5)])
+                         [call(b"STAT", "info", 0.5), call(b"STAT", "info", 0.5), call(b"SYNCM", "sync_master", 0.5),
+                          call(b"LSTAT", "lstat", 0.5)])
         self.assertEqual((result.app, result.sync_master, result.problem), ("LISTENER", True, ""))
         self.assertEqual(diagnose.result_fields(1, result, False, False)[-1], "정상 작동 중")
 
@@ -302,7 +303,7 @@ class ModeChangeTests(unittest.TestCase):
                 self.assertIn(f"동기 마스터 {label}", diagnose.mode_label(result.app, result.sync_master))
 
     def test_scan_retries_legacy_sync_master_read_during_observation(self):
-        reader = SimpleNamespace(query=Mock(side_effect=[True, False, False]), send=Mock(),
+        reader = SimpleNamespace(query=Mock(side_effect=[True, False, False, False]), send=Mock(),
                                  info={"Device": "DWM3001CDK"}, app="LISTENER", sync_master=None)
 
         def receive_sync():
@@ -341,6 +342,90 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1]))
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
         self.assertEqual(separator_positions(confirmed_rows[0]), separator_positions(confirmed_rows[1]))
+
+
+class ListenerDiagnosticsTests(unittest.TestCase):
+    @staticmethod
+    def status(events):
+        data = json.dumps({"RX Events": events}, separators=(",", ":")).encode()
+        return b"LSTAT\rJS%04X" % len(data) + data + b"\r\n"
+
+    def test_probe_reads_two_snapshots_and_reports_progress_without_a_tag(self):
+        board = MockBoard(app="LISTENER")
+        board.reports_sync_in_stat = board.sync_master = True
+        dumps = iter([{"CRCG": 4095, "TXF": 4094,
+                       "Diag": {"ticks": 1, "listener": 0xffffffff, "reports": 1,
+                                "sync_try": 4, "sync_ok": 4, "sync_fail": 0, "samples": 0}},
+                      {"CRCG": 0, "TXF": 1,
+                       "Diag": {"ticks": 3001, "listener": 2, "reports": 5,
+                                "sync_try": 8, "sync_ok": 7, "sync_fail": 1, "samples": 150,
+                                "imu_request": 50, "imu_hz": 50, "imu_ready": 1, "usb_open": 1}}])
+        original_write = board.write
+
+        def respond(command):
+            if command != b"LSTAT\r":
+                return original_write(command)
+            board.commands.append("LSTAT")
+            board.output += self.status(next(dumps))
+
+        board.write = respond
+        serial = SimpleNamespace(Serial=lambda **options: board, SerialException=OSError)
+        args = SimpleNamespace(baud=230400, timeout=1.0, seconds=3.0)
+        original_read = board.read
+        now = 0.0
+
+        def read(size):
+            nonlocal now
+            if board.output:
+                return original_read(size)
+            now += 0.05
+            return b""
+
+        board.read = read
+        with patch.object(diagnose, "monotonic", lambda: now):
+            result = diagnose.probe(serial, diagnose.Result("COM4"), args)
+        self.assertEqual(board.commands, ["STAT", "LSTAT", "LSTAT"])
+        self.assertTrue(result.sync_master)
+        output = "\n".join(diagnose.diagnostic_lines(result))
+        self.assertIn("TXF/CRCG=3/1", output)
+        self.assertIn("Listener/Report=3/4", output)
+        self.assertIn("시도/성공/실패=4/3/1", output)
+        self.assertIn("IMU 준비", output)
+        self.assertIn("USB 열림", output)
+        self.assertIn("큐 성공/실패=?/?", output)
+        self.assertIn("UWB 미확인", diagnose.result_fields(1, result, False, False)[-1])
+
+    def test_legacy_multiline_lstat_and_missing_reply(self):
+        reader = diagnose.SerialReader(None)
+        data = b'{"RX Events":{\r\n"CRCG":1}}'
+        reader.process_line(b"JS%04X" % len(data) + data.split(b"\n")[0])
+        reader.process_line(data.split(b"\n")[1] + b"\r")
+        self.assertEqual(reader.lstat, {"CRCG": 1})
+        result = diagnose.Result("COM4", lstat_start=reader.lstat)
+        self.assertIn("응답 부족", diagnose.diagnostic_lines(result)[-1])
+        result.lstat_end = {"CRCG": 1}
+        lines = diagnose.diagnostic_lines(result)
+        self.assertIn("TXF/CRCG=?/0", lines[0])
+        self.assertIn("확장 진단 미지원", lines[1])
+
+    def test_reset_does_not_show_huge_deltas(self):
+        row = diagnose.Result("COM4", lstat_start={"Diag": {"ticks": 5000, "listener": 5}},
+                              lstat_end={"Diag": {"ticks": 100, "listener": 1}})
+        self.assertIn("재시작", diagnose.diagnostic_lines(row)[-1])
+
+    def test_binary_samples_between_truncated_and_complete_status(self):
+        wire = diagnose.wire
+        body = bytes(wire.ACCEL_HEADER.size + 2 * wire.SAMPLE.size)
+        frame = wire.HEAD.pack(wire.ACCEL, len(body)) + body
+        frame += wire.crc_hqx(frame, 0xffff).to_bytes(2, "little")
+        board = MockBoard()
+        board.output = (b'JS0200{"RX Events":{\r\n' + wire.MAGIC +
+                        frame.replace(b"}", b"}]").replace(b"\n", b"}*") + b"\n" +
+                        self.status({"CRCG": 8, "Diag": {"samples": 2}}))
+        reader = diagnose.SerialReader(board)
+        reader.read()
+        self.assertEqual(reader.lstat["Diag"]["samples"], 2)
+        self.assertEqual((reader.traffic.imu_samples, reader.traffic.malformed), (2, 0))
 
 
 class InteractiveMenuTests(unittest.TestCase):

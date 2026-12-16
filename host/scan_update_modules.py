@@ -40,7 +40,7 @@ REGISTERED_MODES = {
     "SIMPLETX": MODE_CHOICES["3"],
     "NONE": MODE_CHOICES["4"],
 }
-STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"Info":\{)')
+STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"(?:Info|RX Events)":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
 TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}(?: ID=[0-9a-fA-F]{8})?|(TIMEOUT))\r?$')
 LSTN = re.compile(
@@ -59,6 +59,7 @@ class Traffic:
     tx: int = 0
     tx_timeouts: int = 0
     malformed: int = 0
+    imu_samples: int = 0
     tag_sequences: set[tuple[int, int]] = field(default_factory=set)
 
     @property
@@ -84,6 +85,7 @@ class SerialReader:
         self.status_payload = b""
         self.status_length = 0
         self.info = None
+        self.lstat = None
         self.sync_master = None
         self.traffic = Traffic()
 
@@ -115,6 +117,8 @@ class SerialReader:
                 self.traffic.tx += 1
             elif packet[0] == wire.RX:
                 self.traffic.receive(packet[1 + wire.RX_HEADER.size:])
+            elif packet[0] == wire.ACCEL:
+                self.traffic.imu_samples += (len(packet) - 1 - wire.ACCEL_HEADER.size) // wire.SAMPLE.size
             return
         #[1]: 중간부터 받은 보고를 건너뛰고 STAT 헤더 시작점 확인
         if match := STATUS.search(line):
@@ -148,7 +152,7 @@ class SerialReader:
         self.process_status_payload(line)
 
     def process_status_payload(self, line: bytes):
-        """line을 모아 STAT 헤더에 지정된 길이만큼 JSON을 읽는다."""
+        """line을 모아 STAT 또는 LSTAT 헤더에 지정된 길이만큼 JSON을 읽는다."""
         if not self.status_length:
             return
 
@@ -157,9 +161,13 @@ class SerialReader:
         if len(self.status_payload) < self.status_length:
             return
         try:
-            info = json.loads(self.status_payload[:self.status_length]).get("Info")
+            payload = json.loads(self.status_payload[:self.status_length])
+            info = payload.get("Info")
+            events = payload.get("RX Events")
         except (AttributeError, ValueError):
-            info = None
+            info = events = None
+        if isinstance(events, dict):
+            self.lstat = events
         if isinstance(info, dict) and all(
             isinstance(info.get(key), str) and info[key].strip() for key in ("Device", "Current App")
         ):
@@ -199,6 +207,8 @@ class Result:
     sync_master: bool | None = None
     traffic: Traffic = field(default_factory=Traffic)
     problem: str = ""
+    lstat_start: dict | None = None
+    lstat_end: dict | None = None
 
 
 def query_with_retry(reader, command, response, timeout):
@@ -238,8 +248,15 @@ def probe(serial, result, args):
                         if monotonic() < observation_end:
                             reader.send(b"SYNCM")
 
+            if result.app == "LISTENER" and args.seconds > 0:
+                if reader.query(b"LSTAT", "lstat", min(args.timeout, 0.5)):
+                    result.lstat_start = reader.lstat
+                    observation_end = monotonic() + args.seconds
+
             while monotonic() < observation_end:
                 reader.read()
+            if result.lstat_start is not None and reader.query(b"LSTAT", "lstat", min(args.timeout, 0.5)):
+                result.lstat_end = reader.lstat
             if result.app == "LISTENER" and result.sync_master is None:
                 result.sync_master = reader.sync_master
     except (serial.SerialException, OSError) as error:
@@ -648,7 +665,8 @@ def refresh_serial_status(serial, list_ports, scan, args):
 
     rows = []
     for previous in scan.results:
-        row = replace(previous, app="", device="", sync_master=None, traffic=Traffic(), problem="")
+        row = replace(previous, app="", device="", sync_master=None, traffic=Traffic(), problem="",
+                      lstat_start=None, lstat_end=None)
         if row.serial_number:
             candidates = j20_by_serial[row.serial_number]
         else:
@@ -679,6 +697,47 @@ def print_rows(rows):
         print(f"{aligned[0]} {' | '.join(aligned[1:])}")
 
 
+def diagnostic_lines(result):
+    """한 LISTENER의 호스트 관측 건수와 두 LSTAT 응답 사이의 변화량을 표시한다."""
+    traffic = result.traffic
+    lines = [f"  {result.port}  호스트 TX/RX/IMU 샘플={traffic.tx}/{sum(traffic.rx.values())}/{traffic.imu_samples}"
+             f"  보고 오류={traffic.malformed}  TX 시간초과={traffic.tx_timeouts}"]
+    start, end = result.lstat_start, result.lstat_end
+    if start is None or end is None:
+        return lines + ["    LSTAT 응답 부족 · 변화량 미확인"]
+
+    def delta(before, after, key, bits=32):
+        first, last = before.get(key), after.get(key)
+        if type(first) is not int or type(last) is not int or not (0 <= first < 1 << bits and 0 <= last < 1 << bits):
+            return "?"
+        return (last - first) % (1 << bits)
+
+    first, last = start.get("Diag"), end.get("Diag")
+    extended = isinstance(first, dict) and isinstance(last, dict)
+    if extended:
+        elapsed = delta(first, last, "ticks")
+        if elapsed == "?" or elapsed == 0 or elapsed >= 1 << 31:
+            return lines + ["    LSTAT 가동 시간 불일치 · 재시작 또는 중복 응답 확인"]
+
+    lines[0] += f"  DW3110 TXF/CRCG={delta(start, end, 'TXF', 12)}/{delta(start, end, 'CRCG', 12)}"
+    if not extended:
+        return lines + ["    확장 진단 미지원 · 기존 LSTAT 응답"]
+
+    def counts(*keys):
+        return "/".join(str(delta(first, last, key)) for key in keys)
+
+    imu = "꺼짐" if last.get("imu_request") == 0 else {1: "준비", 0: "미준비"}.get(last.get("imu_ready"), "?")
+    usb = {1: "열림", 0: "닫힘"}.get(last.get("usb_open"), "?")
+    lines.append(f"    Listener/Report={counts('listener', 'reports')}  "
+                 f"Sync 시도/성공/실패={counts('sync_try', 'sync_ok', 'sync_fail')}  "
+                 f"거부/시간초과={counts('reject', 'timeout')}  시각 놓침/보류={counts('late', 'defer')}")
+    lines.append(f"    IMU {imu} (요청/적용={last.get('imu_request', '?')}/{last.get('imu_hz', '?')} Hz)  "
+                 f"초기화 실패/샘플/손실/I2C 오류={counts('imu_fail', 'samples', 'lost', 'i2c_err')}")
+    lines.append(f"    USB {usb}  큐 성공/실패={counts('queued', 'queue_fail')}  "
+                 f"세션 없음/공간 부족/잠금 실패={counts('closed', 'full', 'busy')}  전송 요청 실패={counts('submit_fail')}")
+    return lines
+
+
 def print_scan(scan):
     use_color = sys.stdout.isatty()
     j9_codes = registered_port_codes(scan.serial_map, 0)
@@ -698,6 +757,12 @@ def print_scan(scan):
     print_rows([result_fields(index, result, tag_observed, use_color,
                               codes=j20_codes.get(j20_serial_number(result.serial_number), ()))
                 for index, result in enumerate(results, 1)])
+
+    listeners = [row for row in results if row.app == "LISTENER" and not row.problem]
+    if listeners:
+        print("\n<앵커 진단 · 관측 구간 증가량 · 상태는 종료 시점 · ?는 미확인>")
+        for row in listeners:
+            print("\n".join(diagnostic_lines(row)))
 
     print("\n<확인된 모듈>")
     rows = []
