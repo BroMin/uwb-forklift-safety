@@ -39,9 +39,13 @@ def verify(path, chunk=160):
         tx, rx, n, m = unpack("<IIII", cpu.mem_read(cpu.reg_read(UC_ARM_REG_R1), 16))
         assert n == m and n <= min(symbols[key]["st_size"] for key in ("temp_tx_buf", "temp_rx_buf"))
         data = bytes(cpu.mem_read(tx, n))
-        if data[0] & 0x80:
+        if header:
+            assert data == header + bytes(length_to_read)
+            cpu.mem_write(rx, b"\xaa" * len(header) + samples[:length_to_read])
+        elif data[0] & 0x80:
             writes.append(data)
         else:
+            assert not any(data[1:])
             assert data[0] == 0x3a and writes[-1][:2] == b"\xfe\x20"
             offset = int.from_bytes(writes[-1][-4:], "little")
             assert offset == start + sum(reads)
@@ -54,6 +58,26 @@ def verify(path, chunk=160):
 
     addr = symbols["qspi_transceive"]["st_value"] & ~1
     cpu.hook_add(UC_HOOK_CODE, transfer, None, addr, addr)
+    # Exercise both SPI header sizes and every tail length with dirty TX RAM.
+    tx = symbols["temp_tx_buf"]["st_value"]
+    capacity = symbols["temp_tx_buf"]["st_size"]
+    for header in (b"\x02", b"\x42\x04"):
+        for length_to_read in (*range(1, 17), 63, 64, capacity - len(header)):
+            output = dest + length_to_read % 4
+            cpu.mem_write(tx, b"\xa5" * capacity)
+            cpu.mem_write(dest - 8, header)
+            cpu.mem_write(output - 1, b"\xa5" * (length_to_read + 2))
+            cpu.reg_write(UC_ARM_REG_SP, 0x20020000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x7fff1)
+            cpu.reg_write(UC_ARM_REG_R0, len(header))
+            cpu.reg_write(UC_ARM_REG_R1, dest - 8)
+            cpu.reg_write(UC_ARM_REG_R2, length_to_read)
+            cpu.reg_write(UC_ARM_REG_R3, output)
+            cpu.emu_start(symbols["qplatform_uwb_spi_read"]["st_value"], 0x7fff0, count=500000)
+            assert cpu.reg_read(UC_ARM_REG_PC) == 0x7fff0 and cpu.reg_read(UC_ARM_REG_R0) == 0
+            assert cpu.mem_read(output - 1, length_to_read + 2) == b"\xa5" + samples[:length_to_read] + b"\xa5"
+    print("SPI verified: 38 reads")
+    header = None
     for count in (1, 31, 32, 33, 96, 159, 160, 161, 256, 975, 992, 1016):
         start = min(700, 1016 - count)
         reads, writes = [], []

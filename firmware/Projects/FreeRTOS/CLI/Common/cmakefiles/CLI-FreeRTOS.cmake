@@ -106,7 +106,16 @@ if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
   if(diag_fast STREQUAL diag)
     message(FATAL_ERROR "Unexpected Ipatov diagnostics layout.")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c" "${prefix}${diag_fast}")
+  # Replace only the full 48-bit CIR copy. Leave compressed modes unchanged.
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/cir_memory.h" cir_memory.h COPYONLY)
+  string(REPLACE [=[for(uint16_t i = 0U; i < (6U * samp_to_read); i++) {
+                *p_wr++ = *p_rd++;
+            }]=] [=[cir_copy(p_wr, p_rd, 6U * samp_to_read);
+            p_wr += 6U * samp_to_read;]=] cir_fast "${prefix}")
+  if(cir_fast STREQUAL prefix)
+    message(FATAL_ERROR "Unexpected DW3000 full CIR copy.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c" "#include \"cir_memory.h\"\n${cir_fast}${diag_fast}")
   set_source_files_properties("${dw_source}" PROPERTIES HEADER_FILE_ONLY TRUE)
   target_sources(uwbdriver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c")
 endif()
@@ -168,7 +177,14 @@ if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
   if(spi_fast STREQUAL spi_text)
     message(FATAL_ERROR "Unexpected QPlatform SPI buffer size. Check DW3000 CIR transfers.")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c" "${spi_fast}")
+  string(REPLACE "memset(temp_buf, 0x00, read_length);" "cir_clear(temp_buf, read_length);"
+                 spi_clear "${spi_fast}")
+  string(REPLACE "memcpy(read_buffer, temp_buf, read_length);" "cir_copy(read_buffer, temp_buf, read_length);"
+                 spi_copy "${spi_clear}")
+  if(spi_clear STREQUAL spi_fast OR spi_copy STREQUAL spi_clear)
+    message(FATAL_ERROR "Unexpected QPlatform SPI read.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c" "#include \"cir_memory.h\"\n${spi_copy}")
   set_source_files_properties("${spi_source}" TARGET_DIRECTORY qplatform PROPERTIES HEADER_FILE_ONLY TRUE)
   target_sources(qplatform PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c")
 endif()
