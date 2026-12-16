@@ -67,9 +67,9 @@ canvas[tabindex]:active{cursor:grabbing}
 .imu-x{color:#85B7EB}.imu-y{color:#5DCAA5}.imu-z{color:#EFBD6C}
 .imu-chart{width:100%}
 #cir{grid-area:cir;align-self:stretch;display:grid;grid-template-rows:auto repeat(4,1fr);gap:8px;min-width:0}
-#cir header{flex-wrap:wrap}
-#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:#c9c7bd;cursor:pointer}
-#cir-sync{margin:0;accent-color:#85b7eb}
+#imu header,#cir header{flex-wrap:wrap}
+#imu header label,#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:#c9c7bd;cursor:pointer}
+#imu-sync,#cir-sync{margin:0;accent-color:#85b7eb}
 .cir-panel{display:grid;grid-template-rows:auto 1fr;gap:6px}
 .cir-plot{position:relative;min-height:125px}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
@@ -178,7 +178,12 @@ b{font-weight:500;color:#fff}
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
-  <section id=imu aria-labelledby=imu-title></section>
+  <section id=imu aria-labelledby=imu-title>
+    <header class=graph-caption>
+      <h2 id=imu-title>IMU · 최근 GRAPH_WINDOW_JSON초</h2>
+      <label><input id=imu-sync type=checkbox> X축 연동</label>
+    </header>
+  </section>
   <section id=cir aria-labelledby=cir-title>
     <header class=graph-caption>
       <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
@@ -260,12 +265,14 @@ const unpredicted={toggle:document.getElementById('show-unpredicted'), label:'�
                    color:'#efbd6c', rgb:'239,189,108', comparison:true};
 const comparisonStatus=document.getElementById('comparison-status');
 const imuSection=document.getElementById('imu');
+const imuSync=document.getElementById('imu-sync');
+let lastImuView=null;
 const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   const primary=index===0;
   const figure=document.createElement('figure');
   figure.className='graph-panel imu-panel';
   figure.dataset.anchor=primary?'TAG':anchor;
-  const heading=primary?'<h2 id="imu-title">태그 가속도 · mg</h2>':'<h3>'+anchor+' 가속도 · mg</h3>';
+  const heading=primary?'<h3>태그 가속도 · mg</h3>':'<h3>'+anchor+' 가속도 · mg</h3>';
   const values=['x','y','z'].map(axis=>
     '<div class="imu-axis imu-'+axis+'"><b>'+axis.toUpperCase()+'</b>'+
     '<output aria-label="'+axis.toUpperCase()+' 가속도">—</output></div>').join('');
@@ -277,7 +284,11 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
   const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
                meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
-  panel.view=new CanvasView(canvas,()=>drawImu(panel,sensorFrame),{horizontalOnly:true});
+  panel.view=new CanvasView(canvas,()=>{
+    lastImuView=panel.view;
+    if(imuSync.checked)drawImuPanels();
+    else drawImu(panel,sensorFrame);
+  },{horizontalOnly:true});
   return panel;
 });
 const cirSection=document.getElementById('cir');
@@ -299,9 +310,17 @@ const cirPanels=sensorAnchors.map(name=>{
   return {name,canvas,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
           row:null,values:null,peak:0,view};
 });
+function linkXAxis(panels,lastView,linked){
+  const shared=(lastView??panels[0].view).transform;
+  for(const {view} of panels)view.transform=linked?shared:{...view.transform};
+}
+imuSync.onchange=()=>{
+  linkXAxis(imuPanels,lastImuView,imuSync.checked);
+  drawImuPanels();
+};
+if(imuSync.checked)imuSync.onchange();
 cirSync.onchange=()=>{
-  const shared=(lastCirView??cirPanels[0].view).transform;
-  for(const {view} of cirPanels)view.transform=cirSync.checked?shared:{...view.transform};
+  linkXAxis(cirPanels,lastCirView,cirSync.checked);
   drawCir(sensorFrame.server_time);
 };
 if(cirSync.checked)cirSync.onchange();
@@ -588,6 +607,9 @@ function drawCir(clock){
     ctx.stroke();
     ctx.restore();
   }
+}
+function drawImuPanels(){
+  for(const panel of imuPanels)drawImu(panel,sensorFrame);
 }
 function drawImu(panel,frame){
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
@@ -1010,7 +1032,7 @@ function drawLatestGraphs(){
   sensorFrame=latestFrame;
   document.getElementById('postprocessing-status').textContent=sensorFrame.view?.status??'';
   drawPositions();
-  for(const panel of imuPanels)drawImu(panel,sensorFrame);
+  drawImuPanels();
   updateCir(cirPanels,sensorFrame.cir);
   drawCir(sensorFrame.server_time);
 }
