@@ -61,11 +61,16 @@ static capture_t captures[2];
 static capture_t *volatile pending;
 static volatile uint32_t cir_session;
 static volatile uint32_t cir_window = (32U << 16) | 128U;
-static volatile unsigned imu_rate = 50;
+static volatile listener_stats_t stats = {.imu_requested = 50};
+
+listener_stats_t listener_stats(void)
+{
+    return stats;
+}
 
 void listener_imu_rate(unsigned rate)
 {
-    imu_rate = rate;
+    stats.imu_requested = rate;
 }
 
 void listener_set_cir(bool enabled)
@@ -280,6 +285,7 @@ static uint32_t sync_wait_ms(void)
     }
     if (pending || qplatform_uwb_interrupt_disable() != QERR_SUCCESS)
     {
+        ++stats.sync_defer;
         qirq_unlock(lock);
         return 1;
     }
@@ -298,13 +304,20 @@ static uint32_t sync_wait_ms(void)
         dwt_writetxdata(length-2, frame, 0);
         dwt_writetxfctrl(length, 0, 0);
         dwt_setdelayedtrxtime(target);
+        ++stats.sync_try;
         bool ok = dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
+        if (!ok)
+            ++stats.sync_reject;
         while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
             if ((int32_t)(dwt_readsystimestamphi32() - target) > (int32_t)TICKS_MS)
+            {
+                ++stats.sync_timeout;
                 ok = false;
+            }
         uint8_t report[9];
         if (ok)
         {
+            ++stats.sync_ok;
             memcpy(report, &id, 4);
             dwt_readtxtimestamp(report+4);
         }
@@ -317,7 +330,10 @@ static uint32_t sync_wait_ms(void)
             queue_wire(WIRE_TX, report, sizeof(report), NULL);
     }
     else
+    {
+        ++stats.sync_late;
         qplatform_uwb_interrupt_enable();
+    }
     ++id;
     target += period;
     if (remaining < -(int32_t)period)
@@ -360,14 +376,17 @@ static void ReportTask(void *arg)
     TickType_t last_probe = 0;
     while (!reportTask.Exit)
     {
+        ++stats.report_loops;
         (void)qsignal_wait(reportTask.signal, &signal, 5);
         TickType_t now = xTaskGetTickCount();
+        unsigned imu_rate = stats.imu_requested;
         if (board_accel_hz() != imu_rate &&
             (imu_rate != requested_hz || now - last_probe >= pdMS_TO_TICKS(1000)))
         {
             requested_hz = imu_rate;
             last_probe = now;
-            board_accel_rate(requested_hz);
+            if (!board_accel_rate(requested_hz))
+                ++stats.imu_init_fail;
         }
         unsigned tail = info->rxPcktBuf.tail;
         if (tail == ready_head)
@@ -424,6 +443,7 @@ static void ListenerTask(void *arg)
     while (listenerTask.Exit == 0)
     {
         /* 타임아웃을 두어 수신이 없어도 주기적으로 깨어난다. */
+        ++stats.listener_loops;
         wr = qsignal_wait(listenerTask.signal, &signal_value, sync_wait_ms());
         if (wr == QERR_SUCCESS && signal_value == STOP_TASK)
         {

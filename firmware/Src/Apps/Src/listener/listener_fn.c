@@ -10,7 +10,6 @@
  *
  */
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,6 +22,9 @@
 #include "reporter.h"
 #include "qmalloc.h"
 #include "qirq.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "usb_uart_tx.h"
 #include "deca_dbg.h"
 
 const char COMMENT_LSTAT[] = {"Displays the statistics inside the Listener application."};
@@ -146,42 +148,53 @@ REG_FN(f_listen_start)
 
 REG_FN(f_lstat)
 {
-    char *str = qmalloc(MAX_STR_SIZE);
+    enum { capacity = 960, prefix = 6 };
+    char *str = qmalloc(capacity);
+    if (!str)
+        return CMD_FN_RET_KO;
 
-    if (str)
+    /* Only the snapshot needs a critical section. USB output may block. */
+    unsigned lock = qirq_lock();
+    listener_info_t *info = getListenerInfoPtr();
+    dwt_readeventcounters(&info->event_counts);
+    const dwt_deviceentcnts_t e = info->event_counts;
+    const unsigned sfdd = info->event_counts_sfd_detect;
+    const unsigned ticks = xTaskGetTickCount();
+    const listener_stats_t d = listener_stats();
+    const accel_stats_t a = board_accel_stats();
+    const wire_stats_t w = wire_stats();
+    qirq_unlock(lock);
+
+    int len = snprintf(str + prefix, capacity - prefix,
+        "{\"RX Events\":{\"CRCG\":%u,\"CRCB\":%u,\"ARFE\":%u,\"PHE\":%u,\"RSL\":%u,"
+        "\"SFDTO\":%u,\"PTO\":%u,\"FTO\":%u,\"SFDD\":%u,\"TXF\":%u,"
+        "\"Diag\":{\"ticks\":%u,\"listener\":%u,\"reports\":%u,"
+        "\"sync_try\":%u,\"sync_ok\":%u,\"sync_fail\":%u,\"reject\":%u,\"timeout\":%u,"
+        "\"late\":%u,\"defer\":%u,\"imu_request\":%u,\"imu_hz\":%u,\"imu_ready\":%u,"
+        "\"imu_fail\":%u,\"samples\":%u,\"lost\":%u,\"i2c_err\":%u,"
+        "\"usb_open\":%u,\"queued\":%u,\"queue_fail\":%u,\"closed\":%u,"
+        "\"full\":%u,\"busy\":%u,\"submit_fail\":%u}}}\r\n",
+        (unsigned)e.CRCG, (unsigned)e.CRCB, (unsigned)e.ARFE, (unsigned)e.PHE, (unsigned)e.RSL,
+        (unsigned)e.SFDTO, (unsigned)e.PTO, (unsigned)e.RTO, sfdd, (unsigned)e.TXF,
+        ticks, (unsigned)d.listener_loops, (unsigned)d.report_loops,
+        (unsigned)d.sync_try, (unsigned)d.sync_ok, (unsigned)(d.sync_reject + d.sync_timeout),
+        (unsigned)d.sync_reject, (unsigned)d.sync_timeout, (unsigned)d.sync_late,
+        (unsigned)d.sync_defer, (unsigned)d.imu_requested, (unsigned)a.hz, (unsigned)a.ready,
+        (unsigned)d.imu_init_fail, (unsigned)a.samples, (unsigned)a.lost, (unsigned)a.errors,
+        (unsigned)(usb_report_session() != 0), (unsigned)w.queued, (unsigned)(w.closed + w.full + w.busy),
+        (unsigned)w.closed, (unsigned)w.full, (unsigned)w.busy, (unsigned)w.submit_fail);
+
+    bool ok = false;
+    if (len > 2 && len < capacity - prefix)
     {
-        unsigned int lock = qirq_lock();
-        int hlen, str_len;
-        /* Listener RX Event Counts object. */
-        listener_info_t *info = getListenerInfoPtr();
-        dwt_readeventcounters(&info->event_counts);
-        /* Reserve space for length of JS object. */
-        str_len = sprintf(str, "JS%04X", 0x5A5A);
-        hlen = str_len;
-        str_len += sprintf(&str[str_len], "{\"RX Events\":{\r\n");
-        str_len += sprintf(&str[str_len], "\"CRCG\":%d,\r\n", (int)info->event_counts.CRCG);
-        str_len += sprintf(&str[str_len], "\"CRCB\":%d,\r\n", (int)info->event_counts.CRCB);
-        str_len += sprintf(&str[str_len], "\"ARFE\":%d,\r\n", (int)info->event_counts.ARFE);
-        str_len += sprintf(&str[str_len], "\"PHE\":%d,\r\n", (int)info->event_counts.PHE);
-        str_len += sprintf(&str[str_len], "\"RSL\":%d,\r\n", (int)info->event_counts.RSL);
-        str_len += sprintf(&str[str_len], "\"SFDTO\":%d,\r\n", (int)info->event_counts.SFDTO);
-        str_len += sprintf(&str[str_len], "\"PTO\":%d,\r\n", (int)info->event_counts.PTO);
-        str_len += sprintf(&str[str_len], "\"FTO\":%d,\r\n", (int)info->event_counts.RTO);
-        str_len += sprintf(&str[str_len], "\"SFDD\":%d}}", (int)info->event_counts_sfd_detect);
-        /* Add formatted 4X of length, this will erase first '{'. */
-        sprintf(&str[2], "%04X", str_len - hlen);
-        /* Restore the start bracket. */
-        str[hlen] = '{';
-        str_len += sprintf(&str[strlen(str)], "\r\n");
-        reporter_instance.print((char *)str, str_len);
-
-        assert(str_len <= MAX_STR_SIZE);
-
-        qfree(str);
-
-        qirq_unlock(lock);
+        /* STAT lengths exclude both the JS header and trailing CRLF. */
+        char header[prefix + 1];
+        snprintf(header, sizeof(header), "JS%04X", (unsigned)(len - 2));
+        memcpy(str, header, prefix);
+        ok = reporter_instance.print(str, prefix + len) == _NO_ERR;
     }
-    return (CMD_FN_RET_OK);
+    qfree(str);
+    return ok ? CMD_FN_RET_OK : CMD_FN_RET_KO;
 }
 
 const struct command_s known_app_listener[] __attribute__((section(".known_commands_app"))) = {

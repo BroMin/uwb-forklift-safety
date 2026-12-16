@@ -25,6 +25,7 @@
 #include "flushTask.h"
 
 #include "qmutex.h"
+#include "qirq.h"
 
 #include "minmax.h"
 #include "driver_app_config.h"
@@ -176,6 +177,13 @@ static bool test_output_ready(bool uart)
     return uart ? is_uart_allowed() : !is_uart_allowed() && UsbGetState() == USB_CONFIGURED;
 }
 
+static volatile wire_stats_t stats;
+
+wire_stats_t wire_stats(void)
+{
+    return stats;
+}
+
 uint32_t usb_report_session(void)
 {
     return test_output_ready(false) ? Usb.getPortSession() : 0;
@@ -218,7 +226,14 @@ static void wire_byte(unsigned *head, uint8_t byte, bool escape)
 bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *obs)
 {
     if (!usb_report_session())
+    {
+        unsigned key = qirq_lock();
+        ++stats.closed;
+        qirq_unlock(key);
+        if (obs)
+            ++obs->r.queue_fail;
         return false;
+    }
     const uint8_t *bytes = payload;
     const uint8_t prefix[] = {'\n', 0, 'U', 'W', '1'};
     const uint8_t header[] = {kind, (uint8_t)len, len >> 8};
@@ -255,9 +270,18 @@ bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *
             txHandle.Report.head = head & (USB_REPORT_BUFSIZE-1);
             if (obs)
                 perf_usb_mark(obs, started, depth + head - first, head - first);
+            ++stats.queued;
             ok = true;
         }
+        else
+            ++stats.full;
         qmutex_unlock(tx_buffer_mutex);
+    }
+    else
+    {
+        unsigned key = qirq_lock();
+        ++stats.busy;
+        qirq_unlock(key);
     }
     if (!ok && obs)
         ++obs->r.queue_fail;
@@ -390,6 +414,7 @@ error_e flush_report_buf(void)
             perf_usb_submit(chunk);
             if (!Usb.transmit(ubuf, chunk))
             {
+                ++stats.submit_fail;
                 perf_usb_cancel();
                 /* Indicate USB transmit error. */
                 error_handler(0, _ERR_Usb_Tx);

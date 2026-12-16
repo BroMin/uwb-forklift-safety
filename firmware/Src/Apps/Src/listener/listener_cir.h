@@ -5,6 +5,14 @@
 #include "perf.h"
 
 #ifdef USB_ENABLE
+/* Software counters accumulate across J20 opens, independently of PERF. */
+typedef struct {
+    uint32_t listener_loops, report_loops;
+    uint32_t sync_try, sync_ok, sync_reject, sync_timeout, sync_late, sync_defer;
+    uint32_t imu_requested, imu_init_fail;
+} listener_stats_t;
+
+listener_stats_t listener_stats(void);
 void listener_imu_rate(unsigned rate);
 void listener_set_cir(bool enabled);
 bool listener_get_cir(void);

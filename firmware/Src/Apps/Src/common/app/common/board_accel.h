@@ -8,6 +8,11 @@ typedef struct {
     uint16_t seq;
 } accel_sample_t;
 
+typedef struct {
+    uint32_t ready, hz, samples, lost, errors;
+} accel_stats_t;
+
+accel_stats_t board_accel_stats(void);
 void board_accel_start(void);
 void board_accel_stop(void);
 bool board_accel_rate(unsigned hz);

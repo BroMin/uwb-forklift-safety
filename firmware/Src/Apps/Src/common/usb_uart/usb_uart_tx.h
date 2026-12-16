@@ -27,6 +27,11 @@ error_e init_tx_msg(void);
 
 #ifdef USB_ENABLE
 #include "perf.h"
+typedef struct {
+    uint32_t queued, closed, full, busy, submit_fail;
+} wire_stats_t;
+
+wire_stats_t wire_stats(void);
 uint32_t usb_report_session(void);
 error_e queue_observed_report(uint8_t *data, int len, bool best_effort, perf_sample_t *p);
 void try_queue_usb_report(uint8_t *data, int len);

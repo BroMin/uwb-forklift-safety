@@ -262,6 +262,12 @@ bool board_accel_rate(unsigned hz)
     return true;
 }
 
+/* Called from LSTAT with the task and TWIM interrupt held off. */
+accel_stats_t board_accel_stats(void)
+{
+    return (accel_stats_t){sensor_ready, rate, head, lost, errors};
+}
+
 void board_accel_start(void) { (void)board_accel_rate(50); }
 unsigned board_accel_hz(void) { return rate; }
 uint16_t board_accel_drops(void) { return (uint16_t)lost; }
