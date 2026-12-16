@@ -224,6 +224,7 @@ bool board_accel_rate(unsigned hz)
     configure_pin(ACCEL_SCL);
     configure_pin(ACCEL_SDA);
     nrf_twim_pins_set(ACCEL_BUS, ACCEL_SCL, ACCEL_SDA);
+    nrf_twim_address_set(ACCEL_BUS, ACCEL_ADDR);
     /* nRF52833 erratum 219, fast-mode SCL low time. */
     ACCEL_BUS->FREQUENCY = 0x06200000UL;
     nrf_twim_enable(ACCEL_BUS);
