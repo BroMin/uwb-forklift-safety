@@ -33,6 +33,14 @@ def verify(path):
             if segment["p_type"] == "PT_LOAD" and segment["p_filesz"]:
                 cpu.mem_write(segment["p_vaddr"], segment.data())
 
+    # Older images have just the single-byte table. Keep them usable as baselines.
+    if "crc16_slice" in symbols:
+        table = symbols["crc16_slice"]
+        expected = b"".join(pack("<H", crc_hqx(bytes([byte]) + bytes(n), 0))
+                            for n in range(4) for byte in range(256))
+        assert cpu.mem_read(table["st_value"], table["st_size"]) == expected
+        print("CRC-16 verified: 1024 entries")
+
     def stub(cpu, address, size, result):
         cpu.reg_write(UC_ARM_REG_R0, result)
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
@@ -48,6 +56,9 @@ def verify(path):
     cases += [(wire.TX, bytes(range(9))), (wire.ACCEL, b'\n}' * 101),
               (wire.CIR, b'\n}' * 3056), (wire.CIR, random.randbytes(6112)),
               (wire.CIR, bytes(976))]
+    cases += [(wire.CIR, random.randbytes(16 + 6 * count))
+              for count in (1, 31, 32, 33, 96, 159, 160, 161, 256, 1015)]
+    cases += [(wire.ACCEL, random.randbytes(10 + 12 * count)) for count in range(1, 17)]
     for i, (kind, payload) in enumerate(cases):
         header = wire.HEAD.pack(kind, len(payload))
         body = header + payload + pack("<H", crc_hqx(header + payload, 0xffff))
