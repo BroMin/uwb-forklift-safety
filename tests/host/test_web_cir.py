@@ -24,6 +24,43 @@ def sensor_row(anchor, seq, **changes):
 
 
 class WebViewerTests(unittest.TestCase):
+    def test_position_delta_tracks_both_series_and_same_time_fixes(self):
+        viewer = WebViewer(CONFIG)
+        query = dict(tag=['2'], compare=['1'], points=['400'])
+        with patch("host.classes.web_viewer.time.time", return_value=110):
+            viewer.publish_fix(100, 1, 1, 4, [], comparison=(1, 1, 3))
+            first = viewer.snapshot(query=query)
+            query['history'] = [first['history']]
+            viewer.publish_fix(100, 2, 2, 5, [], comparison=(80, 2, 5))
+            viewer.publish_fix(101, 80, 2, 5, [], comparison=(2, 3, 6))
+            update = viewer.snapshot(query=query)
+            self.assertTrue(update['points_delta'])
+            self.assertEqual(update['twr'], [(100, 5)])
+            self.assertEqual(update['comparison_twr'], [(101, 6)])
+            self.assertEqual(first['pts'] + update['pts'], viewer.snapshot()['pts'])
+            self.assertEqual(viewer.snapshot(query=query), update)
+            query['history'] = [update['history']]
+            empty = viewer.snapshot(query=query)
+            for name in ('pts', 'twr', 'comparison', 'comparison_twr'):
+                self.assertEqual(empty[name], [])
+            for change in (dict(history=['bad']), dict(points=['1000']), dict(compare=['0']), dict(tag=['3'])):
+                self.assertFalse(viewer.snapshot(query={**query, **change})['points_delta'])
+            self.assertFalse(WebViewer(CONFIG).snapshot(query=query)['points_delta'])
+
+    def test_position_delta_recovers_after_disconnection_and_keeps_full_twr_window(self):
+        viewer = WebViewer(CONFIG)
+        cursor = viewer.snapshot()['history']
+        for i in range(2100):
+            viewer.publish_fix(i, 1, 1, 2, [])
+        full = viewer.snapshot(query={'history': [cursor]})
+        self.assertFalse(full['points_delta'])
+        self.assertEqual(len(full['pts']), 400)
+        for i in range(500):
+            viewer.publish_fix(2100 + i / 50, 1, 1, 2, [])
+        with patch("host.classes.web_viewer.time.time", return_value=2110):
+            frame = viewer.snapshot(query={'history': [full['history']]})
+        self.assertEqual((len(frame['pts']), len(frame['twr'])), (400, 500))
+
     def test_live_counts_out_of_range_prediction_comparisons(self):
         viewer = WebViewer(CONFIG)
         viewer.publish_fix(100., 0.1, -0.2, 0.25, [-70.], comparison=(13_082_128., -22_318_063., 5.85))

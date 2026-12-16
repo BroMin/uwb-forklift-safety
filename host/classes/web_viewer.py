@@ -260,6 +260,7 @@ class WebViewer:
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
+        self._history_id = revision
         self._server  = None
         self._thread  = None
 
@@ -427,9 +428,33 @@ class WebViewer:
                 tag = self._tags.get(mac)
                 if tag is None:
                     tag = TagHistory(self._trail)
-                points = list(islice(tag._points, max(0, len(tag._points) - limit), None))
-                since = options.get('imu_since')
-                state = dict(pts=points, twr=twr_window(tag._points, now), file=self.filename, rows=tag._rows, bad=tag._bad,
+                # 같은 시각의 좌표와 예측별 제외 건을 구분하도록 유효한 좌표 수를 각각 추적한다.
+                compare = 'include_comparison' in options
+                scope = f'{self._history_id}:{mac}:{limit}:{int(compare)}'
+                history = query.get('history', [''])[0]
+                added = extra = None
+                if self.live:
+                    state['history'] = f'{scope}:{tag._rows}:{tag._comparison_rows}'
+                    if history:
+                        key, *counts = history.rsplit(':', 2)
+                        if key == scope and len(counts) == 2 and all(v.isdecimal() and len(v) <= 18 for v in counts):
+                            added = tag._rows - int(counts[0])
+                            extra = tag._comparison_rows - int(counts[1])
+                            if not (0 <= added <= len(tag._points) and
+                                    (not compare or 0 <= extra <= len(tag._comparison))):
+                                added = extra = None
+                        state['points_delta'] = added is not None
+
+                def series(rows, count):
+                    if count is None:
+                        return list(islice(rows, max(0, len(rows) - limit), None)), twr_window(rows, now)
+                    recent = list(islice(reversed(rows), count))
+                    recent.reverse()
+                    return recent[-limit:], twr_window(recent, now)
+
+                points, twr = series(tag._points, added)
+                since = None if history and added is None else options.get('imu_since')
+                state.update(pts=points, twr=twr, file=self.filename, rows=tag._rows, bad=tag._bad,
                              cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
@@ -443,9 +468,9 @@ class WebViewer:
                                            if samples}
                 if tag._view is not None:
                     state['view'] = tag._view
-                if 'include_comparison' in options:
-                    comparison = list(islice(tag._comparison, max(0, len(tag._comparison) - limit), None))
-                    state.update(comparison=comparison, comparison_twr=twr_window(tag._comparison, now),
+                if compare:
+                    comparison, distances = series(tag._comparison, extra)
+                    state.update(comparison=comparison, comparison_twr=distances,
                                  comparison_rows=tag._comparison_rows,
                                  comparison_bad=tag._comparison_bad)
                 state.update(tag_mac=mac, tags=sorted(self._tags),

@@ -1147,6 +1147,16 @@ function mergeImu(frame,previous,since){
   }
 }
 
+function mergePositions(frame,previous){
+  for(const name of ['pts','comparison']){
+    if(frame[name])frame[name]=(previous[name]??[]).concat(frame[name]).slice(-frame.point_limit);
+  }
+  const cutoff=frame.server_time-GRAPH_WINDOW;
+  for(const name of ['twr','comparison_twr']){
+    if(frame[name])frame[name]=(previous[name]??[]).filter(row=>row[0]>=cutoff).concat(frame[name]);
+  }
+}
+
 let frameClock=0, receivedWall=null;
 function advanceTime(clock){
   // 새 측정이 없는 구간에서도 그래프 기준 시각은 계속 흘러간다.
@@ -1212,6 +1222,7 @@ async function tick(){
       url.searchParams.set('next_update','1');
     }else{
       url.searchParams.set('after',graphRevision);
+      if(incremental && latestFrame.history)url.searchParams.set('history',latestFrame.history);
       if(fetchMetrics)url.searchParams.set('performance_after',performanceRevision);
     }
     const response=await fetch(url,{cache:'no-store',signal:active.signal});
@@ -1234,7 +1245,8 @@ async function tick(){
         if(j.tags.includes(j.tag_mac))tagSelect.value=String(j.tag_mac);
         else{tagSelect.onchange();return;}
       }
-      if(imuSince!==null && j.tag_mac===latestFrame.tag_mac && j.server_time>=imuSince){
+      if(j.points_delta)mergePositions(j,latestFrame);
+      if(j.points_delta!==false && imuSince!==null && j.tag_mac===latestFrame.tag_mac && j.server_time>=imuSince){
         mergeImu(j,latestFrame,imuSince);
       }
       receivedWall=j.server_time;
