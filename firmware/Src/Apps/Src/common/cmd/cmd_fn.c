@@ -28,6 +28,7 @@
 #include "llhw.h"
 #include <stdio.h>
 #include "qirq.h"
+#include "uwb_clock.h"
 #ifdef USB_ENABLE
 #include "FreeRTOS.h"
 #include "task.h"
@@ -743,7 +744,7 @@ REG_FN(f_tsync)
     }
 
     /* IDLE 상태에서는 직접 읽기 */
-    uint32_t ts    = dwt_readsystimestamphi32();
+    uint32_t ts    = uwb_now_hi32();
     uint32_t id_lo = *(volatile uint32_t *)0x10000060;
     uint32_t id_hi = *(volatile uint32_t *)0x10000064;
     diag_printf("TSYNC: 0x%08lX ID: %08lX%08lX\r\n", ts, id_hi, id_lo);

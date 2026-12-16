@@ -1,6 +1,7 @@
 #include "simpletx.h"
 #include "sync_id.h"
 #include "deca_device_api.h"
+#include "uwb_clock.h"
 #include "deca_dbg.h"
 #include "HAL_error.h"
 #include "driver_app_config.h"
@@ -67,11 +68,11 @@ static void transmit(uint16_t mac, uint32_t target, uint16_t version, uint32_t s
     dwt_writetxdata(len-2, blink, 0);
     dwt_writetxfctrl(len, 0, 0);
     dwt_setdelayedtrxtime(target);
-    bool ok = (int32_t)(target - dwt_readsystimestamphi32()) > 0 &&
+    bool ok = (int32_t)(target - uwb_now_hi32()) > 0 &&
               dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
     while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
     {
-        int32_t left = (int32_t)(target - dwt_readsystimestamphi32());
+        int32_t left = (int32_t)(target - uwb_now_hi32());
         if (left > (int32_t)ticks_us(2000))
             qtime_msleep_yield(1);
         if (left < -(int32_t)ticks_us(3000))
@@ -132,7 +133,7 @@ bool simpletx_run_bench(void)
         bench_start = false;
         memset(blink+9, 0, 6);
         board_accel_rate(bench_rate);
-        bench_target = dwt_readsystimestamphi32() + ticks_us(3000);
+        bench_target = uwb_now_hi32() + ticks_us(3000);
     }
     transmit(tag_mac, bench_target, 0, 0, NULL);
     bench_target += ticks_us(bench_interval);
@@ -214,10 +215,10 @@ void simpletx_cycle(void)
         qtime_msleep_yield(1);
         return;
     }
-    uint32_t start = dwt_readsystimestamphi32();
+    uint32_t start = uwb_now_hi32();
     while (!(dwt_readsysstatuslo() & mask))
     {
-        if ((dwt_readsystimestamphi32() - start) > ticks_us(45000))
+        if ((uwb_now_hi32() - start) > ticks_us(45000))
             break;
         qtime_msleep_yield(1);
     }

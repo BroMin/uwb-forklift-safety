@@ -38,6 +38,7 @@
 #include "task.h"
 #include "qtime.h"
 #include "sync_id.h"
+#include "uwb_clock.h"
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
 #include "board_accel.h"
 #endif
@@ -271,7 +272,7 @@ static uint32_t sync_wait_ms(void)
         return 20;
     }
     unsigned lock = qirq_lock();
-    uint32_t now = dwt_readsystimestamphi32();
+    uint32_t now = uwb_now_hi32();
     if (!armed)
     {
         target = now + TICKS_MS;
@@ -309,7 +310,7 @@ static uint32_t sync_wait_ms(void)
         if (!ok)
             ++stats.sync_reject;
         while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
-            if ((int32_t)(dwt_readsystimestamphi32() - target) > (int32_t)TICKS_MS)
+            if ((int32_t)(uwb_now_hi32() - target) > (int32_t)TICKS_MS)
             {
                 ++stats.sync_timeout;
                 ok = false;
@@ -468,7 +469,7 @@ static void ListenerTask(void *arg)
             g_tsync_req = false;
 
             lock = qirq_lock();
-            uint32_t sys_ts = dwt_readsystimestamphi32();
+            uint32_t sys_ts = uwb_now_hi32();
             qirq_unlock(lock);
             uint32_t id_lo  = *(volatile uint32_t *)0x10000060;
             uint32_t id_hi  = *(volatile uint32_t *)0x10000064;
