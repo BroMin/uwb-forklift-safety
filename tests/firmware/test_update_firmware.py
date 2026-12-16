@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -129,6 +130,42 @@ class UpdateFirmwareTests(unittest.TestCase):
              patch.object(updater, "build_sdk", side_effect=self.fake_build) as build, \
              patch.object(updater, "flash_boards") as flash:
             yield scan, tools, build, flash
+
+    def test_windows_tool_path_keeps_path_first_and_discovers_local_tools(self):
+        programs = self.root / "Program Files"
+        tools = self.data / "firmware-validation-tools-123"
+        executables = [
+            programs / "SEGGER/JLink_V1012/JLink.exe",
+            tools / "cmake/cmake-3/bin/cmake.exe",
+            tools / "arm/gcc-arm-none-eabi-10/bin/arm-none-eabi-gcc.exe",
+            tools / "ninja/ninja.exe",
+        ]
+        for path in executables:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        env = {"PATH": "existing", "ProgramFiles": str(programs), "ProgramW6432": str(programs)}
+        with patch.dict(os.environ, env, clear=True):
+            paths = updater.windows_tool_path().split(os.pathsep)
+            self.assertEqual(os.environ["PATH"], "existing")
+        self.assertEqual(paths, ["existing", *(str(path.parent) for path in executables)])
+
+    def test_ninja_generator_matches_executable_and_preserves_make_support(self):
+        for name, generator in (("ninja.EXE", "Ninja"),
+                                ("mingw32-make.exe", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles")):
+            with self.subTest(name=name):
+                make = self.root / "bin with spaces" / name
+                configure, _ = updater.build_commands(self.sdk, make=str(make))
+                self.assertEqual(configure[configure.index("-G") + 1], generator)
+                self.assertIn("-DCMAKE_MAKE_PROGRAM=" + make.as_posix(), configure)
+
+    def test_windows_falls_back_to_ninja_when_mingw_is_missing(self):
+        def locate(name):
+            return None if name == "mingw32-make" else name
+
+        with patch.object(updater.os, "name", "nt"), patch.object(updater.shutil, "which", side_effect=locate):
+            self.assertEqual(updater.check_build_tools(), ("cmake", "ninja"))
+        with patch.object(updater.os, "name", "nt"), patch.object(updater.shutil, "which", side_effect=lambda name: name):
+            self.assertEqual(updater.check_build_tools(), ("cmake", "mingw32-make"))
 
     def test_parse_multiple_probes_and_ignore_duplicates(self):
         output = (
