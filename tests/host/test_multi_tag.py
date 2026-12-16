@@ -52,6 +52,30 @@ def receive(tracker, anchor, rx, frame):
 
 
 class MultiTagTests(unittest.TestCase):
+    def test_anchor_imu_batch_keeps_all_samples_and_one_write_and_notification(self):
+        samples = [(0xffffffff, -32768, 0, 32767, 65535), (2499, 1, 2, 3, 0), (4999, 4, 5, 6, 1)]
+        data = wire.ACCEL_HEADER.pack(8, (77).to_bytes(5, 'little'), 400, 2)
+        packet = wire.decode(uw1(wire.ACCEL, data + b''.join(wire.SAMPLE.pack(*s) for s in samples)))
+        with TemporaryDirectory() as path:
+            viewer = WebViewer(CONFIG)
+            with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
+                log.on_anchor_batch = viewer.publish_anchor_batch
+                before = viewer._graph_revision
+                with patch.object(log.stream, 'write', wraps=log.stream.write) as write:
+                    log.record_binary('RX3', packet)
+                    self.assertEqual(write.call_count, 1)
+                self.assertEqual(viewer._graph_revision, before + 1)
+                self.assertEqual(log.record_count, 3)
+            frames = (viewer.snapshot(query={'imu': ['local']}),
+                      LogPlayback(log.path).snapshot(10, include_local_imu=True))
+            for frame in frames:
+                rows = frame['anchor_imu']['RX3']['samples']
+                self.assertEqual([(r['sample_us'], *r['xyz_mg'], r['sample_seq']) for r in rows], samples)
+                self.assertTrue(all(r['sample_hz'] == 400 and r['dropped'] == 2 for r in rows))
+            legacy = []
+            SensorLog(on_sensor=legacy.append).record_binary('RX3', packet)
+            self.assertEqual([r['rx_ts40'] for r in legacy], [77] * 3)
+
     def test_interleaved_twr_tdoa(self):
         for count in (1, 2, 5, 10):
             with self.subTest(count=count):

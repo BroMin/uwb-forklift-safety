@@ -315,6 +315,19 @@ class WebViewer:
                 else:
                     tag._comparison_bad += 1
 
+    def publish_anchor_batch(self, anchor: str, samples: list[dict]):
+        """검증된 UW1 앵커 IMU 표본을 한 번에 추가하고 한 번만 갱신을 알린다."""
+        if not samples or anchor not in self._anchor_imu:
+            return
+        with self._updates:
+            series = self._anchor_imu[anchor]
+            series.extend(samples)
+            cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
+            while series and series[0]['wall_s'] < cutoff:
+                series.popleft()
+            self._graph_revision += 1
+            self._updates.notify_all()
+
     def publish_sensor(self, row):
         """row (dict)의 CIR 또는 IMU 기록을 실시간 화면에 반영한다."""
         parsed = sensor_record(row)

@@ -89,10 +89,15 @@ def read_log_header(stream: BinaryIO) -> tuple[RunConfig, dict]:
     return config, session
 
 
+def pack_record(kind: str, anchor: str, wall: float, payload: bytes) -> bytes:
+    """레코드별 시각, 페이로드 길이와 CRC를 포함한 BINLOG 바이트를 만든다."""
+    return HEADER.pack(KINDS.index(kind), ANCHORS.index(anchor), wall, time.monotonic_ns(),
+                       len(payload), crc32(payload)) + payload
+
+
 def write_record(stream: BinaryIO, kind: str, anchor: str, wall: float, payload: bytes):
     """시각과 페이로드 길이를 포함한 레코드 한 건을 덧붙인다."""
-    stream.write(HEADER.pack(KINDS.index(kind), ANCHORS.index(anchor), wall, time.monotonic_ns(),
-                             len(payload), crc32(payload)) + payload)
+    stream.write(pack_record(kind, anchor, wall, payload))
 
 
 def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,

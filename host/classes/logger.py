@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import time
 
-from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
+from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
 from ..common.binlog import SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
@@ -116,27 +116,30 @@ class Logger(SensorLog):
                                        row['sample_hz'], row['dropped']) + payload
         self.write_entry(kind, row["anchor"], row["wall_s"], payload)
 
-    def write_entry(self, kind, anchor, wall, payload):
-        """버퍼에 레코드를 쓰고 전체 64건당 한 건만 시간을 샘플링한다."""
-        if self.metrics is not None:
+    def save_anchor_batch(self, anchor, ts, samples):
+        """표본별 시각·순번·CRC를 보존해 한 UW1 묶음을 한 번에 쓴다."""
+        def records():
+            for row in samples:
+                info = SAMPLE_INFO.pack(0, row['sample_seq'], row['sample_us'], row['sample_hz'], row['dropped'])
+                imu = IMU.pack(row['blink_seq'], ts, *row['xyz_mg'])
+                yield pack_record('timed_anchor_imu', anchor, row['wall_s'], info + imu)
+
+        self.write_entry('timed_anchor_imu', anchor, None, records(), count=len(samples))
+
+    def write_entry(self, kind, anchor, wall, payload, *, count=None):
+        """단건 또는 이미 포장된 레코드 묶음을 쓰고 64건 경계를 지나는 쓰기를 계측한다."""
+        size = 1 if count is None else count
+        sample = self.performance is not None and (-self.record_count) % 64 < size
+        if sample or self.metrics is not None:
             started = time.monotonic_ns()
-            write_record(self.stream, kind, anchor, wall, payload)
+        self.stream.write(pack_record(kind, anchor, wall, payload) if count is None else b''.join(payload))
+        self.record_count += size
+        if sample or self.metrics is not None:
             finished = time.monotonic_ns()
-            self.metrics.value('binlog_write_us', (finished - started) / 1000, anchor or 'PI')
-            self.record_count += 1
-            if self.performance is not None and self.record_count % 64 == 1:
+            if self.metrics is not None:
+                self.metrics.value('binlog_write_us', (finished - started) / 1000, anchor or 'PI')
+            if sample:
                 self.performance.observe('logging.write_sample', started, finished)
-            return
-        if self.performance is None:
-            write_record(self.stream, kind, anchor, wall, payload)
-            return
-        self.record_count += 1
-        if self.record_count % 64 != 1:
-            write_record(self.stream, kind, anchor, wall, payload)
-            return
-        started = time.monotonic_ns()
-        write_record(self.stream, kind, anchor, wall, payload)
-        self.performance.observe('logging.write_sample', started, time.monotonic_ns())
 
     def flush(self):
         """버퍼에 모인 레코드를 운영체제에 전달한다."""

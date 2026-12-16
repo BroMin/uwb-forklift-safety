@@ -180,6 +180,7 @@ class SensorLog:
             on_sensor (callable | None)  — 센서 행을 웹 화면에 전달하는 함수
         """
         self.on_sensor = on_sensor
+        self.on_anchor_batch = None
         self.lock      = RLock()
         self._closed   = False
 
@@ -203,11 +204,27 @@ class SensorLog:
             self.latest_cir[anchor] = seq, payload
             return True
         seq, raw, hz, lost = wire.ACCEL_HEADER.unpack_from(packet, 1)
-        if hz in wire.RATES:
-            for stamp, x, y, z, sample_seq in wire.SAMPLE.iter_unpack(packet[1+wire.ACCEL_HEADER.size:]):
-                self.publish('anchor_imu', anchor, seq, int.from_bytes(raw, 'little'), xyz_mg=[x,y,z],
-                             sample_seq=sample_seq, sample_us=stamp, sample_hz=hz, dropped=lost)
+        if hz not in wire.RATES:
+            return False
+        ts = int.from_bytes(raw, 'little')
+        with self.lock:
+            if self._closed:
+                raise ValueError("닫힌 센서 로그입니다.")
+            samples = [dict(wall_s=time.time(), blink_seq=seq, xyz_mg=[x, y, z], sample_seq=index,
+                            sample_us=stamp, sample_hz=hz, dropped=lost)
+                       for stamp, x, y, z, index in wire.SAMPLE.iter_unpack(packet[1+wire.ACCEL_HEADER.size:])]
+            self.save_anchor_batch(anchor, ts, samples)
+            if self.on_anchor_batch is not None:
+                self.on_anchor_batch(anchor, samples)
+            elif self.on_sensor is not None:
+                for row in samples:
+                    self.on_sensor(dict(kind='anchor_imu', anchor=anchor, rx_ts40=ts, **row))
         return False
+
+    def save_anchor_batch(self, anchor, ts, samples):
+        """기존 행 단위 저장기도 앵커 IMU 묶음을 받을 수 있게 한다."""
+        for row in samples:
+            self.save_sensor(dict(kind='anchor_imu', anchor=anchor, rx_ts40=ts, **row), None)
 
     def record_cir(self, anchor, report):
         """
