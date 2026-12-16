@@ -19,6 +19,9 @@
 #ifdef USB_ENABLE
 #include "HAL_usb.h"
 #include "wire_crc16.h"
+#ifdef __ARM_FEATURE_SIMD32
+#include <arm_acle.h>
+#endif
 #include "InterfUsb.h"
 #endif
 #include "HAL_error.h"
@@ -230,7 +233,7 @@ static uint16_t wire_payload_crc(uint16_t crc, const uint8_t *src, unsigned len)
     return crc;
 }
 
-static inline void wire_byte(unsigned *head, uint8_t byte, bool escape)
+static inline __attribute__((always_inline)) void wire_byte(unsigned *head, uint8_t byte, bool escape)
 {
     if (escape && (byte == 10 || byte == 0x7d))
     {
@@ -240,36 +243,53 @@ static inline void wire_byte(unsigned *head, uint8_t byte, bool escape)
     txHandle.Report.buf[(*head)++ & (USB_REPORT_BUFSIZE-1)] = byte;
 }
 
-/* Copy four ordinary bytes at once. memcpy permits unaligned payloads and
- * ring positions. Fall back to individual bytes at escapes and the seam. */
-static inline bool has_zero_byte(uint32_t word)
+/* A saturated 1 - (byte XOR target) is 1 only for a matching byte.
+ * Test all four lanes independently on Cortex-M4. */
+static inline uint32_t wire_escapes(uint32_t word)
 {
-    return ((word - 0x01010101U) & ~word & 0x80808080U) != 0;
+#ifdef __ARM_FEATURE_SIMD32
+    return __uqsub8(0x01010101U, word ^ 0x0a0a0a0aU) |
+           __uqsub8(0x01010101U, word ^ 0x7d7d7d7dU);
+#else
+    uint32_t lf = word ^ 0x0a0a0a0aU, esc = word ^ 0x7d7d7d7dU;
+    return (((lf - 0x01010101U) & ~lf) | ((esc - 0x01010101U) & ~esc)) & 0x80808080U;
+#endif
 }
 
 static unsigned wire_payload(unsigned head, const uint8_t *src, unsigned len)
 {
-    while (len >= 4)
+    const unsigned mask = USB_REPORT_BUFSIZE - 1;
+    uint8_t *ring = txHandle.Report.buf;
+    while (len)
     {
-        uint32_t word;
-        memcpy(&word, src, sizeof(word));
-        unsigned pos = head & (USB_REPORT_BUFSIZE - 1);
-        if (pos <= USB_REPORT_BUFSIZE - 4 &&
-            !has_zero_byte(word ^ 0x0a0a0a0aU) && !has_zero_byte(word ^ 0x7d7d7d7dU))
+        /* Check the ring boundary once per pair of words. Fixed-size memcpy
+         * permits unaligned payloads and destinations after an escape. */
+        unsigned pos = head & mask;
+        if (len >= 8 && pos <= USB_REPORT_BUFSIZE - 8)
         {
-            memcpy(txHandle.Report.buf + pos, &word, sizeof(word));
-            head += 4;
+            uint32_t a, b;
+            memcpy(&a, src, 4);
+            memcpy(&b, src + 4, 4);
+            if ((wire_escapes(a) | wire_escapes(b)) == 0)
+            {
+                memcpy(ring + pos, &a, 4);
+                memcpy(ring + pos + 4, &b, 4);
+                head += 8;
+                src += 8;
+                len -= 8;
+                continue;
+            }
         }
-        else
+
+        /* Escaped group, ring wrap or short tail. Keep head unmasked so
+         * perf_usb_mark counts all bytes written across the wrap. */
+        unsigned count = len < 8 ? len : 8;
+        len -= count;
+        do
         {
-            for (unsigned i = 0; i < 4; ++i)
-                wire_byte(&head, src[i], true);
-        }
-        src += 4;
-        len -= 4;
+            wire_byte(&head, *src++, true);
+        } while (--count);
     }
-    for (unsigned i = 0; i < len; ++i)
-        wire_byte(&head, src[i], true);
     return head;
 }
 

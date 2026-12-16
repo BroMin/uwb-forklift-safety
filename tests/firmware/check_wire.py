@@ -52,6 +52,7 @@ def verify(path):
     size = 16384
     ring = symbols["txHandle"]["st_value"] + symbols["txHandle"]["st_size"] - size
     random = Random(42)
+    checks = 0
     cases = [(wire.RX, random.randbytes(n)) for n in range(22, 139)]
     cases += [(wire.TX, bytes(range(9))), (wire.ACCEL, b'\n}' * 101),
               (wire.CIR, b'\n}' * 3056), (wire.CIR, random.randbytes(6112)),
@@ -59,13 +60,22 @@ def verify(path):
     cases += [(wire.CIR, random.randbytes(16 + 6 * count))
               for count in (1, 31, 32, 33, 96, 159, 160, 161, 256, 1015)]
     cases += [(wire.ACCEL, random.randbytes(10 + 12 * count)) for count in range(1, 17)]
+    # Put each escape in every lane, including groups that straddle the ring end.
+    for byte in (b'\n', b'}'):
+        for lane in range(8):
+            group = b'\x00' * lane + byte + b'\xff' * (7 - lane)
+            cases.append((wire.RX, group * 4 + group[:lane]))
     for i, (kind, payload) in enumerate(cases):
         header = wire.HEAD.pack(kind, len(payload))
         body = header + payload + pack("<H", crc_hqx(header + payload, 0xffff))
         quoted = body.replace(b'}', b'}]').replace(b'\n', b'}*')
         expected = b'\n' + wire.MAGIC + quoted + b'\n'
-        for depth in (0, 3800, size - 1):
-            head = size - 1 - (i % 37)
+        # For an ordinary three-byte header, the payload starts eight bytes in.
+        positions = [(size - 1 - (i % 37), depth) for depth in (0, 3800, size - 1)]
+        if kind == wire.RX and 32 <= len(payload) < 40:
+            positions += [(size - 8 - gap, 0) for gap in range(9)]
+        for head, depth in positions:
+            checks += 1
             tail = (head - depth) % size
             cpu.mem_write(ring - 4, pack("<HH", head, tail) + b'\xa5' * size)
             src = 0x2001d000 + i % 4
@@ -87,7 +97,7 @@ def verify(path):
             if ok:
                 assert rotated[:length] == expected
                 assert wire.decode(rotated[1:length-1]) == bytes([kind]) + payload
-    print(f"UW1 verified: {3 * len(cases)} cases")
+    print(f"UW1 verified: {checks} cases")
 
 
 if __name__ == "__main__":
