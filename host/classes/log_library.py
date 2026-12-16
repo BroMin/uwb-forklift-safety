@@ -65,6 +65,7 @@ class LogPlayback:
         self.comparison = []
         self.comparison_bad_times = []
         self.imu = {name: [] for name in SENSOR_ANCHORS}
+        self.tag_imu = []
         self.anchor_imu = {name: [] for name in SENSOR_ANCHORS}
         self.cir = {name: [] for name in SENSOR_ANCHORS}
         self.signal = {name: [] for name in SENSOR_ANCHORS}
@@ -109,6 +110,7 @@ class LogPlayback:
             tag.points, tag.bad_times, tag.views = [], [], []
             tag.comparison, tag.comparison_bad_times = [], []
             tag.imu = {name: [] for name in SENSOR_ANCHORS}
+            tag.tag_imu = []
             tag.signal = {name: [] for name in SENSOR_ANCHORS}
             tag.cir = {name: [] for name in SENSOR_ANCHORS}
             self.tags[mac] = tag
@@ -119,6 +121,7 @@ class LogPlayback:
         start = end = None
         with path.open('rb') as stream:
             self.config, metadata = read_log_header(stream)
+            first_only = metadata.get('tag_imu_first') is True
             #[1]: 마스터 IMU만 저장한 로그에서는 다른 앵커의 LSTN에서 가속도를 복원
             recovered = {anchor: [] for anchor in SENSOR_ANCHORS} if metadata.get('imu_by_anchor') is not True else {}
             optional = frozenset({'report'})
@@ -134,7 +137,11 @@ class LogPlayback:
                         self._tag(record.tag_mac)._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
                                       row['d1_no_prediction'], rsls, comparison=True)
                 elif record.kind == 'imu':
-                    self._tag(record.tag_mac).imu[record.anchor].append(sensor_fields(record))
+                    tag = self._tag(record.tag_mac)
+                    sample = sensor_fields(record)
+                    tag.imu[record.anchor].append(sample)
+                    if first_only and (record.sample_info is not None or record.anchor == self.config.master):
+                        tag.tag_imu.append(sample)
                     recovered.pop(record.anchor, None)
                 elif record.kind == 'anchor_imu':
                     self.anchor_imu[record.anchor].append(sensor_fields(record))
@@ -167,6 +174,7 @@ class LogPlayback:
             tag.comparison.sort(key=itemgetter(0))
             tag.comparison_bad_times.sort()
             tag.views.sort(key=itemgetter(0))
+            tag.tag_imu.sort(key=itemgetter('wall_s'))
             for samples in tag.imu.values():
                 samples.sort(key=itemgetter('wall_s'))
             for rows in (*tag.signal.values(), *tag.cir.values()):
@@ -336,7 +344,9 @@ class LogPlayback:
             state['imu_by_anchor'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.imu.items() if samples}
         else:
             anchor = self.config.master if self.config else next((name for name in self.imu if self.imu[name]), 'RX1')
-            primary = imu_window(self.imu[anchor], wall, imu_since)
+            # 기존 로그는 같은 배치가 앵커별로 있어 종전처럼 마스터만 표시한다.
+            samples = self.tag_imu or self.imu[anchor]
+            primary = imu_window(samples, wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
@@ -355,7 +365,7 @@ class LogPlayback:
             if include_comparison:
                 events.append(self.comparison)
             times = [self.bad_times, self.comparison_bad_times] if include_comparison else [self.bad_times]
-            imu_series = self.imu.values() if include_anchor_imu else (self.imu[anchor],)
+            imu_series = self.imu.values() if include_anchor_imu else (samples,)
             if include_local_imu:
                 imu_series = (*imu_series, *self.anchor_imu.values())
             next_times = [rows[index][0] for rows in events

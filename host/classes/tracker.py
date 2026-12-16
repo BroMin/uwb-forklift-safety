@@ -10,7 +10,7 @@ from ..common.constants import (
     CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, TAG_MAC, U,
 )
 from ..common.schedule import MAX_SLOTS
-from ..common.telemetry import blink_batch
+from ..common.telemetry import blink_header
 from ..common.positioning import latest_sync_offset, tof_cnt
 from ..common.protocol import frame_sync_id, read_timestamp, sync_key, timestamp_near, unwrapper
 from ..stages.defaults import WindowSynchronizer
@@ -149,7 +149,7 @@ class Tracker:
             if len(lstn) < I_T4 + 5 or not TAG_MAC <= mac < 65535:
                 return
             if (mac != TAG_MAC or len(lstn) >= 43 and lstn[27] == 0xa8) and (
-                    not blink_batch(lstn) or frame_sync_id(lstn) is None):
+                    not blink_header(lstn) or frame_sync_id(lstn) is None):
                 return
             if mac not in self.by_mac:
                 if len(self.by_mac) >= MAX_SLOTS + 1:

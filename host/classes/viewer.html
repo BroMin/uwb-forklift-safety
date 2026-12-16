@@ -695,7 +695,7 @@ function drawImu(panel,frame){
   const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
   const samples=series?.samples??[], latest=samples.at(-1);
   const end=frame.server_time;
-  showBlink(meta,latest,end,primary?anchor+' · ':'');
+  showBlink(meta,latest,end,primary?(latest?.anchor??anchor)+' · ':'');
   if(!primary && !latest && frame.duration!==undefined)meta.textContent='표본 없음';
   outputs.forEach((output,axis)=>{
     const value=latest?.xyz_mg[axis];

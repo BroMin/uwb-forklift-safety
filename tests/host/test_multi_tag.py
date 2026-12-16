@@ -1,6 +1,8 @@
 """장비 없이 서로 다른 태그 시계, 같은 Blink 번호와 손실을 재현한다."""
 
 from binascii import crc_hqx
+from contextlib import closing
+from unittest.mock import Mock, patch
 from struct import pack
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,6 +12,9 @@ import numpy as np
 from host.scan_update_modules import SerialReader
 from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
+from host.classes.realtime_session import handle_anchor_report
+from host.common.binlog import read_log_header, read_records
+from host.common.sensors import SensorLog
 from host.classes.tracker import Tracker
 from host.classes.web_viewer import WebViewer
 from host.common import telemetry as wire
@@ -104,6 +109,55 @@ class MultiTagTests(unittest.TestCase):
         for bad in (encoded[:-1], encoded + b'}', encoded[:8] + b'x' + encoded[9:], uw1(wire.TX, bytes(8))):
             with self.assertRaises(ValueError):
                 wire.decode(bad)
+
+    def test_first_imu_only_preserves_reports_and_source_in_live_and_replay(self):
+        viewer = WebViewer(CONFIG)
+        tracker = Tracker(0., 0., CONFIG, make_xy_solver(ANCHORS))
+        monitor, controls = Mock(), Mock()
+        with TemporaryDirectory() as path, patch.object(wire, 'blink_axes', wraps=wire.blink_axes) as decode:
+            with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
+                for i, first in enumerate(('RX3', 'RX2')):
+                    packet = bytearray(blink(2, 125, 10, 100, 100))
+                    packet[33:39] = pack('<HI', (65533 + i*8) % 65536, (0xffffff00 + i*20000) % 2**32)
+                    for anchor in (first, *(a for a in ROLES if a != first)):
+                        stamp = (500 + i*100 + ROLES.index(anchor)).to_bytes(5, 'little')
+                        body = wire.RX_HEADER.pack(stamp, 0, -7000, -7300) + packet
+                        event = handle_anchor_report(anchor, bytes([wire.RX]) + body, tracker, log, log,
+                                                     monitor=monitor, controls=controls)
+                        self.assertEqual(event, 'blink')
+                self.assertEqual(decode.call_count, 2)
+                self.assertEqual(log.status()[1][2], (2, -7, 1000))
+                self.assertEqual(tracker.stat['tag'], 8)
+                self.assertEqual(monitor.blink_report.call_count, 8)
+                self.assertTrue(all(call.args == (True,) for call in monitor.blink_report.call_args_list))
+                self.assertEqual(controls.observe_schedule.call_count, 2)
+            with log.path.open('rb') as stream:
+                _, meta = read_log_header(stream)
+                self.assertTrue(meta['tag_imu_first'])
+                records = [record for _, record in read_records(stream)]
+            self.assertEqual(sum(row.kind == 'report' for row in records), 8)
+            self.assertEqual([row.anchor for row in records if row.kind == 'imu'], ['RX3']*8 + ['RX2']*8)
+            replay = LogPlayback(log.path)
+            for state in (viewer.snapshot(), replay.snapshot(replay.duration, next_update=True)):
+                self.assertEqual(len(state['imu']), 16)
+                self.assertEqual(state['imu'][0]['anchor'], 'RX3')
+                self.assertEqual(state['latest_imu']['anchor'], 'RX2')
+                self.assertEqual(state['latest_imu']['sample_seq'], 12)
+                self.assertEqual(set(state['signal']), set(ROLES))
+
+    def test_duplicate_key_uses_sensor_time_and_sample_number_with_bounded_history(self):
+        rows = []
+        log = SensorLog(on_sensor=rows.append)
+        packet = bytearray(blink(2, 1, 2, 3, 4, count=1))
+        for seq, timestamp in [(1, 8), (2, 8), (1, 9), (1, 8)]:
+            packet[33:39] = pack('<HI', seq, timestamp)
+            self.assertTrue(log.record_accel('RX2', 500, packet, primary=False))
+        self.assertEqual(len(rows), 3)
+        self.assertFalse(log.record_accel('RX1', 500, blink(2, 1, 2, 3, 4, count=0)))
+        for i in range(150):
+            packet[33:39] = pack('<HI', i, 1000+i)
+            log.record_accel('RX1', i, packet)
+        self.assertEqual(len(log.imu_batches[2]), 128)
 
     def test_live_and_recorded_sensor_isolation(self):
         with TemporaryDirectory() as path:

@@ -11,6 +11,7 @@ TX_HEADER = Struct('<I5s')
 CIR_HEADER = Struct('<HB5sHHhh')
 ACCEL_HEADER = Struct('<B5sHH')
 SAMPLE = Struct('<IhhhH')
+TAG_AXES = Struct('<hhh')
 RATES = (10, 25, 50, 100, 200, 400)
 BLINK = Struct('<2sHHHIH')  # marker, schedule, Hz, first sequence, time [us], lost
 MAX_SAMPLES = (127 - 21 - 6 - BLINK.size - 2) // 6
@@ -47,15 +48,26 @@ def parse_tx(packet):
     return sync_id, int.from_bytes(stamp, 'little')
 
 
-def blink_batch(frame):
-    """A8 01 배치의 기준 시각은 태그 센서 읽기 완료 시각이다. 이후 시각은 ODR로 복원한다."""
+def blink_header(frame):
+    """A8 01 배치의 형식과 주파수를 검사한다. XYZ 표본은 아직 풀지 않는다."""
     if not 43 <= len(frame) <= 127 or (len(frame)-43) % 6 or bytes(frame[27:29]) != b'\xa8\x01':
         return None
-    data = bytes(frame)
-    _, version, hz, seq, stamp, lost = BLINK.unpack_from(data, 27)
-    if hz not in (0, *RATES) or (not hz and len(data) != 43):
+    _, version, hz, seq, stamp, lost = BLINK.unpack(bytes(frame[27:41]))
+    if hz not in (0, *RATES) or (not hz and len(frame) != 43):
         return None
-    return version, hz, seq, stamp, lost, tuple(Struct('<hhh').iter_unpack(data[41:-2]))
+    return version, hz, seq, stamp, lost
+
+
+def blink_axes(frame):
+    """검증된 Blink의 태그 가속도 묶음을 XYZ [mg]로 복원한다."""
+    return tuple(TAG_AXES.iter_unpack(bytes(frame[41:-2])))
+
+
+def blink_batch(frame):
+    """A8 01 배치의 센서 읽기 완료 시각 [µs]과 전체 가속도 표본을 반환한다."""
+    header = blink_header(frame)
+    if header:
+        return (*header, blink_axes(frame))
 
 
 def legacy_line(packet):

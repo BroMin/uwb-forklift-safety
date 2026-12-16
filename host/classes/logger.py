@@ -29,7 +29,8 @@ class Logger(SensorLog):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         recorded = replace(config, tag_k_m=config.tag_k_m if tag_k is None else tag_k,
                            ant_delay_m=config.ant_delay_m if delta is None else delta)
-        metadata = dict(metadata or {}, started_wall_s=time.time(), started_mono_ns=time.monotonic_ns())
+        metadata = dict(metadata or {}, started_wall_s=time.time(), started_mono_ns=time.monotonic_ns(),
+                        tag_imu_first=True)
 
         #[1]: 같은 시각의 다른 실행과 충돌하면 다음 번호로 파일 생성
         for index in count():

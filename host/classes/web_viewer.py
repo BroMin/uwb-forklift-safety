@@ -126,6 +126,8 @@ def sensor_record(row):
                 or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
             return None
         record['xyz_mg'] = list(axes)
+        if kind == 'imu' and 'sample_seq' in row:
+            record['anchor'] = anchor
         for field in ('sample_seq', 'sample_us', 'sample_hz', 'dropped'):
             if field in row:
                 record[field] = row[field]
@@ -204,6 +206,7 @@ class TagHistory:
         self._points = deque()
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
+        self._tag_imu = deque()
         self._cir     = {}
         self._signal  = {}
         self._view    = None
@@ -325,11 +328,17 @@ class WebViewer:
             elif kind == 'signal':
                 tag._signal[anchor] = record
             else:
-                samples = self._anchor_imu[anchor] if kind == 'anchor_imu' else tag._imu[anchor]
-                samples.append(record)
+                if kind == 'anchor_imu':
+                    series = (self._anchor_imu[anchor],)
+                elif 'sample_seq' in record or anchor == self.config.master:
+                    series = (tag._imu[anchor], tag._tag_imu)
+                else:
+                    series = (tag._imu[anchor],)
                 cutoff = record['wall_s'] - GRAPH_WINDOW_S
-                while samples[0]['wall_s'] < cutoff:
-                    samples.popleft()
+                for samples in series:
+                    samples.append(record)
+                    while samples[0]['wall_s'] < cutoff:
+                        samples.popleft()
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -427,7 +436,7 @@ class WebViewer:
                     state['imu_by_anchor'] = {anchor: imu_window(samples, now, since) for anchor, samples in tag._imu.items()
                                               if samples}
                 else:
-                    imu = imu_window(tag._imu[self.config.master], now, since)
+                    imu = imu_window(tag._tag_imu, now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
                     state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()

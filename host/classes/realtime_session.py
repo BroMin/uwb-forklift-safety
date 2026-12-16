@@ -84,7 +84,7 @@ def handle_anchor_report(name: str, line: str | bytes, tracker: Tracker,
         mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
         if not TAG_MAC <= mac < 65535:
             return
-        batch = wire.blink_batch(frame)
+        batch = wire.blink_header(frame)
         if mac != TAG_MAC and not batch:
             return
         if metrics is not None:
@@ -95,7 +95,7 @@ def handle_anchor_report(name: str, line: str | bytes, tracker: Tracker,
         elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
             controls.observe_tag_period(*period)
         sensors.record_signal(name, frame[2], rsl, fsl, mac)
-        has_imu = sensors.record_accel(name, ts, frame, primary=primary)
+        has_imu = sensors.record_accel(name, ts, frame, primary=primary, header=batch)
         if monitor is not None:
             monitor.blink_report(has_imu)
         if (frame[:2] == [0x41, 0x88] and frame[3:7] == [0x26, 0, 0xff, 0xff]

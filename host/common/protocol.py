@@ -90,7 +90,7 @@ def frame_sync_id(frame: bytes | list[int]) -> int | None:
     scheduled = 29 <= len(frame) <= 127 and (len(frame)-25) % 4 == 0 and bytes(frame[15:17]) == b'\xa9\x01'
     if mac == SYNC_MAC and (scheduled or len(frame) in (11 + SYNC_ID_BYTES, 19 + SYNC_ID_BYTES)):
         start, seq = 9, frame[I_SEQ]
-    elif TAG_MAC <= mac < 65535 and wire.blink_batch(frame) is not None:
+    elif TAG_MAC <= mac < 65535 and wire.blink_header(frame) is not None:
         start, seq = 21, frame[I_SSEQ]
     elif mac == TAG_MAC and len(frame) in (31 + SYNC_ID_BYTES, 39 + SYNC_ID_BYTES):
         start, seq = len(frame) - 10 - SYNC_ID_BYTES, frame[I_SSEQ]

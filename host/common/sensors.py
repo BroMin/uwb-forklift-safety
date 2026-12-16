@@ -2,7 +2,7 @@
 
 import base64
 import binascii
-from collections import Counter
+from collections import Counter, OrderedDict
 import re
 from struct import Struct
 from threading import RLock
@@ -186,6 +186,7 @@ class SensorLog:
         self.cir_counts   = Counter()
         self.latest_cir   = {}
         self.latest_accel = None
+        self.imu_batches = {}
 
     def record_binary(self, anchor, packet):
         """UW1의 원본 I/Q와 앵커 가속도 묶음을 개별 센서 표본으로 기록한다."""
@@ -226,25 +227,41 @@ class SensorLog:
             self.latest_cir[anchor] = seq, payload
         return True
 
-    def record_accel(self, anchor: str, ts: int, frame: bytes | list[int], *, primary: bool = True) -> bool:
+    def record_accel(self, anchor: str, ts: int, frame: bytes | list[int], *, primary: bool = True,
+                     header=None) -> bool:
         """
-        태그 Blink에서 유효한 X/Y/Z 가속도를 기록했으면 True를 반환한다.
+        태그 가속도를 최초 수신 시에만 기록한다. 중복도 해당 앵커의 IMU 수신으로 센다.
 
         입력
             anchor (str)       — 보고를 전달한 앵커 이름
             ts (int)           — 앵커의 40비트 수신 시각 [count]
             frame (bytes | list[int]) — 수신 프레임의 바이트
-            primary (bool)     — 마스터 앵커의 표본을 터미널 요약에도 반영
+            primary (bool)     — 표본 식별자가 없는 구형 보고의 마스터 여부
+            header (tuple | None) — 수신 단계에서 검증한 배치 헤더
         """
-        if batch := wire.blink_batch(frame):
-            _, hz, first, stamp, lost, axes_batch = batch
-            for i, xyz in enumerate(axes_batch):
-                self.publish("imu", anchor, frame[2], ts, xyz_mg=list(xyz), tag_mac=frame[7] | frame[8]<<8,
-                             sample_seq=(first+i) & 65535, sample_us=(stamp + i*1000000//hz) & 0xffffffff,
-                             sample_hz=hz, dropped=lost)
-            if primary and axes_batch:
+        if batch := header or wire.blink_header(frame):
+            if len(frame) == 43:
+                return False
+            _, hz, first, stamp, lost = batch
+            mac = frame[7] | frame[8] << 8
+            # 앵커별 수신 시각과 8비트 Blink 번호 대신 태그의 첫 표본 순번과 시각을 쓴다.
+            with self.lock:
+                if mac not in self.imu_batches:
+                    self.imu_batches[mac] = OrderedDict()
+                recent = self.imu_batches[mac]
+                key = first, stamp
+                if key in recent:
+                    return True
+                axes_batch = wire.blink_axes(frame)
+                for i, xyz in enumerate(axes_batch):
+                    self.publish("imu", anchor, frame[2], ts, xyz_mg=list(xyz), tag_mac=mac,
+                                 sample_seq=(first+i) & 65535, sample_us=(stamp + i*1000000//hz) & 0xffffffff,
+                                 sample_hz=hz, dropped=lost)
                 self.latest_accel = time.monotonic(), frame[2], axes_batch[-1]
-            return bool(axes_batch)
+                recent[key] = None
+                if len(recent) > 128:
+                    recent.popitem(last=False)
+            return True
         axes = parse_tag_accel(frame)
         if axes is None or not 0 <= ts < 1 << 40:
             return False
