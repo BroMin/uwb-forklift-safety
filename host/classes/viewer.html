@@ -157,6 +157,7 @@ b{font-weight:500;color:#fff}
       <label class=predicted><input id=show-predicted type=checkbox checked>예측 적용</label>
       <label class=unpredicted><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
       <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
+      <label><input id=auto-scale type=checkbox>자동 스케일</label>
     </div>
     <div id=map-controls>
       <label>태그 MAC <select id=tag-select><option>2</option></select></label>
@@ -242,6 +243,9 @@ const performanceEnabled=PERFORMANCE_ENABLED_JSON;
 const mapMode=document.getElementById('map-mode');
 const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
+const autoScale=document.getElementById('auto-scale');
+autoScale.checked=SPAN===null;
+let mapHalf=SPAN===null?null:SPAN/2;
 const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
@@ -347,8 +351,7 @@ function bounds(visible){
   const center=mapOrigin.value==='centroid'?centroid:
     [(Math.min(...ax)+Math.max(...ax))/2,(Math.min(...ay)+Math.max(...ay))/2];
   const [cx0,cy0]=center;
-  let half=SPAN?SPAN/2:null;
-  if(half===null){
+  if(autoScale.checked || mapHalf===null){
     //[1]: 최근 좌표의 거리 분포로 자동 축 범위 계산
     const rec=visible.flatMap(series=>series.points.slice(-Math.max(mapTrail,50)));
     let r=1.5;
@@ -357,9 +360,9 @@ function bounds(visible){
       r=ds[Math.floor(ds.length*0.8)]||1.5;
     }
     if(TRUE) r=Math.max(r,Math.hypot(TRUE[0]-cx0,TRUE[1]-cy0));
-    half=Math.max(1.2,Math.min(visible.some(series=>series.comparison)?30:8,r*1.4));
+    mapHalf=Math.max(1.2,Math.min(visible.some(series=>series.comparison)?30:8,r*1.4));
   }
-  return {center,half};
+  return {center,half:mapHalf};
 }
 function drawMap(visible){
   const b=bounds(visible);
@@ -956,6 +959,7 @@ trailNumber.onkeydown=event=>{
 document.getElementById('reset-map').onclick=resetMap;
 mapMode.onchange=mapOrigin.onchange=resetMap;
 showAxes.onchange=drawPositions;
+autoScale.onchange=drawPositions;
 positionSummary.ontoggle=()=>drawPositionSummary();
 pauseGraphs.onclick=()=>{
   graphsPaused=!graphsPaused;
