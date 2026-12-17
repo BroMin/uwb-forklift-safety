@@ -39,6 +39,7 @@ def verify(path, chunk=160):
         tx, rx, n, m = unpack("<IIII", cpu.mem_read(cpu.reg_read(UC_ARM_REG_R1), 16))
         assert n == m and n <= min(symbols[key]["st_size"] for key in ("temp_tx_buf", "temp_rx_buf"))
         data = bytes(cpu.mem_read(tx, n))
+        status = 0
         if header:
             assert data == header + bytes(length_to_read)
             cpu.mem_write(rx, b"\xaa" * len(header) + samples[:length_to_read])
@@ -51,9 +52,13 @@ def verify(path, chunk=160):
             assert offset == start + sum(reads)
             length = n - 2
             assert length % 6 == 0
+            if direct:
+                assert rx == dest + 6 * sum(reads) - 2
             reads.append(length // 6)
+            if len(reads) == fail_at:
+                status = 1
             cpu.mem_write(rx, b"\xaa\xbb" + samples[offset * 6:offset * 6 + length])
-        cpu.reg_write(UC_ARM_REG_R0, 0)
+        cpu.reg_write(UC_ARM_REG_R0, status)
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
     addr = symbols["qspi_transceive"]["st_value"] & ~1
@@ -78,10 +83,19 @@ def verify(path, chunk=160):
             assert cpu.mem_read(output - 1, length_to_read + 2) == b"\xa5" + samples[:length_to_read] + b"\xa5"
     print("SPI verified: 38 reads")
     header = None
-    for count in (1, 31, 32, 33, 96, 159, 160, 161, 256, 975, 992, 1016):
+    windows = (1, 31, 32, 33, 96, 159, 160, 161, 256, 512, 975, 992, 1016)
+    modes = (False, True) if "cir_dma_next" in symbols else (False,)
+    cases = [(mode, n, 0) for mode in modes for n in windows]
+    if "cir_dma_next" in symbols:
+        # Fail one transfer, then verify a fresh capture clears the error.
+        cases.extend([(True, 512, 2 if chunk < 512 else 1), (True, 512, 0)])
+    for direct, count, fail_at in cases:
+        if direct:
+            cpu.mem_write(symbols["cir_dma_failed"]["st_value"], b"\x00")
+            cpu.mem_write(symbols["cir_dma_next"]["st_value"], pack("<I", dest))
         start = min(700, 1016 - count)
         reads, writes = [], []
-        cpu.mem_write(dest - 1, b"\xa5" * (6 * count + 2))
+        cpu.mem_write(dest - 3, b"\xa5" * (6 * count + 4))
         cpu.mem_write(0x2001fff8, pack("<II", count, 0))
         cpu.reg_write(UC_ARM_REG_SP, 0x2001fff8)
         cpu.reg_write(UC_ARM_REG_LR, 0x7fff1)
@@ -93,9 +107,11 @@ def verify(path, chunk=160):
         assert cpu.reg_read(UC_ARM_REG_PC) == 0x7fff0 and cpu.reg_read(UC_ARM_REG_R0) == 0
         assert reads == [min(chunk, count - i) for i in range(0, count, chunk)]
         assert len(writes) == 2 + 2 * len(reads)
+        if direct:
+            assert cpu.mem_read(symbols["cir_dma_failed"]["st_value"], 1)[0] == bool(fail_at)
         expected = samples[start * 6:(start + count) * 6]
-        assert cpu.mem_read(dest - 1, 6 * count + 2) == b"\xa5" + expected + b"\xa5"
-    print(f"CIR verified: 12 windows, {chunk} samples per chunk")
+        assert cpu.mem_read(dest - 3, 6 * count + 4) == b"\xa5" * 3 + expected + b"\xa5"
+    print(f"CIR verified: {len(cases)} cases, {chunk} samples per chunk")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,10 @@ typedef struct {
     perf_sample_t *obs;
     uint8_t line[CIR_HEADER_BYTES + CIR_MAX_SAMPLES * CIR_SAMPLE_BYTES];
 } capture_t;
+/* Opt in only while the listener owns the radio and the capture header.
+ * The SPI header and accumulator dummy byte fit before the first sample. */
+uint8_t *cir_dma_next;
+bool cir_dma_failed;
 static capture_t captures[2];
 static capture_t *volatile pending;
 static volatile uint32_t cir_session;
@@ -185,7 +189,11 @@ static void read_pending_cir(capture_t *c, uint32_t awake)
             const uint16_t end = MIN(limit, first_path + from_first);
             samples = end - c->first;
             uint32_t started = obs ? perf_now() : 0;
-            if (dwt_readcir_48b(c->line + CIR_HEADER_BYTES, DWT_ACC_IDX_IP_M, c->first, samples) != DWT_SUCCESS)
+            cir_dma_failed = false;
+            cir_dma_next = c->line + CIR_HEADER_BYTES;
+            int result = dwt_readcir_48b(cir_dma_next, DWT_ACC_IDX_IP_M, c->first, samples);
+            cir_dma_next = NULL;
+            if (result != DWT_SUCCESS || cir_dma_failed)
             {
                 samples = 0;
             }

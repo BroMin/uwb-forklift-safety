@@ -1,6 +1,10 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
+
+extern uint8_t *cir_dma_next;
+extern bool cir_dma_failed;
 #include <string.h>
 
 /* The nano library copies a byte at a time. Fixed-size memcpy allows

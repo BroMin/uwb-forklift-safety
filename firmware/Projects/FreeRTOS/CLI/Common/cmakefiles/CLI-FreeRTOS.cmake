@@ -115,7 +115,23 @@ if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
   if(cir_fast STREQUAL prefix)
     message(FATAL_ERROR "Unexpected DW3000 full CIR copy.")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c" "#include \"cir_memory.h\"\n${cir_fast}${diag_fast}")
+  # Preserve SDK addressing, clocks and chunking. Only the listener opts
+  # into a destination with space before the IQ data for the dummy byte.
+  string(REPLACE "ull_readfromdevice(dw, INDIRECT_POINTER_A_ID, 0U, 1U + (6U * samp_to_read), buf_read);"
+    [=[if (mode == DWT_CIR_READ_FULL && p_wr == cir_dma_next)
+        {
+            ull_readfromdevice(dw, INDIRECT_POINTER_A_ID, 0U, 1U + (6U * samp_to_read), p_wr - 1);
+            p_wr += 6U * samp_to_read;
+            cir_dma_next = p_wr;
+            nb_samp_out += samp_to_read;
+            continue;
+        }
+        ull_readfromdevice(dw, INDIRECT_POINTER_A_ID, 0U, 1U + (6U * samp_to_read), buf_read);]=]
+    cir_direct "${cir_fast}")
+  if(cir_direct STREQUAL cir_fast)
+    message(FATAL_ERROR "Unexpected DW3000 CIR read.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c" "#include \"cir_memory.h\"\n${cir_direct}${diag_fast}")
   set_source_files_properties("${dw_source}" PROPERTIES HEADER_FILE_ONLY TRUE)
   target_sources(uwbdriver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dw3000_fast.c")
 endif()
@@ -184,7 +200,25 @@ if(MY_BOARD STREQUAL "DWM3001CDK" AND USE_DRV_DW3000)
   if(spi_clear STREQUAL spi_fast OR spi_copy STREQUAL spi_clear)
     message(FATAL_ERROR "Unexpected QPlatform SPI read.")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c" "#include \"cir_memory.h\"\n${spi_copy}")
+  string(REPLACE "cir_clear(temp_buf, read_length);"
+    [=[cir_clear(temp_buf, read_length);
+    if (cir_dma_next && read_buffer == cir_dma_next - 1 && header_length <= 2)
+    {
+        /* Later chunks temporarily overlap the previous IQ tail. */
+        uint8_t saved[3];
+        uint8_t *dst = read_buffer - header_length;
+        memcpy(saved, dst, header_length + 1U);
+        r = qplatform_uwb_spi_transfer(rxtx_size, temp_tx_buf, rxtx_size, dst);
+        memcpy(dst, saved, header_length + 1U);
+        if (r)
+            cir_dma_failed = true;
+        return r;
+    }]=]
+    spi_direct "${spi_copy}")
+  if(spi_direct STREQUAL spi_copy)
+    message(FATAL_ERROR "Unexpected QPlatform SPI transfer.")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c" "#include \"cir_memory.h\"\n${spi_direct}")
   set_source_files_properties("${spi_source}" TARGET_DIRECTORY qplatform PROPERTIES HEADER_FILE_ONLY TRUE)
   target_sources(qplatform PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/qplatform_fast.c")
 endif()
