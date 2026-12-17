@@ -35,7 +35,8 @@ static uint32_t ticks_us(unsigned us)
 
 /* 41 bytes of metadata and two FCS bytes leave room for 14 xyz triples. */
 static uint8_t blink[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff};
-static void transmit(uint16_t mac, uint32_t target, uint16_t version, uint32_t sync_id, const uint8_t rx[5])
+static void transmit(uint16_t mac, uint32_t target, bool immediate, uint16_t version,
+                     uint32_t sync_id, const uint8_t rx[5])
 {
     perf_sample_t *obs = perf_tag_begin(blink[2]);
     uint16_t hz = board_accel_hz(), lost = board_accel_drops();
@@ -67,9 +68,29 @@ static void transmit(uint16_t mac, uint32_t target, uint16_t version, uint32_t s
     dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
     dwt_writetxdata(len-2, blink, 0);
     dwt_writetxfctrl(len, 0, 0);
-    dwt_setdelayedtrxtime(target);
-    bool ok = (int32_t)(target - uwb_now_hi32()) > 0 &&
-              dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
+    /* A positive delay may wrap to timestamp zero. Only the requested
+     * delay selects immediate TX. Never retry a missed slot as immediate. */
+    bool ok = false;
+    if (immediate)
+    {
+        target = uwb_now_hi32(); /* Timeout origin only. */
+        ok = dwt_starttx(DWT_START_TX_IMMEDIATE) == DWT_SUCCESS;
+    }
+    else
+    {
+        dwt_setdelayedtrxtime(target);
+        if ((int32_t)(target - uwb_now_hi32()) <= 0)
+        {
+            if (obs)
+                obs->r.flags |= PERF_TX_LATE;
+        }
+        else
+        {
+            ok = dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
+            if (!ok && obs)
+                obs->r.flags |= PERF_TX_REJECTED;
+        }
+    }
     while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
     {
         int32_t left = (int32_t)(target - uwb_now_hi32());
@@ -135,7 +156,7 @@ bool simpletx_run_bench(void)
         board_accel_rate(bench_rate);
         bench_target = uwb_now_hi32() + ticks_us(3000);
     }
-    transmit(tag_mac, bench_target, 0, 0, NULL);
+    transmit(tag_mac, bench_target, false, 0, 0, NULL);
     bench_target += ticks_us(bench_interval);
     unsigned lock = qirq_lock();
     if (bench_left && !--bench_left)
@@ -261,7 +282,8 @@ void simpletx_cycle(void)
             board_accel_rate(schedule.hz);
         }
         if (slot.mac == tag_mac)
-            transmit(slot.mac, rx_high + ticks_us(slot.delay_us), schedule.revision, id, ts);
+            transmit(slot.mac, rx_high + ticks_us(slot.delay_us), slot.delay_us == 0,
+                     schedule.revision, id, ts);
         return;
     }
 }

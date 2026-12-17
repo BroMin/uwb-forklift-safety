@@ -23,7 +23,7 @@ static inline bool valid_schedule(const schedule_t *s, unsigned count)
     for (unsigned i = 0; i < count; ++i)
     {
         slot_t slot = s->slots[i];
-        if (slot.mac < 2 || slot.mac == 65535 || slot.delay_us < previous + 2000)
+        if (slot.mac < 2 || slot.mac == 65535 || (i && slot.delay_us < previous + 2000))
             return false;
         for (unsigned j = 0; j < i; ++j)
             if (slot.mac == s->slots[j].mac)
