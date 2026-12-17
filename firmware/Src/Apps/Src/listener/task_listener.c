@@ -394,12 +394,13 @@ static void ReportTask(void *arg)
             report_anchor_accel(NULL, NULL);
         while (tail != ready_head && !reportTask.Exit)
         {
-            const rx_listener_pckt_t *p = &info->rxPcktBuf.buf[tail];
+            rx_listener_pckt_t *p = &info->rxPcktBuf.buf[tail];
             perf_sample_t *obs = perf_rx_get(tail);
             if (obs && obs->r.seq == UINT32_MAX)
                 obs = NULL;
             if (obs && obs->r.task == UINT32_MAX)
                 obs->r.task = perf_now() - obs->r.start;
+            listener_signal(tail, p, obs);
             report_rx(p, obs);
             report_anchor_accel(p, obs);
             report_pending_cir(p, obs);

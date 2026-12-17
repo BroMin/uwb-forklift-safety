@@ -22,6 +22,10 @@
 #include "qirq.h"
 #include "qplatform.h"
 #include "uwb_utils.h"
+#ifdef USB_ENABLE
+#include "deca_rsl.h"
+#include "dw3000/dw3000_deca_regs.h"
+#endif
 
 #define NODE_MALLOC qmalloc
 #define NODE_FREE   qfree
@@ -60,6 +64,62 @@ static int power_centi_dbm(int16_t power)
     return value >= -12000 && value <= 0 ? value : 0;
 }
 
+#ifdef USB_ENABLE
+/* Lifetime follows rxPcktBuf: the ISR owns head until publication and
+ * ReportTask owns tail until both the RX and CIR records are written. */
+typedef struct {
+    uint32_t power, f1, f2, f3;
+    uint16_t count;
+    uint8_t dgc, rssi_code, fp_code;
+} signal_snapshot_t;
+static signal_snapshot_t signals[EVENT_BUF_L_SIZE];
+
+static uint16_t capture_signal(unsigned index, perf_sample_t *obs)
+{
+    dwt_cirdiags_t diag = {0};
+    signal_snapshot_t *s = &signals[index];
+    uint32_t start = obs ? perf_now() : 0;
+    s->count = 0;
+    if (dwt_readdiagnostics_acc(&diag, DWT_ACC_IDX_IP_M) == DWT_SUCCESS && diag.accumCount)
+    {
+        s->power = diag.power;
+        s->f1 = diag.F1;
+        s->f2 = diag.F2;
+        s->f3 = diag.F3;
+        s->count = diag.accumCount;
+        s->dgc = dwt_get_dgcdecision();
+        uint32_t channel = dwt_read_reg(CHAN_CTRL_ID);
+        /* Preserve both SDK 1.1.1 DW3000 expressions, including their
+         * different shift precedence. Do not change calibration here. */
+        s->rssi_code = channel & (CHAN_CTRL_RX_PCODE_BIT_MASK >> CHAN_CTRL_RX_PCODE_BIT_OFFSET);
+        s->fp_code = (channel & CHAN_CTRL_RX_PCODE_BIT_MASK) >> CHAN_CTRL_RX_PCODE_BIT_OFFSET;
+    }
+    if (obs)
+        obs->r.diagnostics = perf_now() - start;
+    return s->count ? diag.FpIndex : UINT16_MAX;
+}
+
+void listener_signal(unsigned index, rx_listener_pckt_t *p, perf_sample_t *obs)
+{
+    const signal_snapshot_t *s = &signals[index];
+    p->rsl100 = p->fsl100 = 0;
+    if (!s->count)
+        return;
+    /* DW3000 Ipatov quantization factor from the SDK. No radio I/O here. */
+    uint32_t started = obs ? perf_now() : 0;
+    p->rsl100 = power_centi_dbm(rsl_calculate_signal_power(
+        (int32_t)s->power, 21, s->count, s->dgc, s->rssi_code, false));
+    if (obs)
+    {
+        obs->r.rsl = perf_now() - started;
+        started = perf_now();
+    }
+    p->fsl100 = power_centi_dbm(rsl_calculate_first_path_power(
+        s->f1, s->f2, s->f3, s->count, s->dgc, s->fp_code, false));
+    if (obs)
+        obs->r.fsl = perf_now() - started;
+}
+#else
 static uint16_t listener_diagnostics(int *rsl100, int *fsl100, perf_sample_t *obs)
 {
     dwt_cirdiags_t diag = {0};
@@ -93,6 +153,8 @@ static uint16_t listener_diagnostics(int *rsl100, int *fsl100, perf_sample_t *ob
         obs->r.fsl = perf_now() - start;
     return diag.FpIndex;
 }
+
+#endif
 
 static void listener_timeout_cb(const dwt_cb_data_t *rxd)
 {
@@ -195,9 +257,10 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
                 obs->r.rx_data = perf_now() - started;
         }
 
-        uint16_t fp_index_q6 = listener_diagnostics(&p->rsl100, &p->fsl100, obs);
-#ifndef USB_ENABLE
-        (void)fp_index_q6;
+#ifdef USB_ENABLE
+        uint16_t fp_index_q6 = capture_signal(head, obs);
+#else
+        listener_diagnostics(&p->rsl100, &p->fsl100, obs);
 #endif
         /* RTOS : listenerTask can be not started yet. */
         if (listener_task_started())
@@ -215,14 +278,8 @@ void rx_listener_cb(const dwt_cb_data_t *rxd)
 
     listener_task_notify();
 
-    /* LSTAT also refreshes these on demand. */
-    if ((pListenerInfo->event_counts_sfd_detect & 31U) == 1U)
-    {
-        started = obs ? perf_now() : 0;
-        dwt_readeventcounters(&pListenerInfo->event_counts);
-        if (obs)
-            obs->r.counters = perf_now() - started;
-    }
+    /* LSTAT reads the hardware counters on demand. Keep error snapshots
+     * in listener_timeout_cb without delaying successful receptions. */
     /* Leave the accumulator intact until ListenerTask reads this Blink. */
     if (!hold_rx)
     {

@@ -13,6 +13,7 @@ typedef struct {
 } listener_stats_t;
 
 listener_stats_t listener_stats(void);
+void listener_signal(unsigned index, rx_listener_pckt_t *p, perf_sample_t *obs);
 void listener_imu_rate(unsigned rate);
 void listener_set_cir(bool enabled);
 bool listener_get_cir(void);
