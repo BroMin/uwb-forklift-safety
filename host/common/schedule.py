@@ -21,12 +21,12 @@ def schedule_command(revision, period_ms, hz, delays):
         if not (isinstance(mac, str) and 1 <= len(mac) <= 5 and mac.isascii() and mac.isdecimal()
                 and 2 <= int(mac) <= 65534 and str(int(mac)) == mac):
             raise ValueError('태그 MAC은 2~65534 사이의 10진 문자열이어야 합니다.')
-        if type(delay) is not int or not 2000 <= delay <= min(65535, period_ms*1000 - 3000):
-            raise ValueError('지연 범위는 2000~65535 µs이며 다음 Sync까지 3000 µs가 필요합니다.')
+        if type(delay) is not int or not 0 <= delay <= min(65535, period_ms*1000 - 3000):
+            raise ValueError('지연 범위는 0~65535 µs이며 다음 Sync까지 3000 µs가 필요합니다.')
     parts = [f'SCHED {revision} {period_ms} {hz}']
-    previous = 0
+    previous = None
     for mac, delay in sorted(delays.items(), key=lambda item: item[1]):
-        if delay - previous < 2000:
+        if previous is not None and delay - previous < 2000:
             raise ValueError('태그 간격은 최소 2000 µs입니다.')
         parts.append(f'{mac}:{delay}')
         previous = delay

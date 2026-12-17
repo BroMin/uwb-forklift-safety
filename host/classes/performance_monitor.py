@@ -28,7 +28,7 @@ HOST = Struct('<Q4s24sid')
 NA = 0xffffffff
 MAGIC = b'\x00PM1'
 FLAGS = dict(cir_request=1, imu_ok=2, i2c_error=4, no_new_data=8, tag=16, imu_overrun=32,
-             usb_timeout=64, rx_error=128, tx_failed=256)
+             usb_timeout=64, rx_error=128, tx_failed=256, tx_late=512, tx_rejected=1024)
 SUMMARY = ['count', 'mean', 'min', 'max', 'std', 'p50', 'p95', 'p99', 'p99.9']
 
 
@@ -262,6 +262,11 @@ class PerformanceMonitor:
             speed = (counts['usb_bytes'] - self.ports.get(role, 0)) / seconds
             self.ports[role] = counts['usb_bytes']
             self.value('usb_Bps', speed, role)
+            if counts['tag']:
+                lines.append(f'{role}  누적 {counts["records"]}  송신 실패 {counts["tx_failed"]}'
+                             f'  시각 경과 {counts["tx_late"]}  예약 거절 {counts["tx_rejected"]}'
+                             f'  계측 누락 {counts["drops"]}  손상 {counts["bad_frames"]}  USB {speed/1000:.1f} KB/s')
+                continue
             details = []
             for key in ('ready_us', 'queued_us', 'done_us', 'cir_us', 'wait_us'):
                 series = window[role, key]
@@ -299,6 +304,9 @@ def export_metrics(path):
         lines.append(f'- {role} 계측 {count.get("records", 0)}건, 장치 누락 {count.get("drops", 0)}건, '
                      f'번호 누락 {count.get("record_gaps", 0)}건, 손상 {count.get("bad_frames", 0)}건, '
                      f'큐 실패 {count.get("queue_fail", 0)}건, USB 완료 미확인 {count.get("usb_timeout", 0)}건')
+        if count.get('tag'):
+            lines.append(f'  - 송신 실패 {count.get("tx_failed", 0)}건 중 '
+                         f'시각 경과 {count.get("tx_late", 0)}건, 예약 거절 {count.get("tx_rejected", 0)}건')
         if count.get('blinks'):
             n = count['blinks']
             lines.append(f'  - Blink 번호 기준 추정 수신율 {100*n/(n+count.get("seq_gaps", 0)):.2f}%')

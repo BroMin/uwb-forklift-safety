@@ -119,6 +119,18 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual((sink.path/'firmware_metrics.bin').read_bytes()[HEADER.size:], record())
             self.assertGreaterEqual((sink.path/'host_metrics.bin').stat().st_size, HOST.size)
 
+    def test_tag_deadline_misses_and_radio_rejections(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            sink = PerformanceMonitor(tmp, {}, {})
+            sink.batch('TAG', encode(record(flags=16 | 256 | 512), record(id=2, flags=16 | 256 | 1024),
+                                     record(id=3, flags=16)))
+            status = sink.tick(emit=False)
+            sink.close()
+            report = (sink.path/'report.md').read_text(encoding='utf8')
+            for field in ('송신 실패 2', '시각 경과 1', '예약 거절 1'):
+                self.assertIn(field, status)
+                self.assertIn(field, report)
+
     def test_statistics_missing_values_drop_counts_and_recovery(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
             sink = PerformanceMonitor(tmp, {}, {})

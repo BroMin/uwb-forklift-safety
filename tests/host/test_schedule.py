@@ -6,6 +6,19 @@ from host.common.schedule import schedule_command
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_direct_first_delay_keeps_only_inter_tag_and_end_guards(self):
+        for delay in (0, 1, 500, 1999, 2000):
+            slots = {'3': delay + 2000, '2': delay}
+            config = parse_run_config(dict(DEFAULT_RUN_CONFIG, tag_delays_us=slots))
+            self.assertEqual(schedule_command(9, 20, 400, config.tag_delays_us),
+                             f'SCHED 9 20 400 2:{delay} 3:{delay+2000}\r'.encode())
+        self.assertEqual(schedule_command(1, 5, 400, {'2': 0, '3': 2000}),
+                         b'SCHED 1 5 400 2:0 3:2000\r')
+        for slots in ({'2': -1}, {'2': False}, {'2': 0, '3': 0}, {'2': 0, '3': 1999},
+                      {'2': 1, '3': 2000}, {'2': 0, '3': 2001}):
+            with self.assertRaises(ValueError):
+                schedule_command(1, 5, 400, slots)
+
     def test_capacity_and_guard(self):
         for n in (1, 2, 5, 10, 25):
             delays = {str(i+2): (i+1)*2000 for i in reversed(range(n))}
@@ -32,7 +45,8 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(commands[-1][0], schedule_command(**controller.schedule))
             channel.send(commands[-1][0])
             self.assertTrue(controller.snapshot()['SCHEDULE']['accepted'])
-            result = controller.set(dict(role='SCHEDULE', period_ms=20, hz=400, delays={'3': 4000, '2': 2000}))
+            result = controller.set(dict(role='SCHEDULE', period_ms=20, hz=400, delays={'3': 4000, '2': 0}))
+            self.assertEqual(result['delays']['2'], 0)
             self.assertTrue(result['accepted'])
             self.assertEqual(result['confirmed'], {})
             controller.observe_schedule(2, result['revision']-1, 400)
