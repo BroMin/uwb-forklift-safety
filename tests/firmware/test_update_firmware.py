@@ -251,6 +251,7 @@ class UpdateFirmwareTests(unittest.TestCase):
         with self.external_tools() as (_, _, _, flash):
             self.assertEqual(self.run_main(("all", "Y")), 0)
         self.assertEqual(flash.call_args.args[1], ["111", "222"])
+        self.assertIn("펌웨어 기록 완료 2/2대 (SN: 111, 222)", self.output)
         self.assert_cleaned()
 
     def test_cancel_never_copies_builds_or_flashes(self):
@@ -665,7 +666,7 @@ class UpdateFirmwareTests(unittest.TestCase):
     def test_flash_failure_stops_remaining_boards_and_reports_completed_serial(self):
         with patch.object(updater, "run_jlink", side_effect=["ok", updater.UpdateError("write failed")]) as jlink, \
              contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(updater.UpdateError, "111"):
+            with self.assertRaisesRegex(updater.UpdateError, "SN=222 기록 실패.*완료 1/3대.*111"):
                 updater.flash_boards("JLinkExe", ["111", "222", "333"], self.root / "new.hex")
         self.assertEqual(jlink.call_count, 2)
 

@@ -682,13 +682,14 @@ def flash_boards(executable, serials, hex_file):
     if any(character in filename for character in ('"', '\n', '\r')):
         raise UpdateError("J-Link 명령에 사용할 수 없는 HEX 경로입니다.")
     completed = []
-    for serial in serials:
-        print(f"\n기록 시작: SN={serial}", flush=True)
+    for index, serial in enumerate(serials, 1):
+        print(f"\n[{index}/{len(serials)}] 기록 시작: SN={serial}", flush=True)
         try:
             run_jlink(executable, [f'loadfile "{filename}"', "r", "g", "exit"], serial=serial)
         except (UpdateError, OSError, subprocess.TimeoutExpired) as error:
             done = ", ".join(completed) or "없음"
-            raise UpdateError(f"SN={serial} 기록 실패. 앞서 완료한 SN: {done}. {error}") from error
+            raise UpdateError(f"SN={serial} 기록 실패. 완료 {len(completed)}/{len(serials)}대 "
+                              f"(SN: {done}). {error}") from error
         completed.append(serial)
         print(f"기록 완료: SN={serial}", flush=True)
 
@@ -733,7 +734,8 @@ def main():
             connected = scan_boards(executable)
             select_boards(connected, selected)
             flash_boards(executable, selected, hex_file)
-        print("완료했습니다. 역할 저장과 재부팅 후 동작 확인은 별도로 진행하세요.")
+        print(f"\n펌웨어 기록 완료 {len(selected)}/{len(selected)}대 (SN: {', '.join(selected)})")
+        print("재부팅 후 각 보드의 모드와 동기 마스터 설정을 확인하세요.")
         return 0
     except KeyboardInterrupt:
         print("\n중단했습니다.", file=sys.stderr)
