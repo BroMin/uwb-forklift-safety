@@ -145,14 +145,22 @@ canvas[tabindex]:active{cursor:grabbing}
 .imu-panel{display:grid;grid-template-rows:auto auto minmax(0,1fr);grid-template-columns:minmax(0,1fr);min-height:0}
 .imu-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0 4px}
 .imu-axis{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px}
-.imu-axis b{color:inherit;font-size:12px}
+.graph-caption .line-palette{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.graph-caption .line-palette button{padding:1px 5px;font-size:11px;cursor:pointer}
+.graph-caption .line-palette label{display:inline-flex;align-items:center;gap:4px;font-size:12px}
+.imu-axis b{position:relative;color:inherit;font-size:12px;text-align:center;min-width:14px;border-bottom:2px solid}
+.imu-axis b:focus-within{outline:1px solid var(--strong);outline-offset:1px}
+.imu-axis input[type=color]{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer}
 .imu-axis output{font-size:clamp(12px,5cqw,17px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
-.imu-x{color:#85B7EB}.imu-y{color:#5DCAA5}.imu-z{color:#EFBD6C}
 .imu-chart{width:100%}
 #cir{grid-template-rows:auto repeat(4,minmax(0,1fr))}
 #imu header,#cir header{flex-wrap:wrap}
-#imu header label,#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:#c9c7bd;cursor:pointer}
-#imu-sync,#cir-sync{margin:0;accent-color:#85b7eb}
+#imu header label,#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--secondary);cursor:pointer}
+.graph-options{display:flex;align-items:center;gap:10px}
+.graph-options input{margin:0;accent-color:var(--accent)}
+@container (max-width:285px){
+  .graph-options{width:100%;justify-content:space-between}
+}
 .cir-panel{display:grid;grid-template-rows:auto minmax(0,1fr);gap:6px}
 .cir-plot{position:relative;min-height:0}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
@@ -300,7 +308,10 @@ b{font-weight:500;color:var(--strong)}
   <section id=imu aria-labelledby=imu-title>
     <header class=graph-caption>
       <h2 id=imu-title>IMU · 최근 GRAPH_WINDOW_JSON초</h2>
-      <label><input id=imu-sync type=checkbox> X축 연동</label>
+      <div class=graph-options>
+        <label title="태그와 모든 앵커의 같은 축에 같은 색을 사용합니다"><input id=imu-color-sync type=checkbox aria-label="IMU 색상 통일"> 색상 통일</label>
+        <label><input id=imu-sync type=checkbox> X축 연동</label>
+      </div>
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=imu
@@ -308,7 +319,10 @@ b{font-weight:500;color:var(--strong)}
   <section id=cir aria-labelledby=cir-title>
     <header class=graph-caption>
       <h2 id=cir-title><span class=graph-tag></span> CIR 크기 · 표본 번호</h2>
+      <div class=graph-options>
+        <label title="모든 앵커의 CIR 선 색상을 통일합니다"><input id=cir-color-sync type=checkbox aria-label="CIR 색상 통일"> 색상 통일</label>
         <label><input id=cir-sync type=checkbox> X축 연동</label>
+      </div>
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
@@ -556,8 +570,61 @@ channels.forEach((input,i)=>{
 const angle=([x,y])=>Math.atan2(y-centroid[1],x-centroid[0]);
 const boundary=anchorPoints.slice().sort((a,b)=>angle(a)-angle(b));
 const comparisonStatus=document.getElementById('comparison-status');
+// 선 색상은 장치와 계열별로 저장한다. TWR은 따로 지정하기 전까지 위치 색상을 따른다.
+function syncLineColor(input,key,fallback){
+  const color=validColor(mapStyle.lines[key])?mapStyle.lines[key]:fallback;
+  if(input.name!==key)input.name=key;
+  if(input.value!==color)input.value=color;
+}
+function linePicker(parent,key,label,fallback,redraw){
+  const input=document.createElement('input');
+  input.type='color';
+  input.title=label+' 선 색상';
+  input.setAttribute('aria-label',input.title);
+  syncLineColor(input,key,fallback);
+  input.oninput=()=>{
+    mapStyle.lines[input.name]=input.value;
+    storeStyle();
+    redraw();
+  };
+  parent.append(input);
+  return input;
+}
+const twrPalette=document.getElementById('twr-palette');
+const redrawTwr=()=>drawTs(firstPositionSeries(positionSeries(sensorFrame)));
+const twrColor=linePicker(twrPalette,'twr','TWR 거리',imuColors[0],redrawTwr);
+const resetTwr=document.createElement('button');
+resetTwr.textContent='위치 색상 사용';
+resetTwr.hidden=true;
+resetTwr.onclick=()=>{
+  delete mapStyle.lines[twrColor.name];
+  storeStyle();
+  redrawTwr();
+};
+twrPalette.append(resetTwr);
+let referenceColor;
+if(trueRange!==null){
+  const label=document.createElement('label');
+  label.textContent='기준선';
+  twrPalette.append(label);
+  referenceColor=linePicker(label,'reference','TWR 기준',chartTheme.reference,redrawTwr);
+}
 const imuSection=document.getElementById('imu');
 const imuSync=document.getElementById('imu-sync');
+const imuColorSync=document.getElementById('imu-color-sync');
+imuColorSync.checked=mapStyle.imuColorSync===true;
+function applyImuColors(panel,mac){
+  panel.mac=mac;
+  const group=imuColorSync.checked?'shared':panel.primary?'tag-'+mac:panel.anchor;
+  panel.colors.forEach((input,i)=>{
+    syncLineColor(input,'imu-'+group+'-'+i,imuColors[i]);
+    panel.outputs[i].parentElement.style.color=input.value;
+  });
+}
+function refreshImuColors(){
+  for(const panel of imuPanels)applyImuColors(panel,sensorFrame.tag_mac??2);
+  drawImuPanels();
+}
 let lastImuView=null;
 const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   const primary=index===0;
@@ -576,6 +643,11 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
   const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
                meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
+  panel.colors=Array.from(figure.querySelectorAll('.imu-axis b'),(axis,i)=>{
+    const name=(primary?'태그':anchor)+' IMU '+axis.textContent+'축';
+    return linePicker(axis,'imu-'+figure.dataset.anchor+'-'+i,name,imuColors[i],refreshImuColors);
+  });
+  applyImuColors(panel,sensorFrame.tag_mac??2);
   panel.view=new CanvasView(canvas,()=>{
     lastImuView=panel.view;
     if(imuSync.checked)drawImuPanels();
@@ -583,8 +655,24 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   },{horizontalOnly:true});
   return panel;
 });
+imuColorSync.onchange=()=>{
+  mapStyle.imuColorSync=imuColorSync.checked;
+  // 처음 통일할 때만 현재 태그의 축 색상을 복사한다. 개별 설정과 공통 설정은 별도로 보관한다.
+  if(imuColorSync.checked)imuPanels[0].colors.forEach((input,i)=>{
+    const key='imu-shared-'+i;
+    if(!validColor(mapStyle.lines[key]))mapStyle.lines[key]=input.value;
+  });
+  storeStyle();
+  refreshImuColors();
+};
 const cirSection=document.getElementById('cir');
 const cirSync=document.getElementById('cir-sync');
+const cirColorSync=document.getElementById('cir-color-sync');
+cirColorSync.checked=mapStyle.cirColorSync===true;
+function refreshCirColors(){
+  for(const {name,color} of cirPanels)syncLineColor(color,cirColorSync.checked?'cir-shared':'cir-'+name,imuColors[0]);
+  drawCir(sensorFrame.server_time);
+}
 const CIR_MAX_SAMPLES=1016;
 let lastCirView=null;
 const cirPanels=sensorAnchors.map(name=>{
@@ -594,14 +682,23 @@ const cirPanels=sensorAnchors.map(name=>{
     '<span class="cir-power">RSL — · FSL —</span></figcaption>'+
     '<div class="cir-plot"><canvas width="380" height="150" role="img" aria-label="'+name+' CIR 그래프"></canvas></div>';
   cirSection.append(panel);
+  const title=panel.querySelector('h3');
+  title.className='line-palette';
+  const color=linePicker(title,cirColorSync.checked?'cir-shared':'cir-'+name,name+' CIR',imuColors[0],refreshCirColors);
   const canvas=panel.querySelector('canvas');
   const view=new CanvasView(canvas,()=>{
     lastCirView=view;
     drawCir(sensorFrame.server_time);
   },{horizontalOnly:true});
-  return {name,canvas,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
+  return {name,canvas,color,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
           row:null,values:null,peak:0,view};
 });
+cirColorSync.onchange=()=>{
+  mapStyle.cirColorSync=cirColorSync.checked;
+  if(cirColorSync.checked && !validColor(mapStyle.lines['cir-shared']))mapStyle.lines['cir-shared']=cirPanels[0].color.value;
+  storeStyle();
+  refreshCirColors();
+};
 function linkXAxis(panels,lastView,linked){
   const shared=(lastView??panels[0].view).transform;
   for(const {view} of panels)view.transform=linked?shared:{...view.transform};
@@ -740,7 +837,10 @@ function mapOffscreen(x,y){
 function drawTs(series){
   tc.clearRect(0,0,ts.width,ts.height);
   twrSeries.textContent=series?.label??'';
-  if(!series)return;
+  twrColor.disabled=!series;
+  if(!series){resetTwr.hidden=true;return;}
+  syncLineColor(twrColor,'twr-'+series.mac+'-'+Number(series.comparison),series.color);
+  resetTwr.hidden=!validColor(mapStyle.lines[twrColor.name]);
   const rec=series.twr, end=sensorFrame.server_time;
   const so=rec.map(p=>p[1]).sort((a,b)=>a-b);
   let lo=so[Math.floor(so.length*0.02)]??0,hi=so[Math.floor(so.length*0.98)]??1;
@@ -751,15 +851,15 @@ function drawTs(series){
   drawTimeGrid(tc,plot,y=>y.toFixed(2)+'m');
   clipPlot(tc,plot);
   if(trueRange!==null){
-    tc.strokeStyle='#E24B4A';tc.setLineDash([4,4]);
+    tc.strokeStyle=referenceColor.value;tc.setLineDash([4,4]);
     tc.beginPath();tc.moveTo(plot.left,Y(trueRange));tc.lineTo(plot.right,Y(trueRange));tc.stroke();
     tc.setLineDash([]);
   }
-  tc.strokeStyle=series.color;tc.lineWidth=1.5;tc.beginPath();
+  tc.strokeStyle=twrColor.value;tc.lineWidth=1.5;tc.beginPath();
   rec.forEach(([stamp,d],i)=>i?tc.lineTo(X(stamp-end),Y(d)):tc.moveTo(X(stamp-end),Y(d)));
   tc.stroke();
   if(rec.length===1){
-    tc.fillStyle=series.color;
+    tc.fillStyle=twrColor.value;
     tc.beginPath();tc.arc(X(rec[0][0]-end),Y(rec[0][1]),2.4,0,2*Math.PI);tc.fill();
   }
   tc.restore();
@@ -892,7 +992,7 @@ function drawCir(clock){
   const sharedMin=sharedRelative?Math.min(...sharedStarts):0;
   const sharedMax=sharedRelative?Math.max(...received.map((panel,i)=>sharedStarts[i]+panel.values.length-1)):CIR_MAX_SAMPLES-1;
   const dbm=value=>Number.isFinite(value) && value<0?value.toFixed(2)+' dBm':'—';
-  for(const {name,canvas,meta,power,row,values,view} of cirPanels){
+  for(const {name,canvas,color,meta,power,row,values,view} of cirPanels){
     const ctx=canvas.getContext('2d');
     const cropped=Number.isInteger(row?.fp_index_q6);
     const relative=cirSync.checked?sharedRelative:cropped;
@@ -915,7 +1015,7 @@ function drawCir(clock){
     power.textContent='RSL '+dbm(rsl)+' · FSL '+dbm(fsl)+seq;
     if(off || !values)continue;
     clipPlot(ctx,plot);
-    ctx.strokeStyle='#85B7EB';
+    ctx.strokeStyle=color.value;
     ctx.lineWidth=1.4;
     ctx.beginPath();
     values.forEach((amplitude,index)=>{
@@ -932,6 +1032,8 @@ function drawImuPanels(){
 }
 function drawImu(panel,frame){
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
+  const mac=frame.tag_mac??2;
+  if(primary && panel.mac!==mac)applyImuColors(panel,mac);
   const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
   const samples=series?.samples??[], latest=samples.at(-1);
   const end=frame.server_time;
@@ -950,9 +1052,9 @@ function drawImu(panel,frame){
   ctx.clearRect(0,0,canvas.width,canvas.height);
   drawTimeGrid(ctx,plot,y=>Math.round(y).toLocaleString());
   clipPlot(ctx,plot);
-  imuColors.forEach((color,axis)=>{
-    ctx.strokeStyle=color;
-    ctx.fillStyle=color;
+  panel.colors.forEach((input,axis)=>{
+    ctx.strokeStyle=input.value;
+    ctx.fillStyle=input.value;
     ctx.lineWidth=1.5;
     ctx.beginPath();
     let previous=null;
