@@ -50,7 +50,7 @@ class SystemStatusTests(unittest.TestCase):
             self.assertIsNone(monitor.snapshot()['process_cpu_pct'])
 
     def test_live_endpoint_independent_of_performance_and_absent_on_replay(self):
-        config = SimpleNamespace(anchor_positions_m={'RX1': [0, 0]}, master='RX1', analyze_performance=False)
+        config = SimpleNamespace(anchor_positions_m={'RX1': [0, 0]}, master='RX1', host_performance_monitor=False)
         for live in (True, False):
             viewer = WebViewer(config, port=0, live=live)
             viewer.start()

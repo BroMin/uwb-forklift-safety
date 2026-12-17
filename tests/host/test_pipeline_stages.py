@@ -23,10 +23,10 @@ class PipelineStageTests(unittest.TestCase):
             load_stage({'positioning': 'host.stages.defaults:ReportLatency'}, 'positioning')
         with self.assertRaisesRegex(ValueError, '알 수 없는 실행 단계'):
             load_stages({'pos': 'host.stages.defaults:LinearPositioner'})
-        self.assertNotIn('performance', load_stages(config.stages, analyze_performance=False))
+        self.assertNotIn('performance', load_stages(config.stages, host_performance_monitor=False))
 
     def test_startup_uses_discovered_devices_and_calls_stages_in_order(self):
-        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), analyze_performance=False)
+        config = replace(parse_run_config(DEFAULT_RUN_CONFIG), host_performance_monitor=False)
         devices = Devices({'RX1': 'COM1'}, {}, None)
         args = SimpleNamespace(mode=None, k=None, delta=None)
         order = []

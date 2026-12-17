@@ -19,6 +19,7 @@ from host.classes import realtime_session as runtime
 from host.classes.performance_monitor import (
     FIELDS, HEADER, HOST, MAGIC, NA, SAMPLE, MonitorCommand, PerformanceMonitor, decode_batch, export_metrics,
 )
+from host.common.binlog import MAGIC as BINLOG_MAGIC, SIZE, read_header, write_header
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.sensors import SensorLog, serial_report_lines
 
@@ -62,16 +63,31 @@ class Port:
 
 
 class PerformanceTests(unittest.TestCase):
-    def test_config_separate_from_existing_web_performance(self):
+    def test_monitor_flags_and_legacy_binlog(self):
         old = DEFAULT_RUN_CONFIG.copy()
-        del old['performance_monitor']
-        self.assertFalse(parse_run_config(old).performance_monitor)
-        active = parse_run_config(dict(old, performance_monitor=True, analyze_performance=False, save_logs=False))
-        self.assertTrue(active.performance_monitor)
-        self.assertFalse(active.analyze_performance)
-        for invalid in (1, 'false', None):
-            with self.assertRaises(ValueError):
-                parse_run_config(dict(old, performance_monitor=invalid))
+        del old['host_performance_monitor'], old['uwb_performance_monitor']
+        self.assertEqual(parse_run_config(old), parse_run_config(DEFAULT_RUN_CONFIG))
+        old.update(analyze_performance=False, performance_monitor=True)
+        raw = json.dumps(old).encode()
+        cfg = read_header(io.BytesIO(BINLOG_MAGIC + SIZE.pack(len(raw)) + raw))
+        self.assertFalse(cfg.host_performance_monitor)
+        self.assertTrue(cfg.uwb_performance_monitor)
+        stream = io.BytesIO()
+        write_header(stream, cfg)
+        self.assertIn(b'"host_performance_monitor": false', stream.getvalue())
+        self.assertIn(b'"uwb_performance_monitor": true', stream.getvalue())
+        self.assertNotIn(b'"analyze_performance"', stream.getvalue())
+        self.assertNotIn(b'"performance_monitor"', stream.getvalue())
+        for host in (False, True):
+            for uwb in (False, True):
+                config = dict(old, host_performance_monitor=host, uwb_performance_monitor=uwb, save_logs=False)
+                current = parse_run_config(config)
+                self.assertIs(current.host_performance_monitor, host)
+                self.assertIs(current.uwb_performance_monitor, uwb)
+        for key in ('host_performance_monitor', 'uwb_performance_monitor', 'analyze_performance', 'performance_monitor'):
+            for invalid in (1, 'false', None):
+                with self.assertRaises(ValueError):
+                    parse_run_config({**old, key: invalid})
 
     def test_crc_escape_length_and_mixed_fragmented_input(self):
         packet = encode(record(), record(seq=125), record(seq=255))
@@ -159,8 +175,8 @@ class PerformanceTests(unittest.TestCase):
             self.assertIn('3바이트', (sink.path/'report.md').read_text(encoding='utf8'))
 
     def test_realtime_session_monitor_with_web_and_logging_disabled(self):
-        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, performance_monitor=True,
-                      analyze_performance=False)
+        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, uwb_performance_monitor=True,
+                      host_performance_monitor=False)
         tracker = Mock(master='RX1', roles=('RX1',), slaves=(), tag_k=cfg.tag_k_m, delta=cfg.ant_delay_m)
         tracker.drain.return_value = []
         args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)

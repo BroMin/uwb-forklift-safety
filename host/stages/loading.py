@@ -38,8 +38,8 @@ def load_stage(settings: dict[str, str], name: str):
         raise ValueError(f'stages.{name} 모듈을 불러올 수 없습니다 ({reference}): {error}') from error
 
 
-def load_stages(settings: dict[str, str], *, analyze_performance: bool = True) -> dict:
+def load_stages(settings: dict[str, str], *, host_performance_monitor: bool = True) -> dict:
     """구성된 모든 단계를 장치 연결 전에 검증해서 불러온다."""
     if unknown := settings.keys() - STAGES.keys():
         raise ValueError(f'알 수 없는 실행 단계: {", ".join(sorted(unknown))}')
-    return {name: load_stage(settings, name) for name in STAGES if analyze_performance or name != 'performance'}
+    return {name: load_stage(settings, name) for name in STAGES if host_performance_monitor or name != 'performance'}

@@ -274,7 +274,8 @@ class WebViewer:
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
-                    'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
+                    'PERFORMANCE_ENABLED_JSON': getattr(config, 'host_performance_monitor', True),
+                    'MODULE_MONITOR_JSON': getattr(config, 'uwb_performance_monitor', False)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
         controls = Path(__file__).with_name('viewer_controls.js').read_text(encoding='utf-8')
         metrics = Path(__file__).with_name('viewer_metrics.js').read_text(encoding='utf-8')

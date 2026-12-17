@@ -27,7 +27,7 @@ def measured(performance, stage: str, operation, *args):
 def start_realtime(args, config: RunConfig, started_ns: int):
     """run.config로 시작 단계를 구성하고 모드와 앵커 배치를 확인한 뒤 수신을 시작한다."""
     #[1]: 연결 전에 모든 교체 모듈의 계약을 확인
-    stages = load_stages(config.stages, analyze_performance=config.analyze_performance)
+    stages = load_stages(config.stages, host_performance_monitor=config.host_performance_monitor)
     performance = stages.get('performance')
     if performance is not None:
         performance.checkpoint('program_start', started_ns)

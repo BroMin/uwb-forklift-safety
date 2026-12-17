@@ -366,7 +366,8 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 ```json
 {
     "save_logs": true,
-    "performance_monitor": false,
+    "host_performance_monitor": true,
+    "uwb_performance_monitor": false,
     "sync_period_ms": 20,
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
@@ -411,7 +412,9 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 - `sync_period_ms`는 1~1000 ms, 설정 지연은 0~65535 µs다. 태그 간격과 마지막 지연부터 다음 Sync까지의 여유는 각각 최소 100 µs다. 주기 1 ms에서는 지연을 0~900 µs로 설정한다. 짧은 주기나 간격에서는 송신 준비, 전파 전송, 수신 재개에 필요한 시간이 부족해 Sync나 Blink가 누락되거나 충돌할 수 있다. 지연 0은 준비 시간에 따라 실제 송신 간격이 달라진다.
 - 새 시간표 범위를 사용하려면 마스터와 시간표를 받는 모든 태그의 펌웨어를 함께 갱신한다. 구버전 태그는 지원 범위를 벗어난 시간표 전체를 무시한다. 태그 J20을 연결하고 계측을 켜면 터미널과 종료 보고서에 시각 경과와 예약 거절이 각각 표시된다.
 - `imu_sample_rate_hz`는 0(끔), 10, 25, 50, 100, 200, 400 중 선택한다. Standard PHR의 127바이트 안에서 Sync는 최대 25개 항목, Blink는 최대 14개 표본을 담는다. 한 표본의 여유를 두고 주기당 13개 이하로 설정한다. Extended PHR은 향후 검토 옵션이다.
-- `performance_monitor`는 기본 꺼짐이다. 켜면 J20으로 연결된 앵커와 선택적 태그에 `PERF 1`을 전송한다. `analyze_performance`와 `save_logs`는 독립 설정이다. 종료 시 `PERF 0`을 보낸다.
+- `host_performance_monitor`는 기본 켜짐이다. 호스트의 단계별 연산 시간과 J20 통신 통계를 집계한다.
+- 이전 설정과 BINLOG의 `analyze_performance`, `performance_monitor`도 각각 호스트와 UWB 계측 설정으로 읽는다. 같은 항목의 새 이름이 있으면 새 값을 우선한다.
+- `uwb_performance_monitor`는 기본 꺼짐이다. 켜면 J20으로 연결된 앵커와 선택적 태그에 `PERF 1`을 전송한다. `host_performance_monitor`와 `save_logs`는 독립 설정이다. 종료 시 `PERF 0`을 보낸다.
 - 계측 중 1초마다 콘솔에 통계를 출력한다. `data/performance/<실행시각>/`에 설정, 장치 응답, 원본 바이너리 2개를 기록하고 정상 종료 시 CSV와 `report.md`를 생성한다. 앵커의 `queued_us`는 DW 드라이버 ISR 진입부터 해당 Blink의 마지막 보고를 USB 큐에 넣기까지의 시간이다. 안테나 수신 시작이나 Pi 도착 시각과 구분한다.
 - J20의 실시간 데이터는 UW1과 PM2로 전송한다. 상태 조회와 설정 응답은 텍스트다. 기존 로그의 TXTS, LSTN, Base64 CIR은 계속 읽을 수 있다.
 
@@ -449,8 +452,8 @@ python -m host.analysis.performance data/performance/기준폴더 data/performan
 **성능 지표** 맨 위의 **측위 요약**은 좌표 수, 최근 위치, 거리, 산포와 수신 신호 세기를 표시한다.
 RSL 평균과 FSL 평균은 선택한 태그에 대해 RX1~RX4가 마지막으로 보고한 유효한 dBm 값의 산술평균이다.
 각 항목에 사용한 앵커 수를 함께 표시한다. CIR 수집을 꺼도 Blink의 수신 전력 보고를 사용한다.
-`analyze_performance`를 켜면 첫 수신·측정·좌표 지연과
-단계별 최소·평균·최대·건수를 볼 수 있다. **시작**, **런타임**, **통신**은 각각 펼친다.
+`host_performance_monitor`를 켜면 첫 수신·측정·좌표 지연과
+호스트의 **시작**과 **런타임**에서 단계별 최소·평균·최대·건수를 볼 수 있다.
 런타임의 마지막 표는 같은 Blink의 첫 호스트 보고부터 기본 좌표 계산까지의 지연을 집계한다.
 종료 시에는 터미널에도 성능 요약이 나온다.
 `save_logs`도 켜면 `counters` 레코드에 누적 결과를 저장한다. `program_start`는 `main()` 진입
