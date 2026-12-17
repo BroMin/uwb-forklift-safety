@@ -61,6 +61,29 @@ def unique_json_keys(pairs: list[tuple[str, object]]):
     return result
 
 
+def tag_display_names(group: str, path: Path = SERIAL_MAP) -> dict[int, str]:
+    """지정한 장치 그룹에서 Blink MAC이 유일한 태그의 등록 ID를 읽는다."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
+    except (OSError, ValueError):
+        return {}
+    modules = data.get(group) if isinstance(data, dict) else None
+    if not isinstance(modules, dict):
+        return {}
+    names = defaultdict(list)
+    for role, entry in modules.items():
+        if not isinstance(entry, dict) or not role.strip():
+            continue
+        if not role.upper().startswith("TAG") and entry.get("MODE") != "SIMPLETX":
+            continue
+        mac = entry.get("MAC", 2 if role == "TAG" else None)
+        if isinstance(mac, str) and re.fullmatch(r"[0-9]{1,5}", mac):
+            mac = int(mac)
+        if type(mac) is int and 2 <= mac <= 65534:
+            names[mac].append(role)
+    return {mac: roles[0] for mac, roles in names.items() if len(roles) == 1}
+
+
 def load_serial_map(path: Path, warnings: list[str]):
     """
     일련번호표에서 그룹·역할별 J9/J20 번호와 등록 MODE를 읽음

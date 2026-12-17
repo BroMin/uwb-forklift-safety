@@ -1,6 +1,8 @@
 """장비 없이 서로 다른 태그 시계, 같은 Blink 번호와 손실을 재현한다."""
 
 from binascii import crc_hqx
+import json
+from pathlib import Path
 from contextlib import closing
 from unittest.mock import Mock, patch
 from struct import pack
@@ -18,6 +20,7 @@ from host.common.sensors import SensorLog
 from host.classes.tracker import Tracker
 from host.classes.web_viewer import WebViewer, sensor_record
 from host.common import telemetry as wire
+from host.common.serial import tag_display_names
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.constants import U, CNT_M, WRAP
 from host.common.positioning import make_xy_solver
@@ -241,6 +244,17 @@ class MultiTagTests(unittest.TestCase):
         row = viewer.snapshot(query={'tag': ['300']})['cir']['RX3']
         self.assertEqual(sensor_record(dict(kind='cir', anchor='RX3', samples=2, **row))[2], row)
         self.assertEqual(log.status()[2]['RX3'], (125, row['iq48_base64']))
+
+    def test_registered_tag_ids_follow_group_and_unique_mac(self):
+        with TemporaryDirectory() as path:
+            table = Path(path, 'modules.json')
+            table.write_text(json.dumps({'PI4': {'TAG': {}, 'TAG 2': {'MAC': '3'}, 'RX1': {'MAC': 4},
+                                                  'TAG 3': {'MAC': 5}, 'TAG 4': {'MAC': 5}},
+                                         'PI5': {'Cart': {'MODE': 'SIMPLETX', 'MAC': 2}}}))
+            self.assertEqual(tag_display_names('PI4', table), {2: 'TAG', 3: 'TAG 2'})
+            self.assertEqual(tag_display_names('PI5', table), {2: 'Cart'})
+        with patch('host.classes.web_viewer.tag_display_names', return_value={2: '</script>TAG 1'}):
+            self.assertIn(br'\u003c/script>TAG 1', WebViewer(CONFIG).page({}))
 
     def test_live_and_recorded_sensor_isolation(self):
         with TemporaryDirectory() as path:

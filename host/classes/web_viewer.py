@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 from .communication import communication_record
 from .system_status import SystemStatus
 from ..common.constants import ANCHOR_ROLES
+from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 
 
@@ -433,9 +434,11 @@ class WebViewer:
         playback = self.selected_recording(query, refresh=True)
         duration = playback.duration if playback is not None else (None if self.live else 0)
         config = getattr(playback, 'config', None) or self.config
+        names = tag_display_names(getattr(config, 'device_group', ''))
         return (self._html.replace('ANCHORS_JSON', json.dumps(config.anchor_positions_m, allow_nan=False))
                 .replace('MASTER_JSON', json.dumps(config.master))
-                .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False)).encode('utf-8'))
+                .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False))
+                .replace('TAG_NAMES_JSON', json.dumps(names).replace('<', '\\u003c')).encode('utf-8'))
 
     def snapshot(self, seconds=0, *, query=None):
         """query (dict)의 기록에서 seconds (float)초의 상태를 반환한다. 실시간 화면은 최신 표본을 쓴다."""
