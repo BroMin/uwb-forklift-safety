@@ -467,6 +467,8 @@ class WebViewer:
             options['next_update'] = True
         if 'tag' in query:
             options['tag_mac'] = int(query['tag'][0])
+        if query.get('all') == ['1']:
+            options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
@@ -495,20 +497,40 @@ class WebViewer:
                     tag = TagHistory(self._trail)
                 # 같은 시각의 좌표와 예측별 제외 건을 구분하도록 유효한 좌표 수를 각각 추적한다.
                 compare = 'include_comparison' in options
-                scope = f'{self._history_id}:{mac}:{limit}:{int(compare)}'
+                others = sorted(k for k in self._tags if k != mac) if query.get('all') == ['1'] else []
+                scope = f'{self._history_id}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
                 history = query.get('history', [''])[0]
-                added = extra = None
+                tracks = [tag] + [self._tags[k] for k in others]
+                counts = [n for h in tracks for n in (h._rows, h._comparison_rows)]
+                delta = [None] * len(counts)
                 if self.live:
-                    state['history'] = f'{scope}:{tag._rows}:{tag._comparison_rows}'
+                    state['history'] = scope + '/' + ','.join(map(str, counts))
                     if history:
-                        key, *counts = history.rsplit(':', 2)
-                        if key == scope and len(counts) == 2 and all(v.isdecimal() and len(v) <= 18 for v in counts):
-                            added = tag._rows - int(counts[0])
-                            extra = tag._comparison_rows - int(counts[1])
-                            if not (0 <= added <= len(tag._points) and
-                                    (not compare or 0 <= extra <= len(tag._comparison))):
-                                added = extra = None
-                        state['points_delta'] = added is not None
+                        key, _, suffix = history.partition('/')
+                        previous = suffix.split(',')
+                        if (key == scope and len(previous) == len(counts)
+                                and all(v.isdecimal() and len(v) <= 18 for v in previous)):
+                            diff = [n - int(old) for n, old in zip(counts, previous)]
+                            if all(0 <= diff[2*i] <= len(h._points) and
+                                   (not compare or 0 <= diff[2*i+1] <= len(h._comparison))
+                                   for i, h in enumerate(tracks)):
+                                delta = diff
+                        state['points_delta'] = delta[0] is not None
+                added, extra = delta[:2]
+
+                # 다른 태그는 지도 좌표만 보낸다. 상세 센서와 TWR은 선택한 태그에 한정한다.
+                if others:
+                    def trail(rows, count):
+                        n = limit if count is None else min(count, limit)
+                        return list(islice(reversed(rows), n))[::-1]
+
+                    state['other_trails'] = {}
+                    for i, k in enumerate(others, 1):
+                        h = tracks[i]
+                        row = dict(pts=trail(h._points, delta[2*i]))
+                        if compare:
+                            row['comparison'] = trail(h._comparison, delta[2*i+1])
+                        state['other_trails'][k] = row
 
                 def series(rows, count):
                     if count is None:

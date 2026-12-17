@@ -256,6 +256,42 @@ class MultiTagTests(unittest.TestCase):
         with patch('host.classes.web_viewer.tag_display_names', return_value={2: '</script>TAG 1'}):
             self.assertIn(br'\u003c/script>TAG 1', WebViewer(CONFIG).page({}))
 
+    def test_all_tag_trails_delta_and_series_selection(self):
+        viewer = WebViewer(CONFIG)
+        query = {'all': ['1'], 'compare': ['1'], 'tag': ['2']}
+        for mac in (2, 3, 4):
+            viewer.publish_fix(10, mac, 1, 2, [], tag_mac=mac, comparison=(-mac, 1, 2))
+        first = viewer.snapshot(query=query)
+        self.assertEqual(set(first['other_trails']), {3, 4})
+        self.assertEqual(first['other_trails'][3]['comparison'][0][1], -3)
+        query['history'] = [first['history']]
+        viewer.publish_fix(10, 6, 2, 4, [], tag_mac=4)
+        update = viewer.snapshot(query=query)
+        self.assertTrue(update['points_delta'])
+        self.assertEqual(update['pts'], [])
+        self.assertEqual(update['other_trails'][3], {'pts': [], 'comparison': []})
+        self.assertEqual(update['other_trails'][4]['pts'], [(10, 6, 2, 4, 0)])
+        single = viewer.snapshot(query=dict(query, all=['0']))
+        self.assertNotIn('other_trails', single)
+        self.assertFalse(single['points_delta'])
+        viewer.publish_fix(11, 1, 1, 1, [], tag_mac=5)
+        self.assertFalse(viewer.snapshot(query=query)['points_delta'])
+        self.assertNotIn('comparison', viewer.snapshot(query={'all': ['1']})['other_trails'][3])
+
+    def test_replay_trails_stop_at_playhead(self):
+        with TemporaryDirectory() as path:
+            with closing(Logger(path, CONFIG)) as log:
+                for wall in (10, 11, 12):
+                    for mac in (2, 3):
+                        log.record_fix(wall, wall, wall, mac, 1, [1, 2, 3], [-70]*4, 0, 0, tag_mac=mac,
+                                       comparison=(-wall, mac, 1))
+            playback = LogPlayback(log.path)
+            state = WebViewer(CONFIG, playback=playback).snapshot(1, query={'all': ['1'], 'compare': ['1']})
+            other = state['other_trails'][3]
+            self.assertEqual([p[1] for p in other['pts']], [10, 11])
+            self.assertEqual([p[1] for p in other['comparison']], [-10, -11])
+            self.assertNotIn('other_trails', playback.snapshot(1))
+
     def test_live_and_recorded_sensor_isolation(self):
         with TemporaryDirectory() as path:
             viewer = WebViewer(CONFIG)

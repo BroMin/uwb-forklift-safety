@@ -259,16 +259,23 @@ class LogPlayback:
             return None
         return None
 
-    def snapshot(self, seconds, *, tag_mac=TAG_MAC, **options):
+    def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, **options):
         """선택한 MAC의 상세 데이터와 같은 시각에 관측한 다른 태그들의 위치를 반환한다."""
         tag = self.tags.get(tag_mac, self)
         state = tag._snapshot(seconds, **options)
         wall = state['server_time']
         latest = {}
+        limit = options.get('point_limit') or self.point_limit
         for mac, item in self.tags.items():
             end = bisect_right(item.points, wall, key=itemgetter(0))
             if end:
                 latest[mac] = item.points[end-1]
+            if all_tags and item is not tag:
+                row = dict(pts=item.points[max(0, end-limit):end])
+                if options.get('include_comparison'):
+                    n = bisect_right(item.comparison, wall, key=itemgetter(0))
+                    row['comparison'] = item.comparison[max(0, n-limit):n]
+                state.setdefault('other_trails', {})[mac] = row
         state.update(tags=sorted(self.tags), tag_mac=tag_mac if tag_mac in self.tags else TAG_MAC, latest_tags=latest)
         return state
 
@@ -363,7 +370,7 @@ class LogPlayback:
         if next_update:
             events = [*(tag.points for tag in self.tags.values()), self.views, *self.cir.values(), *self.signal.values()]
             if include_comparison:
-                events.append(self.comparison)
+                events.extend(tag.comparison for tag in self.tags.values())
             times = [self.bad_times, self.comparison_bad_times] if include_comparison else [self.bad_times]
             imu_series = self.imu.values() if include_anchor_imu else (samples,)
             if include_local_imu:
