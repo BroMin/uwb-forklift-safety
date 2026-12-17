@@ -4,6 +4,11 @@
 <meta charset=utf-8>
 <meta name=viewport content="width=device-width, initial-scale=1">
 <title>UWB 측위</title>
+<script>
+try{
+  if(localStorage.getItem('uwb.theme.v1')==='white')document.documentElement.dataset.theme='white';
+}catch{}
+</script>
 <style>
 :root{
   color-scheme:dark;
@@ -14,6 +19,16 @@
   --button:#38382e;--swatch:#686859;--warn:#f0997b;
   --message:#efbd6c;--shadow:#0009;--checker-a:#383832;
   --checker-b:#858579;
+}
+:root[data-theme=white]{
+  color-scheme:light;
+  --page:#f5f7fa;--panel:#ffffff;--text:#19283a;
+  --strong:#0e1c30;--muted:#556579;--secondary:#35475b;
+  --border:#d5dee7;--outline:#aebdcb;--handle:#8b9cb0;
+  --accent:#155fa8;--selected:#eaf1f8;--control:#ffffff;
+  --button:#ffffff;--swatch:#9daec2;--warn:#ad3c1c;
+  --message:#925207;--shadow:#162d4e26;--checker-a:#c5cfdb;
+  --checker-b:#fff;
 }
 body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-serif}
 #column-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:10px 14px 0}
@@ -242,6 +257,7 @@ b{font-weight:500;color:var(--strong)}
     <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
   </div>
   <div id=graph-actions>
+      <label>테마 <select id=viewer-theme><option value=dark>다크</option><option value=white>화이트</option></select></label>
       <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
         <select id=refresh-hz>
           <option value=1>1 Hz</option><option value=5>5 Hz</option>
@@ -454,6 +470,8 @@ const areaSwatch=document.getElementById('area-swatch');
 const areaEditor=document.getElementById('area-editor');
 const channels=Array.from(areaEditor.querySelectorAll('input[type=number]'));
 const pointColors=['predicted-color','unpredicted-color'].map(id=>document.getElementById(id));
+const themeSelect=document.getElementById('viewer-theme');
+themeSelect.value=document.documentElement.dataset.theme==='white'?'white':'dark';
 const graphThemes={
   dark:{
     key:'uwb.map-style.v1',
@@ -461,6 +479,12 @@ const graphThemes={
              ['#63d9ee','#ff906a'],['#c2df7d','#e794ec']],
     grid:'#35352c',ticks:'#aba89d',origin:'#6b6b5e',anchor:'#ef9f27',reference:'#e24b4a',marker:'#cf9bef'
   },
+  white:{
+    key:'uwb.map-style.white.v1',
+    palette:[['#1266ba','#af5600'],['#007c65','#c22965'],['#7641b5','#786300'],
+             ['#00758d','#b73024'],['#477600','#9f308c']],
+    grid:'#dfe6ef',ticks:'#516276',origin:'#8394aa',anchor:'#ba6200',reference:'#c52737',marker:'#793bb3'
+  }
 };
 const validColor=value=>typeof value==='string' && /^#[0-9a-f]{6}$/i.test(value);
 function readSettings(key){
@@ -470,6 +494,7 @@ function readSettings(key){
   }catch{}
   return {};
 }
+// 기존 색상 키는 다크 테마에 유지한다. 저장이 제한돼도 현재 탭에서는 두 테마의 설정을 보존한다.
 for(const theme of Object.values(graphThemes)){
   const style=theme.style=readSettings(theme.key);
   if(!style.lines || typeof style.lines!=='object' || Array.isArray(style.lines))style.lines={};
@@ -481,7 +506,8 @@ showIds.checked=(visibility.ids??graphThemes.dark.style.ids)!==false;
 showArea.checked=(visibility.area??graphThemes.dark.style.area)!==false;
 let chartTheme,mapKey,mapStyle,imuColors;
 function loadTheme(){
-  chartTheme=graphThemes.dark;
+  document.documentElement.dataset.theme=themeSelect.value;
+  chartTheme=graphThemes[themeSelect.value];
   mapKey=chartTheme.key;
   mapStyle=chartTheme.style;
   const [first,second]=chartTheme.palette;
@@ -698,6 +724,17 @@ cirColorSync.onchange=()=>{
   if(cirColorSync.checked && !validColor(mapStyle.lines['cir-shared']))mapStyle.lines['cir-shared']=cirPanels[0].color.value;
   storeStyle();
   refreshCirColors();
+};
+themeSelect.onchange=()=>{
+  try{localStorage.setItem('uwb.theme.v1',themeSelect.value);}catch{}
+  loadTheme();
+  syncTagColors();
+  if(referenceColor)syncLineColor(referenceColor,'reference',chartTheme.reference);
+  imuColorSync.checked=mapStyle.imuColorSync===true;
+  cirColorSync.checked=mapStyle.cirColorSync===true;
+  refreshImuColors();
+  refreshCirColors();
+  drawPositions();
 };
 function linkXAxis(panels,lastView,linked){
   const shared=(lastView??panels[0].view).transform;
