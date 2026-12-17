@@ -42,6 +42,7 @@
 /firmware/update_firmware.json
 
 !host/*.py
+!host/finish.bat
 !host/analysis/*.py
 !host/classes/*.py
 !host/classes/viewer.html
