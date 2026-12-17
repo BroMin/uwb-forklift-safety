@@ -27,6 +27,8 @@ static volatile unsigned bench_left;
 static unsigned bench_interval, bench_rate;
 static uint32_t bench_target;
 static bool bench_start;
+static uint8_t sync_windows;
+static uint32_t next_sync, sync_period;
 
 static uint32_t ticks_us(unsigned us)
 {
@@ -161,6 +163,7 @@ bool simpletx_run_bench(void)
     if (bench_start)
     {
         bench_start = false;
+        sync_windows = 0;
         memset(blink+9, 0, 6);
         board_accel_rate(bench_rate);
         bench_target = uwb_now_hi32() + ticks_us(3000);
@@ -218,6 +221,7 @@ error_e simpletx_process_init(void)
 error_e simpletx_process_start(void)
 {
     synced = false;
+    sync_windows = 0;
     bench_left = 0;
     memset(blink+9, 0, 6);
     enum qerr r = qplatform_uwb_interrupt_disable();
@@ -248,8 +252,22 @@ void simpletx_cycle(void)
     uint32_t start = uwb_now_hi32();
     while (!(dwt_readsysstatuslo() & mask))
     {
-        if ((uwb_now_hi32() - start) > ticks_us(45000))
+        uint32_t now = uwb_now_hi32();
+        if (now - start > ticks_us(45000))
             break;
+        /* Keep sleeping away from the expected Sync. Allow one RTOS tick
+         * plus SPI overhead, then stop fast polling if this Sync is lost. */
+        if (sync_windows)
+        {
+            int32_t until_sync = (int32_t)(next_sync - now);
+            if (until_sync < -(int32_t)ticks_us(500))
+            {
+                --sync_windows;
+                next_sync += sync_period;
+            }
+            else if (until_sync <= (int32_t)ticks_us(1150))
+                continue;
+        }
         qtime_msleep_yield(1);
     }
     bool good = (dwt_readsysstatuslo() & DWT_INT_RXFCG_BIT_MASK) != 0;
@@ -274,6 +292,7 @@ void simpletx_cycle(void)
         return;
     synced = true;
     previous_id = id;
+    sync_windows = 0;
     for (unsigned i = 0; i < count; ++i)
     {
         slot_t slot = schedule.slots[i];
@@ -281,6 +300,14 @@ void simpletx_cycle(void)
             continue;
         uint32_t rx_high;
         memcpy(&rx_high, ts+1, 4);
+        /* Cover up to two missed Syncs for short slots, then return to
+         * normal polling. Only a fresh assigned Sync can authorize TX. */
+        if (slot.delay_us <= 2000)
+        {
+            sync_period = ticks_us(schedule.period_ms * 1000U);
+            next_sync = rx_high + sync_period;
+            sync_windows = 3;
+        }
         /* A missing sensor must not cost every radio slot. */
         TickType_t now = xTaskGetTickCount();
         if (board_accel_hz() != schedule.hz &&
