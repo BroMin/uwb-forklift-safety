@@ -37,6 +37,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "qtime.h"
+#include "qtimer.h"
 #include "sync_id.h"
 #include "uwb_clock.h"
 #if defined(USB_ENABLE) && defined(BOARD_ACCEL_ENABLED)
@@ -259,97 +260,157 @@ volatile bool g_listener_active = false;
 volatile bool g_sync_master = false;
 static schedule_t schedule = {0xa9, 1, 1, 20, 400, {{2, 2000}}};
 static unsigned slot_count = 1;
+static bool sync_armed, sync_loaded;
+static volatile bool sync_inflight, sync_done;
 
 void listener_schedule(const schedule_t *s, unsigned count)
 {
     unsigned lock = qirq_lock();
     schedule = *s;
     slot_count = count;
+    sync_loaded = false;
     g_sync_master = true;
     qirq_unlock(lock);
     listener_task_notify();
 }
 
 #define TICKS_MS 249600U
-static uint32_t sync_wait_ms(void)
+/* One RTC2 compare shared through the SDK. No radio access in the timer ISR. */
+static void sync_wakeup(void *arg)
 {
-    static uint32_t id, target;
-    static bool armed;
-    static uint8_t frame[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff, 1, 0};
-    if (!g_sync_master)
-    {
-        armed = false;
-        return 20;
-    }
-    unsigned lock = qirq_lock();
-    uint32_t now = uwb_now_hi32();
-    if (!armed)
-    {
-        target = now + TICKS_MS;
-        armed = true;
-    }
-    int32_t remaining = (int32_t)(target - now);
-    if (remaining > (int32_t)(TICKS_MS * 3 / 2))
-    {
-        qirq_unlock(lock);
-        return MAX(1, remaining / (int32_t)TICKS_MS - 1);
-    }
-    if (pending || qplatform_uwb_interrupt_disable() != QERR_SUCCESS)
-    {
-        ++stats.sync_defer;
-        qirq_unlock(lock);
-        return 1;
-    }
-    unsigned length = 25 + 4*slot_count;
-    memcpy(frame+15, &schedule, length-17);
-    uint32_t period = TICKS_MS * schedule.period_ms;
-    qirq_unlock(lock);
+    (void)arg;
+    (void)qsignal_raise(listenerTask.signal, LISTENER_DATA);
+}
 
-    /* Do not transmit immediately if the slot is already late. */
-    if (remaining > (int32_t)(TICKS_MS/8))
+/* Reserve 20% of the remaining time, with a floor for wake-up and SPI.
+ * The last 400 us are close enough to arm delayed TX directly. */
+static uint32_t sync_idle_us(int32_t remaining)
+{
+    if (remaining <= (int32_t)(TICKS_MS * 2 / 5))
+        return 0;
+    uint32_t us = (uint32_t)remaining * 5U / 1248U;
+    return us - MAX(270U, (us + 4U) / 5U);
+}
+
+/* A completed command wakes ListenerTask. Its timestamp must be read
+ * before staging the next Sync. The SDK ISR acknowledges TXFRS. */
+void listener_sync_sent(const dwt_cb_data_t *event)
+{
+    (void)event;
+    if (sync_inflight)
     {
-        dwt_forcetrxoff();
-        frame[2] = (uint8_t)id;
-        sync_id_write(frame+9, id);
-        dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
-        dwt_writetxdata(length-2, frame, 0);
-        dwt_writetxfctrl(length, 0, 0);
-        dwt_setdelayedtrxtime(target);
-        ++stats.sync_try;
-        bool ok = dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
-        if (!ok)
-            ++stats.sync_reject;
-        while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
-            if ((int32_t)(uwb_now_hi32() - target) > (int32_t)TICKS_MS)
-            {
-                ++stats.sync_timeout;
-                ok = false;
-            }
+        sync_done = true;
+        listener_task_notify();
+    }
+}
+
+static uint32_t sync_wait_us(void)
+{
+    static uint32_t id, target, sent_target;
+    static uint8_t frame[127] = {0x41, 0x88, 0, 0x26, 0, 0xff, 0xff, 1, 0};
+    if (sync_inflight)
+    {
         uint8_t report[9];
-        if (ok)
+        unsigned key = qirq_lock();
+        if (!sync_done && (int32_t)(uwb_now_hi32() - sent_target) < (int32_t)TICKS_MS)
+        {
+            qirq_unlock(key);
+            return 1500;
+        }
+        bool sent = sync_done;
+        sync_inflight = false;
+        if (sent)
         {
             ++stats.sync_ok;
-            memcpy(report, &id, 4);
+            uint32_t sent_id = id - 1;
+            memcpy(report, &sent_id, 4);
             dwt_readtxtimestamp(report+4);
         }
         else
+        {
+            ++stats.sync_timeout;
             dwt_forcetrxoff();
-        dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
-        dwt_rxenable(DWT_START_RX_IMMEDIATE);
-        qplatform_uwb_interrupt_enable();
-        if (ok)
+            dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+            if (!pending)
+                dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        }
+        qirq_unlock(key);
+        if (sent)
             queue_wire(WIRE_TX, report, sizeof(report), NULL);
     }
-    else
+
+    if (!g_sync_master)
     {
-        ++stats.sync_late;
-        qplatform_uwb_interrupt_enable();
+        sync_armed = sync_loaded = false;
+        return 20000;
     }
+
+    unsigned lock = qirq_lock();
+    if (pending)
+    {
+        ++stats.sync_defer;
+        qirq_unlock(lock);
+        return 150;
+    }
+    if (!sync_armed)
+    {
+        target = uwb_now_hi32() + TICKS_MS;
+        sync_armed = true;
+    }
+    /* Only the listener uses the TX buffer. Serialize SPI with the RX
+     * callback, leaving the RF receiver on until the final TX command. */
+    if (!sync_loaded)
+    {
+        unsigned length = 25 + 4*slot_count;
+        frame[2] = (uint8_t)id;
+        sync_id_write(frame+9, id);
+        memcpy(frame+15, &schedule, length-17);
+        if (dwt_writetxdata(length-2, frame, 0) != DWT_SUCCESS)
+        {
+            ++stats.sync_defer;
+            qirq_unlock(lock);
+            return 150;
+        }
+        dwt_writetxfctrl(length, 0, 0);
+        dwt_setdelayedtrxtime(target);
+        sync_loaded = true;
+    }
+
+    uint32_t now = uwb_now_hi32();
+    int32_t remaining = (int32_t)(target - now);
+    uint32_t idle = sync_idle_us(remaining);
+    if (idle)
+    {
+        qirq_unlock(lock);
+        return idle;
+    }
+
+    uint32_t period = TICKS_MS * schedule.period_ms;
+    if (remaining > (int32_t)(TICKS_MS/8))
+    {
+        dwt_forcetrxoff();
+        sync_done = false;
+        ++stats.sync_try;
+        sync_inflight = dwt_starttx(DWT_START_TX_DELAYED | DWT_RESPONSE_EXPECTED) == DWT_SUCCESS;
+        if (sync_inflight)
+            sent_target = target;
+        else
+        {
+            ++stats.sync_reject;
+            dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        }
+    }
+    else
+        ++stats.sync_late;
+
     ++id;
+    sync_loaded = false;
     target += period;
     if (remaining < -(int32_t)period)
         target = now + period;
-    return 1;
+    qirq_unlock(lock);
+    /* TXFRS normally wakes us. This timeout also covers a lost interrupt. */
+    return sync_inflight ? 1500 : 150;
 }
 
 extern const struct command_s known_subcommands_listener;
@@ -436,6 +497,7 @@ static void ReportTask(void *arg)
 
 static void ListenerTask(void *arg)
 {
+    sync_armed = sync_loaded = sync_inflight = sync_done = false;
     g_listener_active = true;
     (void)arg;
     listener_info_t *pListenerInfo;
@@ -452,11 +514,23 @@ static void ListenerTask(void *arg)
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
     qirq_unlock(lock);
 
+    static const struct qtimer_config timer_config = {
+        .freq_hz = 32768, .irq_priority = 7, .width = QTIMER_WIDTH_24_BIT
+    };
+    struct qtimer *timer = NULL;
     while (listenerTask.Exit == 0)
     {
-        /* 타임아웃을 두어 수신이 없어도 주기적으로 깨어난다. */
         ++stats.listener_loops;
-        wr = qsignal_wait(listenerTask.signal, &signal_value, sync_wait_ms());
+        uint32_t wait_us = sync_wait_us();
+        if (g_sync_master && !timer)
+            timer = qtimer_init(1, &timer_config, sync_wakeup, NULL);
+        /* A frame or command may wake us before the one-shot. Keep an
+         * RTOS timeout as a fallback if the compare interrupt is missed. */
+        bool timed = g_sync_master && timer && qtimer_start(timer, wait_us, false) == QERR_SUCCESS;
+        uint32_t timeout_ms = timed ? wait_us / 1000U + 2U : MAX(1U, wait_us / 1000U);
+        wr = qsignal_wait(listenerTask.signal, &signal_value, timeout_ms);
+        if (timed)
+            qtimer_stop(timer);
         if (wr == QERR_SUCCESS && signal_value == STOP_TASK)
         {
             break;

@@ -173,6 +173,7 @@ static void listener_configure_uwb(dwt_cb_t cbRxOk, dwt_cb_t cbRxTo, dwt_cb_t cb
     /* DEBUG I/O 5&6 : configure TX/RX states to output on GPIOs. */
     dwt_setlnapamode(DWT_PA_ENABLE | DWT_LNA_ENABLE);
 
+    cbs.cbTxDone = listener_sync_sent;
     cbs.cbRxOk = cbRxOk;
     cbs.cbRxTo = cbRxTo;
     cbs.cbRxErr = cbRxErr;
