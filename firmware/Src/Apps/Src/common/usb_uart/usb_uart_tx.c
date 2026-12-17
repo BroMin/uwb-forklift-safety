@@ -215,22 +215,13 @@ static inline uint16_t wire_crc(uint16_t crc, uint8_t byte)
     return (uint16_t)(crc << 8) ^ crc16_slice[0][(crc >> 8) ^ byte];
 }
 
-static uint16_t wire_payload_crc(uint16_t crc, const uint8_t *src, unsigned len)
+static inline __attribute__((always_inline)) uint16_t wire_crc_word(uint16_t crc, uint32_t word)
 {
-    /* CCITT is MSB-first. Only the first two bytes depend on the previous CRC.
-     * Each lookup accounts for the remaining zero bytes in this group. */
-    while (len >= 4)
-    {
-        crc = crc16_slice[3][src[0] ^ (crc >> 8)] ^
-              crc16_slice[2][src[1] ^ (uint8_t)crc] ^
-              crc16_slice[1][src[2]] ^
-              crc16_slice[0][src[3]];
-        src += 4;
-        len -= 4;
-    }
-    for (unsigned i = 0; i < len; ++i)
-        crc = wire_crc(crc, src[i]);
-    return crc;
+    /* The MCU loads the four bytes little-endian. The CRC is MSB-first. */
+    return crc16_slice[3][(uint8_t)word ^ (crc >> 8)] ^
+           crc16_slice[2][(uint8_t)(word >> 8) ^ (uint8_t)crc] ^
+           crc16_slice[1][(uint8_t)(word >> 16)] ^
+           crc16_slice[0][word >> 24];
 }
 
 static inline __attribute__((always_inline)) void wire_byte(unsigned *head, uint8_t byte, bool escape)
@@ -256,8 +247,9 @@ static inline uint32_t wire_escapes(uint32_t word)
 #endif
 }
 
-static unsigned wire_payload(unsigned head, const uint8_t *src, unsigned len)
+static unsigned wire_payload(unsigned head, const uint8_t *src, unsigned len, uint16_t *checksum)
 {
+    uint16_t crc = *checksum;
     const unsigned mask = USB_REPORT_BUFSIZE - 1;
     uint8_t *ring = txHandle.Report.buf;
     while (len)
@@ -272,6 +264,7 @@ static unsigned wire_payload(unsigned head, const uint8_t *src, unsigned len)
             memcpy(&b, src + 4, 4);
             if ((wire_escapes(a) | wire_escapes(b)) == 0)
             {
+                crc = wire_crc_word(wire_crc_word(crc, a), b);
                 memcpy(ring + pos, &a, 4);
                 memcpy(ring + pos + 4, &b, 4);
                 head += 8;
@@ -287,9 +280,11 @@ static unsigned wire_payload(unsigned head, const uint8_t *src, unsigned len)
         len -= count;
         do
         {
+            crc = wire_crc(crc, *src);
             wire_byte(&head, *src++, true);
         } while (--count);
     }
+    *checksum = crc;
     return head;
 }
 
@@ -311,14 +306,14 @@ bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *
     uint16_t crc = 0xffff;
     for (unsigned i = 0; i < sizeof(header); ++i)
         crc = wire_crc(crc, header[i]);
-    crc = wire_payload_crc(crc, bytes, len);
+    /* CRC and escaping now share a pass. Report the combined time in
+     * enqueue, not as a separate CRC duration. */
     if (obs)
-    {
-        obs->r.crc += perf_now() - started;
-        started = perf_now();
-    }
+        obs->r.crc = UINT32_MAX;
     bool ok = false;
-    if (qmutex_lock(tx_buffer_mutex, 1) == QERR_SUCCESS)
+    /* At 1 kHz a one-tick wait can expire immediately at the tick boundary.
+     * Allow one full tick for the flush task to release the ring. */
+    if (qmutex_lock(tx_buffer_mutex, 2) == QERR_SUCCESS)
     {
         unsigned head = txHandle.Report.head, tail = txHandle.Report.tail;
         unsigned depth = CIRC_CNT(head, tail, USB_REPORT_BUFSIZE);
@@ -331,7 +326,7 @@ bool queue_wire(uint8_t kind, const void *payload, uint16_t len, perf_sample_t *
                 wire_byte(&head, prefix[i], false);
             for (unsigned i = 0; i < sizeof(header); ++i)
                 wire_byte(&head, header[i], true);
-            head = wire_payload(head, bytes, len);
+            head = wire_payload(head, bytes, len, &crc);
             wire_byte(&head, crc, true);
             wire_byte(&head, crc >> 8, true);
             wire_byte(&head, '\n', false);
