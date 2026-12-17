@@ -80,6 +80,18 @@ canvas[tabindex]:active{cursor:grabbing}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
 #position-series .swatch{display:inline-flex;gap:5px;align-items:center}
+#area-swatch{padding:0;width:23px;height:19px;cursor:pointer;border:1px solid #858576;border-radius:5px;
+  background:repeating-conic-gradient(var(--checker-a) 0 25%,var(--checker-b) 0 50%) 0 0/8px 8px}
+#area-swatch::before{content:"";display:block;height:100%;border-radius:4px;background:var(--fill);opacity:var(--alpha)}
+#area-editor{position:fixed;inset:auto;margin:0;width:min(248px,100vw - 42px);padding:12px;
+  color:var(--text);background:var(--selected);border:1px solid var(--outline);border-radius:9px;box-shadow:0 6px 24px var(--shadow)}
+#area-editor header{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+#area-editor #anchor-color{width:46px;height:25px}
+#area-editor button{margin-left:auto;color:inherit;background:var(--button);border:1px solid var(--outline);border-radius:5px;padding:4px 9px;cursor:pointer}
+#area-editor .channels{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+#area-editor .channels label{flex-direction:column;font-size:12px;color:var(--secondary)}
+#area-editor input[type=number]{box-sizing:border-box;width:100%;font:13px system-ui;background:var(--page);color:var(--strong);border:1px solid var(--outline);border-radius:4px;padding:4px;text-align:center}
+#area-editor small{display:block;color:var(--secondary);margin-top:8px}
 :is(#position-series,.graph-caption) input[type=color]{width:23px;height:19px;padding:1px 2px;background:var(--control);border:1px solid var(--swatch);border-radius:5px;cursor:pointer}
 :is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch-wrapper{padding:1px}
 :is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch{border:none;border-radius:2px}
@@ -245,6 +257,19 @@ b{font-weight:500;color:var(--strong)}
       <span class=swatch><label><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
         <input type=color id=unpredicted-color value="#efbd6c" aria-label="선택 태그 예측 미적용 색상" title="선택 태그 예측 미적용 색상"></span>
       <label><input id=show-tag-ids type=checkbox checked>태그 ID</label>
+      <span class=swatch><label><input id=show-anchor-area type=checkbox checked>앵커 영역</label>
+        <button type=button id=area-swatch popovertarget=area-editor title="앵커 영역 색상 · RGBA" aria-label="앵커 영역 색상과 불투명도"></button></span>
+      <div id=area-editor popover aria-label="앵커 영역 색상">
+        <header><input type=color id=anchor-color value="#ff0000" aria-label="앵커 영역 RGB 색상">
+          앵커 영역<button type=button popovertarget=area-editor popovertargetaction=hide>완료</button></header>
+        <div class=channels>
+          <label>R<input type=number min=0 max=255 step=1></label>
+          <label>G<input type=number min=0 max=255 step=1></label>
+          <label>B<input type=number min=0 max=255 step=1></label>
+          <label>A<input type=number id=anchor-alpha min=0 max=255 step=1 value=50 aria-describedby=alpha-hint></label>
+        </div>
+        <small id=alpha-hint>A 불투명도　0 투명 · 255 불투명</small>
+      </div>
       <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
       <label><input id=auto-scale type=checkbox>자동 스케일</label>
     </div>
@@ -409,7 +434,11 @@ const predicted={toggle:document.getElementById('show-predicted'),label:'예측 
 const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'예측 미적용',comparison:true};
 const tagNames=TAG_NAMES_JSON;
 const tagSelect=document.getElementById('tag-select'), detailTag=document.getElementById('detail-tag');
-const showIds=document.getElementById('show-tag-ids');
+const showIds=document.getElementById('show-tag-ids'), showArea=document.getElementById('show-anchor-area');
+const areaColor=document.getElementById('anchor-color');
+const areaSwatch=document.getElementById('area-swatch');
+const areaEditor=document.getElementById('area-editor');
+const channels=Array.from(areaEditor.querySelectorAll('input[type=number]'));
 const pointColors=['predicted-color','unpredicted-color'].map(id=>document.getElementById(id));
 const graphThemes={
   dark:{
@@ -430,10 +459,12 @@ function readSettings(key){
 for(const theme of Object.values(graphThemes)){
   const style=theme.style=readSettings(theme.key);
   if(!style.lines || typeof style.lines!=='object' || Array.isArray(style.lines))style.lines={};
+  if(!Number.isFinite(style.alpha) || style.alpha<0 || style.alpha>1)style.alpha=Number(channels[3].defaultValue)/255;
 }
 const visibilityKey='uwb.map-visibility.v1';
 const visibility=readSettings(visibilityKey);
 showIds.checked=(visibility.ids??graphThemes.dark.style.ids)!==false;
+showArea.checked=(visibility.area??graphThemes.dark.style.area)!==false;
 let chartTheme,mapKey,mapStyle,imuColors;
 function loadTheme(){
   chartTheme=graphThemes.dark;
@@ -444,8 +475,25 @@ function loadTheme(){
   // 테마 전환 시에만 CSS 색상을 읽어 Canvas에서 재사용한다.
   const css=getComputedStyle(document.documentElement);
   for(const key of ['page','panel','text','secondary'])chartTheme[key]=css.getPropertyValue('--'+key).trim();
+  areaColor.value=validColor(mapStyle.fill)?mapStyle.fill:areaColor.defaultValue;
+  syncAreaEditor();
+  drawAreaSwatch();
 }
 loadTheme();
+function syncAreaEditor(){
+  for(let i=0;i<3;i++)channels[i].value=parseInt(areaColor.value.slice(1+2*i,3+2*i),16);
+  channels[3].value=Math.round(mapStyle.alpha*255);
+}
+function drawAreaSwatch(){
+  areaSwatch.style.setProperty('--fill',areaColor.value);
+  areaSwatch.style.setProperty('--alpha',mapStyle.alpha);
+}
+areaEditor.onbeforetoggle=event=>{
+  if(event.newState!=='open')return;
+  const box=areaSwatch.getBoundingClientRect();
+  areaEditor.style.left=Math.max(8,Math.min(innerWidth-282,box.left))+'px';
+  areaEditor.style.top=Math.max(8,Math.min(innerHeight-180,box.bottom+6))+'px';
+};
 function tagColor(mac,index){
   const color=mapStyle[mac]?.[index];
   const palette=chartTheme.palette;
@@ -478,6 +526,8 @@ function storeStyle(){
   try{localStorage.setItem(mapKey,JSON.stringify(mapStyle));}catch{}
 }
 function saveMapStyle(){
+  mapStyle.fill=areaColor.value;
+  drawAreaSwatch();
   storeStyle();
   drawPositions();
 }
@@ -485,10 +535,26 @@ for(const input of pointColors)input.oninput=()=>{
   mapStyle[detailMac()]=pointColors.map(color=>color.value);
   saveMapStyle();
 };
-showIds.onchange=()=>{
-  try{localStorage.setItem(visibilityKey,JSON.stringify({ids:showIds.checked}));}catch{}
+showIds.onchange=showArea.onchange=()=>{
+  try{localStorage.setItem(visibilityKey,JSON.stringify({ids:showIds.checked,area:showArea.checked}));}catch{}
   drawPositions();
 };
+areaColor.oninput=()=>{syncAreaEditor();saveMapStyle();};
+channels.forEach((input,i)=>{
+  input.oninput=()=>{
+    const value=input.valueAsNumber;
+    if(!Number.isInteger(value) || value<0 || value>255)return;
+    if(i===3)mapStyle.alpha=value/255;
+    else{
+      const offset=1+2*i, hex=areaColor.value;
+      areaColor.value=hex.slice(0,offset)+value.toString(16).padStart(2,'0')+hex.slice(offset+2);
+    }
+    saveMapStyle();
+  };
+  input.onblur=syncAreaEditor;
+});
+const angle=([x,y])=>Math.atan2(y-centroid[1],x-centroid[0]);
+const boundary=anchorPoints.slice().sort((a,b)=>angle(a)-angle(b));
 const comparisonStatus=document.getElementById('comparison-status');
 const imuSection=document.getElementById('imu');
 const imuSync=document.getElementById('imu-sync');
@@ -596,6 +662,16 @@ function drawMap(visible){
   };
   mc.clearRect(0,0,map.width,map.height);
   drawPositionGrid(mc,mapView,P,b,[ox,oy],is3d,!showAxes.checked);
+  if(showArea.checked && boundary.length>=3){
+    mc.save();
+    mc.globalAlpha=mapStyle.alpha;
+    mc.fillStyle=areaColor.value;
+    mc.beginPath();
+    boundary.forEach(([x,y],i)=>i?mc.lineTo(...P(x,y)):mc.moveTo(...P(x,y)));
+    mc.closePath();
+    mc.fill();
+    mc.restore();
+  }
   mc.lineWidth=1;mc.textAlign='left';mc.font='11px system-ui';
   if(showAxes.checked){
     const origin=P(ox,oy);
