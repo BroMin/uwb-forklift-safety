@@ -76,6 +76,19 @@ class MultiTagTests(unittest.TestCase):
             SensorLog(on_sensor=legacy.append).record_binary('RX3', packet)
             self.assertEqual([r['rx_ts40'] for r in legacy], [77] * 3)
 
+    def test_four_anchor_solver_matches_lstsq_and_falls_back_for_parallel_directions(self):
+        solve = make_xy_solver(ANCHORS)
+        for target in ((.13, -.4), (4., 3.), (200., 170.)):
+            ranges = np.linalg.norm(ANCHORS - target, axis=1) + [.01, -.012, .008, -.004]
+            point = solve(ranges, iterations=0)
+            for _ in range(6):
+                offsets = point - ANCHORS
+                distances = np.linalg.norm(offsets, axis=1)
+                point -= np.linalg.lstsq(offsets / distances[:, None], distances - ranges, rcond=None)[0]
+            with patch.object(np.linalg, 'lstsq', wraps=np.linalg.lstsq) as fallback:
+                np.testing.assert_allclose(solve(ranges), point, atol=1e-8, rtol=0)
+                self.assertEqual(fallback.called, target[0] == 200.)
+
     def test_interleaved_twr_tdoa(self):
         for count in (1, 2, 5, 10):
             with self.subTest(count=count):
