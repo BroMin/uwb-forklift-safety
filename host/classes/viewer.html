@@ -5,28 +5,51 @@
 <meta name=viewport content="width=device-width, initial-scale=1">
 <title>UWB 측위</title>
 <style>
-body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
-#wrap{display:grid;gap:14px;padding:14px;grid-template-columns:minmax(0,1fr)}
+:root{
+  color-scheme:dark;
+  --page:#14140f;--panel:#1c1c16;--text:#e8e6dd;
+  --strong:#fff;--muted:#a6a398;--secondary:#c9c7bd;
+  --border:#3a3a30;--outline:#58584b;--handle:#666658;
+  --accent:#85b7eb;--selected:#26261e;--control:#303028;
+  --button:#38382e;--swatch:#686859;--warn:#f0997b;
+  --message:#efbd6c;--shadow:#0009;--checker-a:#383832;
+  --checker-b:#858579;
+}
+body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-serif}
+#column-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:10px 14px 0}
+#column-tools [hidden],#wrap>[hidden]{display:none}
+#column-toggles,#tag-controls,#graph-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#graph-actions{margin-left:auto}
+#column-toggles label{display:flex;gap:5px;align-items:center;cursor:pointer;padding:5px 8px;
+  border:1px solid var(--border);border-radius:5px;color:var(--muted)}
+#column-toggles label:has(:checked){color:var(--text);background:var(--selected);border-color:var(--outline)}
+#column-toggles input{margin:0;accent-color:var(--accent)}
+#column-tools select{max-width:16ch}
+#column-tools button:disabled{opacity:.45;cursor:default}
+#wrap{display:grid;gap:14px;padding:10px 14px 14px;grid-template-columns:minmax(0,1fr)}
+#wrap.empty::before{
+  content:"위에서 표시할 열을 선택하세요.";place-self:center;color:var(--muted)}
 #position{display:flex;flex-direction:column;min-width:0;min-height:0}
-#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:#58584b transparent;scrollbar-width:thin}
+#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
 .splitter{display:none}
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
   #wrap{flex:1 0 0;min-height:580px;gap:0;grid-template-rows:minmax(0,1fr);
-    grid-template-columns:var(--position,46fr) 14px var(--imu,16fr) 14px var(--cir,16fr) 14px var(--sidebar,22fr)}
+    grid-template-columns:var(--tracks,46fr 14px 16fr 14px 16fr 14px 22fr)}
   #wrap #position{min-width:420px}
   #wrap #imu{min-width:195px}
   #wrap #cir{min-width:200px}
   #sidebar{min-width:235px;overflow-y:auto}
   .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
-    background:linear-gradient(#3a3a30,#3a3a30) center/1px 100% no-repeat}
-  .splitter::after{content:"";width:4px;height:36px;border-radius:4px;background:#666658}
-  .splitter:is(:hover,:focus-visible,.dragging)::after{background:#85b7eb}
-  .splitter:is(:hover,:focus-visible,.dragging){background-image:linear-gradient(#85b7eb,#85b7eb)}
+    background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
+  .splitter::after{content:"";width:4px;height:36px;border-radius:4px;background:var(--handle)}
+  .splitter:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
+  .splitter:is(:hover,:focus-visible,.dragging){background-image:linear-gradient(var(--accent),var(--accent))}
   body:has(.dragging){cursor:col-resize;user-select:none}
 }
 @media(min-width:920px) and (max-width:1199px){
-  #wrap{grid-template-columns:minmax(0,2fr) minmax(215px,1fr) minmax(220px,1fr);grid-template-rows:max(580px,100dvh - 28px) auto}
+  #wrap{grid-template-columns:var(--charts,2fr 1fr 1fr)}
+  #wrap>section{height:max(580px,100dvh - 70px)}
   #sidebar{grid-column:1/-1}
 }
 @media(max-width:919px){
@@ -34,7 +57,7 @@ body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
   #imu,#cir{min-height:800px}
 }
 @media(min-width:620px) and (max-width:919px){
-  #wrap{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
   #position,#sidebar{grid-column:1/-1}
 }
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
@@ -180,10 +203,15 @@ b{font-weight:500;color:#fff}
   </select></label>
 </div>
 <div id=notice role=status></div>
-<div id=wrap>
-  <section id=position aria-labelledby=position-title>
-    <header class=graph-caption>
-      <h2 id=position-title>위치</h2>
+<div id=column-tools class=graph-caption>
+  <div id=column-toggles role=group aria-label="표시할 열">
+    <label><input type=checkbox checked aria-controls=position>위치·TWR</label>
+    <label><input type=checkbox checked aria-controls=imu>IMU</label>
+    <label><input type=checkbox checked aria-controls=cir>CIR</label>
+    <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
+    <button type=button id=open-columns disabled>모두 열기</button>
+  </div>
+  <div id=graph-actions>
       <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
         <select id=refresh-hz>
           <option value=1>1 Hz</option><option value=5>5 Hz</option>
@@ -194,6 +222,12 @@ b{font-weight:500;color:#fff}
         </select>
       </label>
       <button type=button id=pause-graphs>그래프 일시정지</button>
+  </div>
+</div>
+<div id=wrap>
+  <section id=position aria-labelledby=position-title>
+    <header class=graph-caption>
+      <h2 id=position-title>위치</h2>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
       <label class=predicted><input id=show-predicted type=checkbox checked>예측 적용</label>
@@ -304,6 +338,7 @@ b{font-weight:500;color:#fff}
 <script>
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
+const positionColumn=document.getElementById('position'), sidebar=document.getElementById('sidebar');
 setupColumns(document.getElementById('wrap'));
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
@@ -611,6 +646,11 @@ function drawPositionSummary(visible){
   if(metricVisible(positionSummary))stats(firstPositionSeries(visible??positionSeries(latestFrame)));
 }
 function drawPositions(){
+  if(positionColumn.hidden){
+    mapProjection=null;
+    drawPositionSummary();
+    return;
+  }
   const visible=positionSeries(sensorFrame);
   mapProjection=drawMap(visible);
   drawTs(firstPositionSeries(visible));
@@ -662,6 +702,7 @@ function showBlink(meta,row,clock,source=''){
   meta.classList.toggle('stale',age>=2);
 }
 function drawCir(clock){
+  if(cirSection.hidden)return;
   const peak=Math.max(10,...cirPanels.map(panel=>panel.peak));
   const top=Math.ceil(peak/10)*10;
   const captureOff=name=>sensorFrame.duration===undefined && deviceState[name]?.cir===false;
@@ -706,6 +747,7 @@ function drawCir(clock){
   }
 }
 function drawImuPanels(){
+  if(imuSection.hidden)return;
   for(const panel of imuPanels)drawImu(panel,sensorFrame);
 }
 function drawImu(panel,frame){
@@ -893,9 +935,9 @@ tagForm.onsubmit=event=>{
 };
 if(duration===null){
   setupSystemStatus(document.getElementById('system-panel'));
-  refreshDeviceSettings();
-  deviceControls.ontoggle=()=>{if(deviceControls.open)refreshDeviceSettings();};
-  setInterval(()=>{if(deviceControls.open)refreshDeviceSettings();},1500);
+  if(!sidebar.hidden)refreshDeviceSettings();
+  deviceControls.ontoggle=()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();};
+  setInterval(()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();},1500);
 }
 const selectedId=new URLSearchParams(location.search).get('log');
 const recordings=document.getElementById('recordings');
@@ -1167,13 +1209,27 @@ if(duration!==null){
   };
 }
 
+// 열을 다시 열면 일시정지 상태를 유지하고 현재 프레임을 다시 그린다.
+positionColumn.addEventListener('columnopen',drawPositions);
+imuSection.addEventListener('columnopen',drawImuPanels);
+cirSection.addEventListener('columnopen',()=>{
+  updateCir(cirPanels,sensorFrame.cir);
+  drawCir(sensorFrame.server_time);
+});
+sidebar.addEventListener('columnopen',()=>{
+  drawPositionSummary();
+  if(duration===null)refreshDeviceSettings();
+  refreshMetrics();
+});
 function drawLatestGraphs(){
   sensorFrame=latestFrame;
   document.getElementById('postprocessing-status').textContent=sensorFrame.view?.status??'';
   drawPositions();
   drawImuPanels();
-  updateCir(cirPanels,sensorFrame.cir);
-  drawCir(sensorFrame.server_time);
+  if(!cirSection.hidden){
+    updateCir(cirPanels,sensorFrame.cir);
+    drawCir(sensorFrame.server_time);
+  }
 }
 
 // 400 Hz에서도 처음 열거나 탐색할 때만 10초 전체를 받는다.

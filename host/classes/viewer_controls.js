@@ -269,51 +269,88 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   ctx.restore();
 }
 
-//[4]: 데스크톱 열 경계 조절 및 브라우저별 너비 비율 복원
+//[4]: 표시할 열과 너비 비율을 별도로 저장한다.
 function setupColumns(wrap){
-  const key='uwb.viewer.columns.v1';
-  const columns=[...wrap.querySelectorAll(':scope > section,:scope > aside')];
-  const bars=wrap.querySelectorAll('.splitter');
-  const widths=()=>columns.map(column=>column.getBoundingClientRect().width);
-  function apply(ratios){
-    columns.forEach((column,i)=>{
-      if(ratios)wrap.style.setProperty('--'+column.id,ratios[i]+'fr');
-      else wrap.style.removeProperty('--'+column.id);
-    });
-  }
-  function save(reset=false){
-    if(reset)apply(null);
-    try{
-      if(reset)localStorage.removeItem(key);
-      else{
-        const sizes=widths(),sum=sizes.reduce((a,b)=>a+b);
-        localStorage.setItem(key,JSON.stringify(sizes.map(size=>size/sum)));
-      }
-    }catch{} // 저장이 제한된 브라우저에서도 현재 화면은 조절 가능
-  }
+  const key='uwb.viewer.columns.v1', hiddenKey='uwb.viewer.hiddenColumns.v1';
+  const toggles=[...document.querySelectorAll('#column-toggles input')];
+  const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
+  const bars=[...wrap.querySelectorAll('.splitter')];
+  const openAll=document.getElementById('open-columns');
+  const defaults=[.46,.16,.16,.22];
+  let ratios=defaults.slice(), visible=[];
   try{
-    const ratios=JSON.parse(localStorage.getItem(key));
-    if(Array.isArray(ratios) && ratios.length===columns.length &&
-       ratios.every(n=>Number.isFinite(n) && n>0 && n<1) &&
-       Math.abs(ratios.reduce((a,b)=>a+b)-1)<0.001)apply(ratios);
+    const saved=JSON.parse(localStorage.getItem(key));
+    if(Array.isArray(saved) && saved.length===columns.length &&
+       saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
+       Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
+    const hidden=JSON.parse(localStorage.getItem(hiddenKey));
+    if(Array.isArray(hidden))toggles.forEach((input,i)=>{input.checked=!hidden.includes(columns[i].id);});
   }catch{}
 
+  function applyWidths(){
+    wrap.style.setProperty('--tracks',visible.map(i=>ratios[i]*100+'fr').join(' 14px ')||'1fr');
+  }
+  function layout(){
+    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked);
+    const opened=columns.filter((column,i)=>column.hidden && toggles[i].checked);
+    columns.forEach((column,i)=>{column.hidden=!toggles[i].checked;});
+    bars.forEach((bar,i)=>{
+      const j=visible.indexOf(i);
+      bar.hidden=j<0 || j===visible.length-1;
+      if(!bar.hidden){
+        const names=[i,visible[j+1]].map(k=>toggles[k].parentElement.textContent.trim());
+        bar.setAttribute('aria-label',names.join(' / ')+' 열 너비');
+      }
+    });
+    openAll.disabled=visible.length===columns.length;
+    wrap.classList.toggle('empty',!visible.length);
+    const charts=visible.filter(i=>columns[i].id!=='sidebar');
+    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,2fr)':'minmax(220px,1fr)').join(' ')||'1fr');
+    applyWidths();
+    for(const column of opened)column.dispatchEvent(new Event('columnopen'));
+  }
+  function change(){
+    layout();
+    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter(c=>c.hidden).map(c=>c.id)));}catch{}
+  }
+  layout();
+  for(const input of toggles)input.onchange=change;
+  openAll.onclick=()=>{
+    for(const input of toggles)input.checked=true;
+    change();
+  };
+
+  const widths=()=>visible.map(i=>columns[i].getBoundingClientRect().width);
+  function save(){
+    try{localStorage.setItem(key,JSON.stringify(ratios));}catch{}
+  }
+  function reset(){
+    ratios=defaults.slice();
+    applyWidths();
+    save();
+  }
   bars.forEach((bar,i)=>{
     let drag=null;
     function move(sizes,delta){
+      const index=visible.indexOf(i);
+      if(index<0 || index===visible.length-1 || sizes.length!==visible.length)return;
       const next=sizes.slice();
       const step=delta>0?1:-1;
-      const grow=delta>0?i:i+1;
+      const grow=delta>0?index:index+1;
       let remaining=Math.abs(delta);
-      // 맞닿은 열이 최소 폭에 도달하면 같은 쪽의 다음 열에서 남은 폭을 가져온다.
-      for(let j=grow+step;columns[j] && remaining>0;j+=step){
-        const minimum=parseFloat(getComputedStyle(columns[j]).minWidth);
-        const shift=Math.min(remaining,sizes[j]-minimum);
+      // 최소 폭에 닿으면 같은 쪽에서 다음으로 보이는 열을 줄인다.
+      for(let j=grow+step;j>=0 && j<visible.length && remaining>0;j+=step){
+        const minimum=parseFloat(getComputedStyle(columns[visible[j]]).minWidth);
+        const shift=Math.max(0,Math.min(remaining,sizes[j]-minimum));
         next[grow]+=shift;
         next[j]-=shift;
         remaining-=shift;
       }
-      apply(next);
+      // 접은 열의 비율은 고정하고 펼쳐진 열 사이에서만 폭을 나눈다.
+      const weight=visible.reduce((sum,k)=>sum+ratios[k],0);
+      const total=sizes.reduce((a,b)=>a+b);
+      visible.forEach((k,j)=>{ratios[k]=weight*next[j]/total;});
+      applyWidths();
     }
     bar.onpointerdown=event=>{
       if(event.button!==0 || !event.isPrimary)return;
@@ -326,13 +363,13 @@ function setupColumns(wrap){
     };
     bar.onlostpointercapture=event=>{
       if(drag?.id!==event.pointerId)return;
-      if(bar.offsetWidth && widths().some((size,j)=>size!==drag.sizes[j]))save();
+      if(bar.offsetWidth)save();
       drag=null;
       bar.classList.remove('dragging');
     };
-    bar.ondblclick=()=>save(true);
+    bar.ondblclick=reset;
     bar.onkeydown=event=>{
-      if(event.key==='0')return save(true);
+      if(event.key==='0')return reset();
       if(event.key!=='ArrowLeft' && event.key!=='ArrowRight')return;
       event.preventDefault();
       move(widths(),event.key==='ArrowLeft'?-12:12);
@@ -340,12 +377,12 @@ function setupColumns(wrap){
     };
   });
   const resize=new ResizeObserver(()=>{
-    if(!bars[0].offsetWidth)return;
-    const sizes=widths();
-    bars.forEach((bar,i)=>{
-      const percent=Math.round(100*sizes.slice(0,i+1).reduce((a,b)=>a+b)/sizes.reduce((a,b)=>a+b));
-      bar.setAttribute('aria-valuenow',percent);
-      bar.setAttribute('aria-valuetext',Math.round(sizes[i])+'px');
+    if(visible.length<2 || !bars[visible[0]].offsetWidth)return;
+    const sizes=widths(), total=sizes.reduce((a,b)=>a+b);
+    visible.slice(0,-1).forEach((i,j)=>{
+      const percent=Math.round(100*sizes.slice(0,j+1).reduce((a,b)=>a+b)/total);
+      bars[i].setAttribute('aria-valuenow',percent);
+      bars[i].setAttribute('aria-valuetext',Math.round(sizes[j])+'px');
     });
   });
   columns.forEach(column=>resize.observe(column));
