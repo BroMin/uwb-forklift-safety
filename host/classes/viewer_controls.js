@@ -88,6 +88,37 @@ class CanvasView {
   }
 }
 
+// 이동량은 화면 크기에 대한 비율로 복원한다. 연속 휠 입력은 끝난 뒤 한 번만 저장한다.
+function setupChartStorage(views,rotation,options,saveOption){
+  let timer;
+  function save(){
+    clearTimeout(timer);
+    timer=null;
+    const charts={};
+    for(const [canvas,{transform:t}] of views){
+      charts[canvas.id]={scale:t.scale,x:t.dx/canvas.width,y:t.dy/canvas.height};
+    }
+    options.camera={...rotation};
+    saveOption('charts',charts);
+  }
+  for(const [canvas,view] of views){
+    const saved=options.charts?.[canvas.id];
+    if(saved && [saved.scale,saved.x,saved.y].every(Number.isFinite) &&
+       saved.scale>=.25 && saved.scale<=32 && Math.abs(saved.x)<=100 && Math.abs(saved.y)<=100){
+      view.transform={scale:saved.scale,dx:saved.x*canvas.width,dy:view.horizontalOnly?0:saved.y*canvas.height};
+    }
+    canvas.addEventListener('wheel',()=>{
+      clearTimeout(timer);
+      timer=setTimeout(save,180);
+    },{passive:true});
+    canvas.addEventListener('lostpointercapture',save);
+    canvas.addEventListener('dblclick',save);
+    canvas.addEventListener('keydown',event=>{if(event.defaultPrevented)save();});
+  }
+  window.addEventListener('pagehide',()=>{if(timer!==null && timer!==undefined)save();});
+  return save;
+}
+
 //[2]: 격자 눈금과 데이터 영역을 따로 그려 글자 크기와 단위 유지
 function drawGrid(ctx,plot,labelX,labelY){
   const {left,right,top,bottom}=plot;

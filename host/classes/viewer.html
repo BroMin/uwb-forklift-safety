@@ -428,6 +428,8 @@ function saveOption(name,value){
   try{localStorage.setItem(viewKey,JSON.stringify(viewOptions));}catch{}
 }
 let mapTrail=Math.max(1,Math.min(TRAIL_MAX,TRAIL_JSON));
+if(viewOptions.trailDefault===TRAIL_JSON && Number.isInteger(viewOptions.trail) &&
+   viewOptions.trail>=1 && viewOptions.trail<=TRAIL_MAX)mapTrail=viewOptions.trail;
 trailSlider.value=trailNumber.value=mapTrail;
 const startupPanel=document.getElementById('startup-panel');
 const runtimePanel=document.getElementById('runtime-panel');
@@ -441,12 +443,37 @@ const mapMode=document.getElementById('map-mode');
 const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
 const autoScale=document.getElementById('auto-scale');
+// 화면 설정만 복원한다. J20 제어값이나 재생·일시정지 상태는 저장하지 않는다.
+for(const id of ['map-mode','map-origin','speed']){
+  const select=document.getElementById(id);
+  if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
+  select.addEventListener('change',()=>saveOption(id,select.value));
+}
+for(const id of ['show-axes','show-predicted','show-unpredicted','imu-sync','cir-sync']){
+  const checkbox=document.getElementById(id);
+  if(typeof viewOptions[id]==='boolean')checkbox.checked=viewOptions[id];
+  checkbox.addEventListener('change',()=>saveOption(id,checkbox.checked));
+}
+for(const panel of sidebar.querySelectorAll('details[id]')){
+  if(typeof viewOptions[panel.id]==='boolean')panel.open=viewOptions[panel.id];
+  panel.addEventListener('toggle',()=>{
+    if(panel.open!==viewOptions[panel.id])saveOption(panel.id,panel.open);
+  });
+}
 autoScale.checked=SPAN===null;
 let mapHalf=SPAN===null?null:SPAN/2;
+const savedScale=viewOptions.scale;
+if(savedScale?.span===SPAN && typeof savedScale.auto==='boolean'){
+  autoScale.checked=savedScale.auto;
+  if(!savedScale.auto && Number.isFinite(savedScale.half) && savedScale.half>0)mapHalf=savedScale.half;
+}
 const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
 const rotation={yaw:-0.62,pitch:0.88};
+const camera=viewOptions.camera;
+if(mapMode.value==='3d' && Number.isFinite(camera?.yaw) && Number.isFinite(camera.pitch) &&
+   camera.pitch>=.14 && camera.pitch<=1.55)Object.assign(rotation,{yaw:camera.yaw,pitch:camera.pitch});
 let sensorFrame={pts:[],comparison:[],anchor_imu:{},cir:{},server_time:0};
 let latestFrame=sensorFrame;
 let graphsPaused=false;
@@ -666,6 +693,7 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
     '<canvas class="imu-chart" width="370" height="110" role="img"></canvas>';
   imuSection.append(figure);
   const canvas=figure.querySelector('canvas');
+  canvas.id='imu-'+figure.dataset.anchor;
   canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
   const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
                meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
@@ -712,6 +740,7 @@ const cirPanels=sensorAnchors.map(name=>{
   title.className='line-palette';
   const color=linePicker(title,cirColorSync.checked?'cir-shared':'cir-'+name,name+' CIR',imuColors[0],refreshCirColors);
   const canvas=panel.querySelector('canvas');
+  canvas.id='cir-'+name;
   const view=new CanvasView(canvas,()=>{
     lastCirView=view;
     drawCir(sensorFrame.server_time);
@@ -742,14 +771,14 @@ function linkXAxis(panels,lastView,linked){
 }
 imuSync.onchange=()=>{
   linkXAxis(imuPanels,lastImuView,imuSync.checked);
+  saveChartViews();
   drawImuPanels();
 };
-if(imuSync.checked)imuSync.onchange();
 cirSync.onchange=()=>{
   linkXAxis(cirPanels,lastCirView,cirSync.checked);
+  saveChartViews();
   drawCir(sensorFrame.server_time);
 };
-if(cirSync.checked)cirSync.onchange();
 
 function positionSeries(frame,mac=frame.tag_mac??2){
   return [
@@ -1328,7 +1357,7 @@ refreshLogs.onclick=scanRecordings;
 const playback=document.getElementById('playback'), seek=document.getElementById('seek');
 const play=document.getElementById('play'), speed=document.getElementById('speed');
 const clock=document.getElementById('clock'), notice=document.getElementById('notice');
-let cursor=0, since=performance.now(), rate=1, playing=false;
+let cursor=0, since=performance.now(), rate=Number(speed.value), playing=false;
 let timer=null, request, lastRequestAt=-Infinity;
 let dataIntervalMs=10; // 로그 재생은 기존 최소 요청 간격 유지
 if(duration===null){
@@ -1429,6 +1458,7 @@ function resetMap(){
   rotation.yaw=-0.62;
   rotation.pitch=0.88;
   mapView.reset(false);
+  saveChartViews();
   drawPositions();
 }
 function setMapTrail(value){
@@ -1436,6 +1466,8 @@ function setMapTrail(value){
   trailSlider.value=trailNumber.value=next;
   if(next===mapTrail)return;
   mapTrail=next;
+  viewOptions.trailDefault=TRAIL_JSON;
+  saveOption('trail',mapTrail);
   drawPositions();
   if(next>(latestFrame.point_limit??0)){
     graphRevision=-1;
@@ -1450,7 +1482,10 @@ trailNumber.onkeydown=event=>{
 document.getElementById('reset-map').onclick=resetMap;
 mapMode.onchange=mapOrigin.onchange=resetMap;
 showAxes.onchange=drawPositions;
-autoScale.onchange=drawPositions;
+autoScale.onchange=()=>{
+  drawPositions();
+  saveOption('scale',{span:SPAN,auto:autoScale.checked,half:mapHalf});
+};
 positionSummary.ontoggle=()=>drawPositionSummary();
 pauseGraphs.onclick=()=>{
   graphsPaused=!graphsPaused;
@@ -1460,6 +1495,9 @@ pauseGraphs.onclick=()=>{
 // 열 너비를 바꿔도 그래프 비율과 연동된 X축 이동량을 유지한다.
 const chartViews=new Map([mapView,twrView,...imuPanels.map(p=>p.view),...cirPanels.map(p=>p.view)]
                          .map(view=>[view.canvas,view]));
+const saveChartViews=setupChartStorage(chartViews,rotation,viewOptions,saveOption);
+if(imuSync.checked)linkXAxis(imuPanels,null,true);
+if(cirSync.checked)linkXAxis(cirPanels,null,true);
 const chartResize=new ResizeObserver(entries=>{
   const scaled=new Set();
   let position=false,imu=false,cir=false;
