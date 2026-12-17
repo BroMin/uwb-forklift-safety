@@ -79,7 +79,8 @@ static void transmit(uint16_t mac, uint32_t target, bool immediate, uint16_t ver
     else
     {
         dwt_setdelayedtrxtime(target);
-        if ((int32_t)(target - uwb_now_hi32()) <= 0)
+        uint32_t checked_at = uwb_now_hi32();
+        if ((int32_t)(target - checked_at) <= 0)
         {
             if (obs)
                 obs->r.flags |= PERF_TX_LATE;
@@ -89,6 +90,14 @@ static void transmit(uint16_t mac, uint32_t target, bool immediate, uint16_t ver
             ok = dwt_starttx(DWT_START_TX_DELAYED) == DWT_SUCCESS;
             if (!ok && obs)
                 obs->r.flags |= PERF_TX_REJECTED;
+        }
+        /* Tag PM2 task_us: Sync RX timestamp to the delayed TX deadline check.
+         * Use the existing DW clock read, including on missed slots. */
+        if (obs && rx)
+        {
+            uint32_t stamp;
+            memcpy(&stamp, rx+1, 4);
+            obs->r.task = (uint32_t)(((uint64_t)(checked_at - stamp) * 5U + 624U) / 1248U);
         }
     }
     while (ok && !(dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK))
