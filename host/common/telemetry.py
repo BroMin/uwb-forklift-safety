@@ -1,9 +1,11 @@
 """UW1 USB 프레임. CLI 줄과 한 스트림에서 전송하며 길이와 CRC는 리틀엔디언이다."""
 
+import re
 from binascii import crc_hqx
 from struct import Struct
 
 MAGIC = b'\0UW1'
+INVALID_ESCAPE = re.compile(rb'}(?!\*|\])')
 RX, TX, CIR, ACCEL = 1, 2, 3, 4
 HEAD = Struct('<BH')
 RX_HEADER = Struct('<5shhh')
@@ -22,9 +24,11 @@ def decode(line: bytes) -> bytes:
     if not line.startswith(MAGIC):
         raise ValueError('UW1 magic')
     data = line[4:]
-    if any(part[:1] not in (b'\x2a', b'\x5d') for part in data.split(b'}')[1:]):
-        raise ValueError('UW1 escape')
-    data = data.replace(b'}*', b'\n').replace(b'}]', b'}')
+    # 이스케이프가 없는 짧은 보고는 그대로 사용한다. 끝에 홀로 남은 }도 거부한다.
+    if 0x7d in data:
+        if INVALID_ESCAPE.search(data):
+            raise ValueError('UW1 escape')
+        data = data.replace(b'}*', b'\n').replace(b'}]', b'}')
     if len(data) < 5 or crc_hqx(data[:-2], 0xffff) != int.from_bytes(data[-2:], 'little'):
         raise ValueError('UW1 CRC')
     kind, n = HEAD.unpack_from(data)

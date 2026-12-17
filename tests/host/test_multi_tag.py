@@ -136,6 +136,17 @@ class MultiTagTests(unittest.TestCase):
         self.assertTrue(reader.traffic.tag_observed)
         self.assertEqual((reader.traffic.tx, reader.traffic.malformed), (1, 1))
 
+    def test_wire_accepts_only_the_two_escape_codes(self):
+        for code in range(256):
+            if code in (0x2a, 0x5d):
+                continue
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, 'UW1 escape'):
+                wire.decode(wire.MAGIC + b'}' + bytes([code]) + b'}*')
+        with self.assertRaisesRegex(ValueError, 'UW1 escape'):
+            wire.decode(wire.MAGIC + b'}')
+        for data in (b'}*}\n]' * 2, bytes(10)):
+            self.assertEqual(wire.decode(uw1(wire.TX, data[:9])), bytes([wire.TX]) + data[:9])
+
     def test_crc_length_and_capacity(self):
         packet = blink(300, 125, 10, 100, 0xffffffff, 14)
         self.assertEqual(len(packet), 127)
