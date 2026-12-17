@@ -187,18 +187,15 @@ static void usbd_user_ev_handler(app_usbd_event_type_t event)
 
 static bool deca_usb_transmit(unsigned char *tx_buffer, int size)
 {
-    ret_code_t ret;
-
-    for (int i = 0; i < 1; i++)
-    {
-        tx_pending = true;
-        ret = app_usbd_cdc_acm_write(&m_app_cdc_acm, tx_buffer, size);
-        if (ret != NRF_SUCCESS)
-        {
-            break;
-        }
-    }
-    return ret == NRF_SUCCESS;
+    /* Set before submitting so an immediate TX_DONE cannot be lost. A
+     * rejected request owns no buffer and will not get its own callback. */
+    if (tx_pending)
+        return false;
+    tx_pending = true;
+    if (app_usbd_cdc_acm_write(&m_app_cdc_acm, tx_buffer, size) == NRF_SUCCESS)
+        return true;
+    tx_pending = false;
+    return false;
 }
 
 static void deca_usb_init(CommRxCallback callback)
@@ -236,7 +233,8 @@ static void deca_usb_init(CommRxCallback callback)
 
 static bool isTxBufferEmpty(void)
 {
-    return tx_pending == false;
+    /* A previous port session can still own the endpoint after DTR changes. */
+    return !tx_pending && !nrf_drv_usbd_ep_is_busy(CDC_ACM_DATA_EPIN);
 }
 
 static uint32_t getPortSession(void)

@@ -109,12 +109,20 @@ def verify(path):
     chunks = []
 
     def transmit(cpu, address, size, context):
-        buf, n = cpu.reg_read(UC_ARM_REG_R0), cpu.reg_read(UC_ARM_REG_R1)
+        buf, n = cpu.reg_read(UC_ARM_REG_R1), cpu.reg_read(UC_ARM_REG_R2)
         assert buf == symbols["ubuf"]["st_value"] and 0 < n <= capacity
         chunks.append(bytes(cpu.mem_read(buf, n)))
-        stub(cpu, address, size, 1)
+        stub(cpu, address, size, status)
 
-    addr = symbols["deca_usb_transmit"]["st_value"] & ~1
+    addr = symbols["nrfx_usbd_ep_is_busy"]["st_value"] & ~1
+    busy = False
+
+    def endpoint(cpu, address, size, context):
+        stub(cpu, address, size, int(busy))
+
+    cpu.hook_add(UC_HOOK_CODE, endpoint, None, addr, addr)
+    addr = symbols["app_usbd_cdc_acm_write"]["st_value"] & ~1
+    status = 0
     cpu.hook_add(UC_HOOK_CODE, transmit, None, addr, addr)
     for length in (1, capacity - 1, capacity, capacity + 1, 1137, 3263, size - 1):
         payload = random.randbytes(length)
@@ -134,6 +142,26 @@ def verify(path):
             consumed = min(i * capacity, length)
             assert unpack("<HH", cpu.mem_read(ring - 4, 4)) == (head, (tail + consumed) % size)
     print(f"USB flush verified: 7 lengths, {capacity} bytes per submission")
+
+    # Exercise the real HAL. No completion arrives for a rejected submission.
+    for failure in (8, 17):
+        chunks.clear()
+        payload = random.randbytes(1137)
+        cpu.mem_write(ring - 4, pack("<HH", len(payload), 0) + payload)
+        cpu.mem_write(pending, b'\x00')
+        cpu.mem_write(symbols["ubuf"]["st_value"], b'X' * len(payload))
+        for busy, status, calls, consumed in [(True, 0, 0, 0), (False, failure, 1, 0),
+                                               (False, 0, 2, len(payload))]:
+            cpu.reg_write(UC_ARM_REG_SP, 0x20020000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x7fff1)
+            cpu.emu_start(symbols["flush_report_buf"]["st_value"], 0x7fff0, count=500000)
+            assert cpu.reg_read(UC_ARM_REG_PC) == 0x7fff0
+            assert chunks == [payload] * calls
+            assert unpack("<HH", cpu.mem_read(ring - 4, 4)) == (len(payload), consumed)
+            assert cpu.mem_read(pending, 1)[0] == int(consumed != 0)
+            if busy:
+                assert cpu.mem_read(symbols["ubuf"]["st_value"], len(payload)) == b'X' * len(payload)
+    print("USB retry verified: busy endpoint, two rejection codes, intact payload")
 
 
 if __name__ == "__main__":
