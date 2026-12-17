@@ -129,6 +129,54 @@ class MultiTagTests(unittest.TestCase):
                     for fix in fixes:
                         np.testing.assert_allclose(fix[2:4], point, atol=.03)
 
+    def test_scheduled_blinks_recover_after_asymmetric_loss(self):
+        """한 태그의 RX1 또는 RX3 보고만 여러 바퀴 빠져도 다른 태그와 독립적으로 복구한다."""
+        period = round(.005 / U)
+        point = np.array([.4, .5])
+        flight = np.rint(np.linalg.norm(ANCHORS - point, axis=1) / CNT_M).astype(int).tolist()
+        for missing, lost in (('RX1', 6400), ('RX3', 256)):
+            with self.subTest(missing=missing, lost=lost):
+                tr = Tracker(0., 0., CONFIG, make_xy_solver(ANCHORS), compare_prediction=True)
+                resume = 20 + lost
+                for step in range(resume + 20):
+                    sync = WRAP + (step - 10) * period
+                    # 복귀 직후 32비트 Sync ID도 순환한다.
+                    sid = (step - resume - 5) % 2**32
+                    frame = (header(sid % 256, 1) + b'\xa7\x01' + sid.to_bytes(4, 'big')
+                             + pack('<BBHHHHHHH', 0xa9, 1, 12, 5, 400, 2, 600, 3, 2000) + b'\0\0')
+                    for i, role in enumerate(CONFIG.slaves, 1):
+                        receive(tr, role, sync + i*2000 + round(tr.tau[role]), frame)
+                    tx = wire.TX_HEADER.pack(sid, (sync % WRAP).to_bytes(5, 'little'))
+                    process_position_report(CONFIG.master, wire.decode(uw1(wire.TX, tx)), tr)
+
+                    for mac, delay in ((2, .0006), (3, .002)):
+                        sent = sync + flight[0] + round(delay / U)
+                        offset = mac * 345678
+                        packet = blink(mac, step % 256, sent-period+offset if step else 0,
+                                       sync+flight[0]+offset, sid, count=2)
+                        for i, role in enumerate(ROLES):
+                            if mac == 2 and role == missing and 20 <= step < resume:
+                                continue
+                            receive(tr, role, sent + flight[i] + i*2000, packet)
+
+                    if step in (19, resume - 1, resume, resume + 19):
+                        rows = tr.drain_tagged()
+                        fixes = [fix for mac, fix, _ in rows if mac == 2]
+                        if step == 19:
+                            self.assertTrue(fixes)
+                        elif step == resume - 1:
+                            self.assertEqual(sum(mac == 3 for mac, _, _ in rows), lost)
+                            self.assertEqual(len(fixes), int(missing != 'RX1'))
+                        elif step == resume:
+                            self.assertFalse(fixes)
+                        else:
+                            self.assertGreaterEqual(len(fixes), 17)
+                            self.assertEqual(fixes[-1][1], (step - 1) % 256)
+                            for fix in fixes:
+                                np.testing.assert_allclose(fix[2:4], point, atol=.03)
+                self.assertEqual(tr.stat['tag_reacquire'], int(missing == 'RX1'))
+                self.assertEqual(tr.by_mac[3].stat['tag_reacquire'], 0)
+
     def test_scanner_counts_binary_traffic(self):
         reader = SerialReader(None)
         body = wire.RX_HEADER.pack(bytes(5), 0, -7000, -7300) + blink(300, 7, 1, 10, 3)
