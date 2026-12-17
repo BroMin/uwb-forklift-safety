@@ -192,6 +192,7 @@ class SensorLog:
         """
         self.on_sensor = on_sensor
         self.on_anchor_batch = None
+        self.on_tag_batch = None
         self.lock      = RLock()
         self._closed   = False
 
@@ -280,11 +281,19 @@ class SensorLog:
                 key = first, stamp
                 if key in recent:
                     return True
+                if self._closed:
+                    raise ValueError("닫힌 센서 로그입니다.")
                 axes_batch = wire.blink_axes(frame)
-                for i, xyz in enumerate(axes_batch):
-                    self.publish("imu", anchor, frame[2], ts, xyz_mg=list(xyz), tag_mac=mac,
-                                 sample_seq=(first+i) & 65535, sample_us=(stamp + i*1000000//hz) & 0xffffffff,
-                                 sample_hz=hz, dropped=lost)
+                samples = [dict(wall_s=time.time(), blink_seq=frame[2], anchor=anchor, xyz_mg=list(xyz),
+                                sample_seq=(first+i) & 65535, sample_us=(stamp + i*1000000//hz) & 0xffffffff,
+                                sample_hz=hz, dropped=lost)
+                           for i, xyz in enumerate(axes_batch)]
+                self.save_tag_batch(mac, anchor, ts, samples)
+                if self.on_tag_batch is not None:
+                    self.on_tag_batch(mac, anchor, samples)
+                elif self.on_sensor is not None:
+                    for row in samples:
+                        self.on_sensor(dict(kind='imu', tag_mac=mac, rx_ts40=ts, **row))
                 self.latest_accel = time.monotonic(), frame[2], axes_batch[-1]
                 recent[key] = None
                 if len(recent) > 128:
@@ -298,6 +307,11 @@ class SensorLog:
             if primary:
                 self.latest_accel = time.monotonic(), frame[2], axes
         return True
+
+    def save_tag_batch(self, mac, anchor, ts, samples):
+        """행 단위 저장기에 태그별 첫 수신 묶음을 전달한다."""
+        for row in samples:
+            self.save_sensor(dict(kind='imu', tag_mac=mac, rx_ts40=ts, **row), None)
 
     def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float, tag_mac=TAG_MAC) -> None:
         """LSTN에 들어 있는 태그 신호 세기 [dBm]를 실시간 뷰어에 전달한다."""

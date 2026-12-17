@@ -328,6 +328,20 @@ class WebViewer:
             self._graph_revision += 1
             self._updates.notify_all()
 
+    def publish_tag_batch(self, mac: int, anchor: str, samples: list[dict]):
+        """최초 수신한 태그 IMU를 태그와 수신 앵커 이력에 함께 추가한다."""
+        if not samples or anchor not in SENSOR_ANCHORS:
+            return
+        with self._updates:
+            tag = self._history(mac)
+            cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
+            for series in (tag._imu[anchor], tag._tag_imu):
+                series.extend(samples)
+                while series and series[0]['wall_s'] < cutoff:
+                    series.popleft()
+            self._graph_revision += 1
+            self._updates.notify_all()
+
     def publish_sensor(self, row):
         """row (dict)의 CIR 또는 IMU 기록을 실시간 화면에 반영한다."""
         parsed = sensor_record(row)

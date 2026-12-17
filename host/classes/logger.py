@@ -117,14 +117,22 @@ class Logger(SensorLog):
         self.write_entry(kind, row["anchor"], row["wall_s"], payload)
 
     def save_anchor_batch(self, anchor, ts, samples):
+        """앵커 자체 IMU는 MAC 0으로 저장한다."""
+        self._write_imu_batch('timed_anchor_imu', 0, anchor, ts, samples)
+
+    def save_tag_batch(self, mac, anchor, ts, samples):
+        """태그 IMU는 최초 수신 앵커와 MAC을 함께 저장한다."""
+        self._write_imu_batch('tag_imu', mac, anchor, ts, samples)
+
+    def _write_imu_batch(self, kind, mac, anchor, ts, samples):
         """표본별 시각·순번·CRC를 보존해 한 UW1 묶음을 한 번에 쓴다."""
         def records():
             for row in samples:
-                info = SAMPLE_INFO.pack(0, row['sample_seq'], row['sample_us'], row['sample_hz'], row['dropped'])
+                info = SAMPLE_INFO.pack(mac, row['sample_seq'], row['sample_us'], row['sample_hz'], row['dropped'])
                 imu = IMU.pack(row['blink_seq'], ts, *row['xyz_mg'])
-                yield pack_record('timed_anchor_imu', anchor, row['wall_s'], info + imu)
+                yield pack_record(kind, anchor, row['wall_s'], info + imu)
 
-        self.write_entry('timed_anchor_imu', anchor, None, records(), count=len(samples))
+        self.write_entry(kind, anchor, None, records(), count=len(samples))
 
     def write_entry(self, kind, anchor, wall, payload, *, count=None):
         """단건 또는 이미 포장된 레코드 묶음을 쓰고 64건 경계를 지나는 쓰기를 계측한다."""

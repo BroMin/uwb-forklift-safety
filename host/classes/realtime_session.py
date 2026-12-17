@@ -636,6 +636,7 @@ class RealtimeSession:
                 self.sensors = SensorLog(on_sensor=self.viewer.publish_sensor)
             if isinstance(self.sensors, SensorLog):
                 self.sensors.on_anchor_batch = self.viewer.publish_anchor_batch
+                self.sensors.on_tag_batch = self.viewer.publish_tag_batch
             resources.callback(self.sensors.close)
             self.viewer.system_status.snapshot()
             self.print_start(registered.get('TAG'), tag_port)

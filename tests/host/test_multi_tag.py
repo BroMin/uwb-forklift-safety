@@ -59,6 +59,7 @@ class MultiTagTests(unittest.TestCase):
         with TemporaryDirectory() as path:
             viewer = WebViewer(CONFIG)
             with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
+                log.on_tag_batch = viewer.publish_tag_batch
                 log.on_anchor_batch = viewer.publish_anchor_batch
                 before = viewer._graph_revision
                 with patch.object(log.stream, 'write', wraps=log.stream.write) as write:
@@ -192,6 +193,27 @@ class MultiTagTests(unittest.TestCase):
                 self.assertEqual(state['latest_imu']['anchor'], 'RX2')
                 self.assertEqual(state['latest_imu']['sample_seq'], 12)
                 self.assertEqual(set(state['signal']), set(ROLES))
+
+    def test_tag_batch_preserves_rows_with_one_write_and_notification(self):
+        viewer = WebViewer(CONFIG)
+        frame = blink(300, 125, 10, 100, 100, 14)
+        with TemporaryDirectory() as path:
+            with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
+                log.on_tag_batch = viewer.publish_tag_batch
+                before = viewer._graph_revision
+                with patch.object(log.stream, 'write', wraps=log.stream.write) as write:
+                    for role in ROLES:
+                        log.record_accel(role, 77, frame)
+                    self.assertEqual(write.call_count, 1)
+                self.assertEqual(viewer._graph_revision, before + 1)
+                self.assertEqual(log.record_count, 14)
+            live = viewer.snapshot(query={'tag': ['300']})
+            playback = LogPlayback(log.path)
+            rows = playback.snapshot(playback.duration, tag_mac=300)['imu']
+            self.assertEqual(live['imu'], [sensor_record(row)[2] for row in rows])
+            self.assertEqual(len(rows), 14)
+            self.assertEqual(rows[-1]['sample_seq'], 10)
+            self.assertEqual(rows[-1]['sample_us'], 32244)
 
     def test_duplicate_key_uses_sensor_time_and_sample_number_with_bounded_history(self):
         rows = []
