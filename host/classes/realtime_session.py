@@ -530,16 +530,19 @@ class RealtimeSession:
 
     def publish_performance(self, *, measure: bool = False) -> dict | None:
         """웹에 새 성능·통신 집계를 전달한다. measure가 참이면 집계 시간 [ns]도 잰다."""
-        if self.performance is None:
+        modules = self.metrics.module_summary if self.metrics is not None else None
+        if self.performance is None and not modules:
             return None
         started = time.monotonic_ns()
-        snapshot = dict(self.performance.snapshot())
+        snapshot = dict(self.performance.snapshot()) if self.performance is not None else {}
+        if modules:
+            snapshot['modules'] = modules
         if self.communication is not None:
             snapshot['communication'] = self.communication.snapshot(now_ns=started)
             with self.tracker.lock:
                 snapshot['communication']['queues'] = {'blinks': len(self.tracker.ready),
                                                          'fixes': len(self.tracker.fixes)}
-        if measure:
+        if measure and self.performance is not None:
             self.performance.observe('performance.snapshot', started, time.monotonic_ns())
         self.viewer.publish_performance(snapshot)
         return snapshot

@@ -2,20 +2,23 @@
 
 from binascii import crc_hqx
 from collections import deque
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import csv
 from dataclasses import replace
 import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from host.classes import realtime_session as runtime
+from host.classes.log_library import LogPlayback
+from host.classes.logger import Logger
+from host.classes.web_viewer import WebViewer
 from host.classes.performance_monitor import (
     FIELDS, HEADER, HOST, MAGIC, NA, SAMPLE, MonitorCommand, PerformanceMonitor, decode_batch, export_metrics,
 )
@@ -173,6 +176,51 @@ class PerformanceTests(unittest.TestCase):
                 out.write(b'abc')
             export_metrics(sink.path)
             self.assertIn('3바이트', (sink.path/'report.md').read_text(encoding='utf8'))
+
+    def test_module_summary_replay_preserves_older_host_only_records(self):
+        cfg = parse_run_config(DEFAULT_RUN_CONFIG)
+        host = {'checkpoints_ns': {'program_start': 0, 'first_report': 1000000}}
+        modules = {'RX1': {'records': 8, 'queued_us': [400, 520]}}
+        with TemporaryDirectory() as tmp:
+            with closing(Logger(tmp, cfg)) as log, patch('host.classes.logger.time.time', side_effect=[10, 11]):
+                log.record_counters({'performance': host})
+                log.record_counters({'performance': dict(host, modules=modules)})
+            viewer = WebViewer(cfg, playback=LogPlayback(log.path))
+            query = {'performance': ['1']}
+            old = viewer.snapshot(0, query=query)['performance']
+            self.assertNotIn('modules', old)
+            self.assertEqual(old['elapsed_ms'], {'first_report': 1})
+            self.assertEqual(viewer.snapshot(1, query=query)['performance']['modules'], modules)
+
+    def test_module_summary_without_host_timing(self):
+        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, uwb_performance_monitor=True,
+                      host_performance_monitor=False)
+        args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
+        session = runtime.RealtimeSession(args, cfg, SimpleNamespace(lock=Lock(), stat={}))
+        session.sensors = SensorLog()
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), closing(PerformanceMonitor(tmp, {}, {})) as sink:
+            session.metrics = sink
+            sink.batch('RX1', encode(record(cir_us=321), record(id=2, queue_fail=1, queued_us=1, done_us=2)))
+            sink.batch('TAG', encode(record(flags=16 | 256 | 512)))
+            sink.tick(emit=False)
+            session.logger = Mock()
+            session.save_counters()
+            logged = session.logger.record_counters.call_args.args[0]['performance']
+            query = {'performance': ['1']}
+            current = session.viewer.snapshot(query=query)['performance']
+            self.assertNotIn('performance', session.viewer.snapshot())
+            self.assertNotIn('communication', current)
+            self.assertEqual(current['modules'], logged['modules'])
+            anchor = current['modules']['RX1']
+            self.assertEqual(anchor['queued_us'], [740, 740])
+            self.assertEqual(anchor['done_us'], [998, 998])
+            self.assertEqual(anchor['cir_us'], [321, 321])
+            self.assertEqual(anchor['queue_fail'], 1)
+            self.assertEqual(current['modules']['TAG']['tx_late'], 1)
+            sink.tick(emit=False)
+            session.publish_performance()
+            self.assertNotIn('queued_us', session.viewer.snapshot(query=query)['performance']['modules']['RX1'])
+            self.assertEqual(logged['modules']['RX1']['queued_us'], [740, 740])
 
     def test_realtime_session_monitor_with_web_and_logging_disabled(self):
         cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, uwb_performance_monitor=True,

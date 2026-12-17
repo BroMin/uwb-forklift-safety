@@ -136,6 +136,7 @@ class PerformanceMonitor:
                              firmware_sample=SAMPLE.format, missing_u32=NA, host_format=HOST.format)
         self.stats = defaultdict(Counter)
         self.window = defaultdict(list)
+        self.module_summary = {}
         self.last_seq = {}
         self.acks = {}
         self.last_id = {}
@@ -258,10 +259,15 @@ class PerformanceMonitor:
         lines = [f'\n[PERF] CPU {window["PI", "cpu_pct"][-1]:.1f}%  좌표 {fixes:.1f}/s  단위 µs']
         if memory is not None:
             lines[0] += f'  RSS {memory / 1048576:.1f} MiB'
+        modules = {}
         for role, counts in sorted(totals.items()):
             speed = (counts['usb_bytes'] - self.ports.get(role, 0)) / seconds
             self.ports[role] = counts['usb_bytes']
             self.value('usb_Bps', speed, role)
+            if counts['records']:
+                keys = ('tx_failed', 'tx_late', 'tx_rejected') if counts['tag'] else (
+                    'cir_captured', 'cir_request', 'queue_fail')
+                modules[role] = {key: counts[key] for key in ('records', 'drops', *keys)}
             if counts['tag']:
                 lines.append(f'{role}  누적 {counts["records"]}  송신 실패 {counts["tx_failed"]}'
                              f'  시각 경과 {counts["tx_late"]}  예약 거절 {counts["tx_rejected"]}'
@@ -271,10 +277,14 @@ class PerformanceMonitor:
             for key in ('ready_us', 'queued_us', 'done_us', 'cir_us', 'wait_us'):
                 series = window[role, key]
                 if series:
-                    details.append(f'{key[:-3]} {np.mean(series):.0f}/{np.percentile(series, 99):.0f}')
+                    mean, p99 = round(float(np.mean(series))), round(float(np.percentile(series, 99)))
+                    modules[role][key] = [mean, p99]
+                    details.append(f'{key[:-3]} {mean}/{p99}')
             lines.append(f'{role}  누적 {counts["records"]}  CIR {counts["cir_captured"]}/{counts["cir_request"]}'
                          f'  큐 실패 {counts["queue_fail"]}  계측 누락 {counts["drops"]}'
                          f'  손상 {counts["bad_frames"]}  USB {speed/1000:.1f} KB/s  평균/P99  ' + '  '.join(details))
+        # 콘솔과 뷰어가 같은 1초 집계를 사용한다. 이전 로그에 전달한 값은 수정하지 않는다.
+        self.module_summary = modules
         summary = '\n'.join(lines)
         if not emit:
             return summary

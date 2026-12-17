@@ -167,7 +167,7 @@ def normalize_view(view: dict | None) -> dict | None:
 
 
 def performance_record(snapshot: dict | None) -> dict | None:
-    """성능 스냅샷의 시작 지연과 단계별 통계 [ms], 통신 집계를 반환한다."""
+    """호스트 지연 [ms], 모듈 계측 [µs]과 통신 집계를 뷰어에 전달한다."""
     if not isinstance(snapshot, dict):
         return None
 
@@ -197,9 +197,27 @@ def performance_record(snapshot: dict | None) -> dict | None:
                         row[f'{key}_ms'] = value / 1e6
                 durations[name] = row
     communication = communication_record(snapshot.get('communication'))
-    if not elapsed_ms and not durations and communication is None:
+    #[3]: 이전 로그에는 모듈 계측이 없다. 시간은 평균과 P99 순서다.
+    modules = {}
+    source = snapshot.get('modules')
+    if isinstance(source, dict):
+        for role in (*SENSOR_ANCHORS, 'TAG'):
+            row = source.get(role)
+            if not isinstance(row, dict) or type(row.get('records')) is not int or not 0 < row['records'] <= sys.maxsize:
+                continue
+            values = {key: row[key] for key in ('records', 'drops', 'queue_fail', 'cir_captured', 'cir_request',
+                                                'tx_failed', 'tx_late', 'tx_rejected')
+                      if type(row.get(key)) is int and 0 <= row[key] <= sys.maxsize}
+            for key in ('ready_us', 'queued_us', 'done_us', 'cir_us', 'wait_us'):
+                pair = row.get(key)
+                if isinstance(pair, list) and len(pair) == 2 and all(type(v) is int and 0 <= v < 0xffffffff for v in pair):
+                    values[key] = pair
+            modules[role] = values
+    if not elapsed_ms and not durations and communication is None and not modules:
         return None
     record = dict(elapsed_ms=elapsed_ms, durations=durations)
+    if modules:
+        record['modules'] = modules
     if communication is not None:
         record['communication'] = communication
     return record
