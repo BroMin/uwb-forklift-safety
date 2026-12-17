@@ -70,6 +70,13 @@ canvas[tabindex]:active{cursor:grabbing}
 #performance-panel h2,#performance-panel h3{font-size:14px;margin:0 0 6px;font-weight:600}
 #performance-panel details{min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
 #performance-panel summary{padding:10px 12px;cursor:pointer;font-weight:600}
+#host-metrics[open]>summary,#module-metrics[open]>summary{color:var(--accent)}
+#host-metrics>details{border:0;border-top:1px solid var(--border);border-radius:0}
+#host-metrics>details>summary{padding-left:20px;font-size:13px}
+#module-metrics table{min-width:0;font-size:12px}
+#module-metrics th,#module-metrics td{padding:5px 3px;white-space:normal;word-break:keep-all;overflow-wrap:normal}
+#module-metrics .metrics-note{word-break:keep-all}
+#module-metrics .metrics-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr))}
 .metrics-content{padding:0 8px 8px;font-size:13px}
 .metrics-content>p{margin:0;color:#a6a398}
 .metrics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
@@ -257,27 +264,34 @@ b{font-weight:500;color:#fff}
     </details>
     <section id=performance-panel aria-labelledby=performance-title>
       <h2 id=performance-title>성능 지표</h2>
-      <details id=system-panel hidden>
-        <summary>시스템 상태 · 수신 호스트</summary>
-        <div class=metrics-content><p>시스템 상태 확인 중</p></div>
-      </details>
-      <details id=position-summary open>
-        <summary>측위 요약</summary>
-        <div class=metrics-content>
-          <div class=metrics-scroll>
-            <table class=metrics-position aria-label="측위 요약">
-              <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
-              <tbody id=position-values></tbody>
-            </table>
+      <details id=host-metrics open>
+        <summary>호스트</summary>
+        <details id=system-panel hidden open>
+          <summary>시스템 상태</summary>
+          <div class=metrics-content><p>시스템 상태 확인 중</p></div>
+        </details>
+        <details id=position-summary open>
+          <summary>측위 요약</summary>
+          <div class=metrics-content>
+            <div class=metrics-scroll>
+              <table class=metrics-position aria-label="측위 요약">
+                <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
+                <tbody id=position-values></tbody>
+              </table>
+            </div>
           </div>
-        </div>
+        </details>
+        <details id=startup-panel>
+          <summary>시작</summary>
+          <div class=metrics-content></div>
+        </details>
+        <details id=runtime-panel>
+          <summary>런타임</summary>
+          <div class=metrics-content></div>
+        </details>
       </details>
-      <details id=startup-panel>
-        <summary>시작</summary>
-        <div class=metrics-content></div>
-      </details>
-      <details id=runtime-panel>
-        <summary>런타임</summary>
+      <details id=module-metrics>
+        <summary>UWB 모듈</summary>
         <div class=metrics-content></div>
       </details>
       <details id=communication-panel>
@@ -308,7 +322,10 @@ trailSlider.value=trailNumber.value=mapTrail;
 const startupPanel=document.getElementById('startup-panel');
 const runtimePanel=document.getElementById('runtime-panel');
 const communicationPanel=document.getElementById('communication-panel');
-const metricsPanels=[startupPanel,runtimePanel,communicationPanel];
+const hostMetrics=document.getElementById('host-metrics');
+const moduleMetrics=document.getElementById('module-metrics');
+const moduleMonitor=MODULE_MONITOR_JSON;
+const metricsPanels=[startupPanel,runtimePanel,moduleMetrics,communicationPanel];
 const performanceEnabled=PERFORMANCE_ENABLED_JSON;
 const mapMode=document.getElementById('map-mode');
 const mapOrigin=document.getElementById('map-origin');
@@ -591,7 +608,7 @@ function stats(series){
   }));
 }
 function drawPositionSummary(visible){
-  if(positionSummary.open)stats(firstPositionSeries(visible??positionSeries(latestFrame)));
+  if(metricVisible(positionSummary))stats(firstPositionSeries(visible??positionSeries(latestFrame)));
 }
 function drawPositions(){
   const visible=positionSeries(sensorFrame);
@@ -1000,31 +1017,53 @@ function refresh(){
   nextReplayFrame=nextReplayPerformance=-Infinity;
   scheduleTick();
 }
+function metricVisible(panel){
+  return !panel.closest('[hidden],details:not([open])');
+}
+function needsMetrics(panel){
+  return metricVisible(panel) && (duration!==null || (panel===moduleMetrics?moduleMonitor:performanceEnabled));
+}
 function drawPerformance(snapshot){
   const anchors=Object.keys(A);
   const waiting=duration!==null?'이 시점까지 저장된 성능 지표가 없습니다.'
     :performanceEnabled?'성능 지표 수집 대기':'성능 분석 꺼짐';
-  if(startupPanel.open){
-    if(snapshot)renderStartup(startupPanel,snapshot,anchors);
+  const host=snapshot && (Object.keys(snapshot.elapsed_ms).length || Object.keys(snapshot.durations).length || snapshot.communication);
+  if(metricVisible(startupPanel)){
+    if(host)renderStartup(startupPanel,snapshot,anchors);
     else metricsMessage(startupPanel,waiting);
   }
-  if(runtimePanel.open){
-    if(snapshot)renderRuntime(runtimePanel,snapshot,anchors);
+  if(metricVisible(runtimePanel)){
+    if(host)renderRuntime(runtimePanel,snapshot,anchors);
     else metricsMessage(runtimePanel,waiting);
   }
-  if(communicationPanel.open){
+  if(metricVisible(moduleMetrics)){
+    if(snapshot?.modules)renderModules(moduleMetrics,snapshot.modules);
+    else metricsMessage(moduleMetrics,duration!==null?'이 시점에 기록된 UWB 모듈 계측이 없습니다.':
+      moduleMonitor?'모듈 계측 수신 대기':'모듈 계측이 꺼져 있습니다. run.config에서 uwb_performance_monitor를 true로 설정하고 realtime을 다시 실행하세요.');
+  }
+  if(metricVisible(communicationPanel)){
     if(snapshot?.communication)renderCommunication(communicationPanel,snapshot.communication);
     else metricsMessage(communicationPanel,duration!==null?'이 시점에 기록된 통신 계측이 없습니다.':waiting);
   }
 }
-for(const panel of metricsPanels){
-  panel.ontoggle=()=>{
-    if(!panel.open)return;
-    metricsMessage(panel,'성능 지표 읽는 중');
+function refreshMetrics(){
+  if(metricsPanels.some(needsMetrics)){
     performanceRevision=-1;
     refresh();
+  }else drawPerformance(null);
+}
+for(const panel of metricsPanels){
+  panel.ontoggle=()=>{
+    if(!metricVisible(panel))return;
+    if(needsMetrics(panel))metricsMessage(panel,'성능 지표 읽는 중');
+    refreshMetrics();
   };
 }
+hostMetrics.ontoggle=()=>{
+  if(!metricVisible(hostMetrics))return;
+  drawPositionSummary();
+  if(startupPanel.open || runtimePanel.open)refreshMetrics();
+};
 function resetMap(){
   rotation.yaw=-0.62;
   rotation.pitch=0.88;
@@ -1186,7 +1225,7 @@ async function tick(){
   //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
   const replay=duration!==null;
   const t=replay?elapsed():0;
-  const showMetrics=metricsPanels.some(panel=>panel.open);
+  const showMetrics=metricsPanels.some(needsMetrics);
   const fetchFrame=!replay || t>=nextReplayFrame;
   const fetchMetrics=showMetrics && (!replay || t>=nextReplayPerformance);
   if(replay){
