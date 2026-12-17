@@ -34,6 +34,7 @@ typedef struct {
 wire_stats_t wire_stats(void);
 uint32_t usb_report_session(void);
 error_e queue_observed_report(uint8_t *data, int len, bool best_effort, perf_sample_t *p);
+void try_flush_before_cir(void);
 void try_queue_usb_report(uint8_t *data, int len);
 bool bandwidth_test_queue(uint8_t *frame, int size, bool uart);
 bool bandwidth_test_tx_idle(bool uart);

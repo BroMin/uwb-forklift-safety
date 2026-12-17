@@ -398,19 +398,33 @@ error_e port_tx_msg(uint8_t *str, int len)
     return (ret);
 }
 
+static void copy_tx_span(uint8_t *dst, const uint8_t *src, unsigned len)
+{
+    /* Constant sizes allow word transfers even on unaligned ring offsets. */
+    while (len >= 16U)
+    {
+        memcpy(dst, src, 16U);
+        src += 16U;
+        dst += 16U;
+        len -= 16U;
+    }
+    if (len)
+        memcpy(dst, src, len);
+}
+
 /**
  * @brief FLUSH should have higher priority than reporter_instance.print().
  * This shall be called periodically from process, which can not be locked,
  * i.e. from independent high priority thread / timer etc.
  */
-error_e flush_report_buf(void)
+static error_e flush_pending(unsigned timeout)
 {
     int size = sizeof(txHandle.Report.buf) / sizeof(txHandle.Report.buf[0]);
     int chunk;
     error_e ret = _NO_ERR;
 
     /* Check if buffer available. */
-    if (qmutex_lock(tx_buffer_mutex, QOSAL_WAIT_FOREVER) != QERR_SUCCESS)
+    if (qmutex_lock(tx_buffer_mutex, timeout) != QERR_SUCCESS)
     {
         return _ERR;
     }
@@ -440,14 +454,11 @@ error_e flush_report_buf(void)
         const int capacity = uart ? UART_TX_CHUNK_SIZE : (int)sizeof(ubuf);
         chunk = MIN(capacity, len);
 
-        for (int i = 0; i < chunk; i++)
-        {
-            ubuf[i] = txHandle.Report.buf[tail];
-            tail = (tail + 1) & (size - 1);
-        }
-
-        len -= chunk;
-
+        int first = MIN(chunk, size - tail);
+        copy_tx_span(ubuf, txHandle.Report.buf + tail, first);
+        if (first < chunk)
+            copy_tx_span(ubuf + first, txHandle.Report.buf, chunk - first);
+        tail = (tail + chunk) & (size - 1);
         txHandle.Report.tail = tail;
 
         if (uart)
@@ -497,3 +508,16 @@ exit:
     qmutex_unlock(tx_buffer_mutex);
     return ret;
 }
+
+error_e flush_report_buf(void)
+{
+    return flush_pending(QOSAL_WAIT_FOREVER);
+}
+
+#ifdef USB_ENABLE
+void try_flush_before_cir(void)
+{
+    /* The regular flush thread remains responsible for busy endpoints. */
+    (void)flush_pending(0);
+}
+#endif

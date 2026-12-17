@@ -234,6 +234,8 @@ static void report_pending_cir(const rx_listener_pckt_t *p, perf_sample_t *obs)
         return;
     if (c->samples && c->session == cir_session && listener_get_cir())
     {
+        /* Overlap the short RX/IMU USB transfer with building the CIR. */
+        try_flush_before_cir();
         uint32_t started = obs ? perf_now() : 0;
         memcpy(c->line, p->msg.data+7, 2);
         c->line[2] = p->msg.data[2];
