@@ -14,10 +14,20 @@ class ScheduleTests(unittest.TestCase):
                              f'SCHED 9 20 400 2:{delay} 3:{delay+2000}\r'.encode())
         self.assertEqual(schedule_command(1, 5, 400, {'2': 0, '3': 2000}),
                          b'SCHED 1 5 400 2:0 3:2000\r')
-        for slots in ({'2': -1}, {'2': False}, {'2': 0, '3': 0}, {'2': 0, '3': 1999},
-                      {'2': 1, '3': 2000}, {'2': 0, '3': 2001}):
+        for slots in ({'2': -1}, {'2': False}, {'2': 0, '3': 0}, {'2': 0, '3': 99},
+                      {'2': 1, '3': 100}, {'2': 0, '3': 4901}):
             with self.assertRaises(ValueError):
                 schedule_command(1, 5, 400, slots)
+
+    def test_minimum_period_and_gaps(self):
+        slots = {'3': 900, '2': 800}
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, sync_period_ms=1, tag_delays_us=slots))
+        self.assertEqual(schedule_command(1, config.sync_period_ms, 400, config.tag_delays_us),
+                         b'SCHED 1 1 400 2:800 3:900\r')
+        for period, delays in [(0, {'2': 0}), (1001, {'2': 0}), (1, {'2': 901}),
+                               (1, {'2': 801, '3': 900}), (1, {'2': 2000})]:
+            with self.assertRaises(ValueError):
+                schedule_command(1, period, 400, delays)
 
     def test_capacity_and_guard(self):
         for n in (1, 2, 5, 10, 25):
@@ -26,7 +36,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(len(cmd.split()), 4+n)
             self.assertEqual(cmd.split()[4], b'2:2000')
         for period, hz, slots in [(20, 1344, {'2': 2000}), (35, 400, {'2': 2000}),
-                                  (20, 50, {'2': 2000, '3': 3999}), (20, 50, {'2': 17001}),
+                                  (20, 50, {'2': 2000, '3': 2099}), (20, 50, {'2': 19901}),
                                   (20, 50, {'1': 2000}), (20, 50, {'02': 2000}),
                                   (55, 0, dict(delays, **{'27': 52000}))]:
             with self.assertRaises(ValueError):

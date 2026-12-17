@@ -244,11 +244,11 @@ b{font-weight:500;color:#fff}
           <output id=cir-window-status class=graph-meta></output>
         </form>
         <form id=tag-settings>
-          <label>Sync 주기 <input id=tag-period type=number min=5 max=1000 required value=20> ms</label>
+          <label>Sync 주기 <input id=tag-period type=number min=1 max=1000 required value=20> ms</label>
           <label>IMU Hz <select id=tag-imu><option>0</option><option>10</option><option>25</option><option>50</option><option>100</option><option>200</option><option selected>400</option></select></label>
           <label>MAC:지연(µs) <input id=tag-slots required size=27 value="2:2000" placeholder="2:0 3:4000" aria-describedby="delay-help"></label>
           <button id=apply-tag type=submit disabled>적용</button>
-          <small id=delay-help class=graph-meta>0은 준비 즉시 송신 · 양수는 Sync 수신 기준 · 예약 시각을 놓치면 이번 Blink 생략</small>
+          <small id=delay-help class=graph-meta>0은 준비 즉시 송신 · 양수는 Sync 수신 기준 · 예약 시각을 놓치면 이번 Blink 생략 · 태그 간 및 다음 Sync까지 최소 100µs · 짧은 간격은 충돌 및 누락 가능</small>
           <output id=tag-settings-status class=graph-meta></output>
         </form>
         <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
