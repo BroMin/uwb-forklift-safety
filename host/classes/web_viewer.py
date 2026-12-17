@@ -39,7 +39,14 @@ def imu_window(samples, wall: float, since=None) -> dict:
     if since is not None and since <= wall:
         cutoff = max(cutoff, since)
     start = bisect_left(samples, cutoff, hi=end, key=key)
-    rows = samples[start:end] if isinstance(samples, list) else list(islice(samples, start, end))
+    if isinstance(samples, list):
+        rows = samples[start:end]
+    elif start > len(samples) - end:
+        # 증분 조회는 deque의 뒤에서 시작해 이미 보낸 수천 개 표본을 건너뛰지 않는다.
+        rows = list(islice(reversed(samples), len(samples) - end, len(samples) - start))
+        rows.reverse()
+    else:
+        rows = list(islice(samples, start, end))
     return dict(samples=rows, latest=samples[end - 1] if end else None)
 
 
@@ -339,6 +346,15 @@ class WebViewer:
                 series.extend(samples)
                 while series and series[0]['wall_s'] < cutoff:
                     series.popleft()
+            self._graph_revision += 1
+            self._updates.notify_all()
+
+    def publish_binary_cir(self, mac: int, anchor: str, record: dict):
+        """UW1에서 검증한 CIR은 호스트가 만든 Base64를 다시 풀지 않고 표시한다."""
+        if anchor not in SENSOR_ANCHORS:
+            return
+        with self._updates:
+            self._history(mac)._cir[anchor] = record
             self._graph_revision += 1
             self._updates.notify_all()
 

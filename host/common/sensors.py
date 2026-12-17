@@ -193,6 +193,7 @@ class SensorLog:
         self.on_sensor = on_sensor
         self.on_anchor_batch = None
         self.on_tag_batch = None
+        self.on_binary_cir = None
         self.lock      = RLock()
         self._closed   = False
 
@@ -207,11 +208,21 @@ class SensorLog:
             mac, seq, raw, start, fp, rsl, fsl = wire.CIR_HEADER.unpack_from(packet, 1)
             iq = packet[1+wire.CIR_HEADER.size:]
             window = dict(zip(CIR_WINDOW_KEYS, (start, fp, rsl, fsl)))
-            if not valid_cir_geometry(len(iq)//6, window):
+            samples, remainder = divmod(len(iq), CIR_SAMPLE_BYTES)
+            if remainder or not valid_cir_geometry(samples, window):
                 return False
-            payload = base64.b64encode(iq).decode('ascii') if self.on_sensor else None
-            self.publish('cir', anchor, seq, int.from_bytes(raw, 'little'), tag_mac=mac,
-                         iq=iq, samples=len(iq)//6, iq48_base64=payload, **window)
+            payload = base64.b64encode(iq).decode('ascii') if self.on_sensor or self.on_binary_cir else None
+            ts = int.from_bytes(raw, 'little')
+            if self.on_binary_cir is not None:
+                with self.lock:
+                    if self._closed:
+                        raise ValueError("닫힌 센서 로그입니다.")
+                    record = dict(wall_s=time.time(), blink_seq=seq, rx_ts40=ts, iq48_base64=payload, **window)
+                    self.save_sensor(dict(kind='cir', anchor=anchor, tag_mac=mac, samples=samples, **record), iq)
+                    self.on_binary_cir(mac, anchor, record)
+            else:
+                self.publish('cir', anchor, seq, ts, tag_mac=mac, iq=iq,
+                             samples=samples, iq48_base64=payload, **window)
             self.cir_counts[anchor] += 1
             self.latest_cir[anchor] = seq, payload
             return True

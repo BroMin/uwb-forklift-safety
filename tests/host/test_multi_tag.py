@@ -16,7 +16,7 @@ from host.classes.realtime_session import handle_anchor_report
 from host.common.binlog import read_log_header, read_records
 from host.common.sensors import SensorLog
 from host.classes.tracker import Tracker
-from host.classes.web_viewer import WebViewer
+from host.classes.web_viewer import WebViewer, sensor_record
 from host.common import telemetry as wire
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.constants import U, CNT_M, WRAP
@@ -59,7 +59,6 @@ class MultiTagTests(unittest.TestCase):
         with TemporaryDirectory() as path:
             viewer = WebViewer(CONFIG)
             with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
-                log.on_tag_batch = viewer.publish_tag_batch
                 log.on_anchor_batch = viewer.publish_anchor_batch
                 before = viewer._graph_revision
                 with patch.object(log.stream, 'write', wraps=log.stream.write) as write:
@@ -165,6 +164,7 @@ class MultiTagTests(unittest.TestCase):
         monitor, controls = Mock(), Mock()
         with TemporaryDirectory() as path, patch.object(wire, 'blink_axes', wraps=wire.blink_axes) as decode:
             with closing(Logger(path, CONFIG, on_sensor=viewer.publish_sensor)) as log:
+                log.on_tag_batch = viewer.publish_tag_batch
                 for i, first in enumerate(('RX3', 'RX2')):
                     packet = bytearray(blink(2, 125, 10, 100, 100))
                     packet[33:39] = pack('<HI', (65533 + i*8) % 65536, (0xffffff00 + i*20000) % 2**32)
@@ -229,10 +229,24 @@ class MultiTagTests(unittest.TestCase):
             log.record_accel('RX1', i, packet)
         self.assertEqual(len(log.imu_batches[2]), 128)
 
+    def test_verified_cir_matches_normal_callback_without_decoding_base64_again(self):
+        viewer = WebViewer(CONFIG)
+        log = SensorLog(on_sensor=viewer.publish_sensor)
+        log.on_binary_cir = viewer.publish_binary_cir
+        data = wire.CIR_HEADER.pack(300, 125, bytes(5), 10, 11*64, -7000, -7300) + bytes(range(12))
+        packet = wire.decode(uw1(wire.CIR, data))
+        with patch('host.common.sensors.base64.b64decode', side_effect=AssertionError):
+            self.assertTrue(log.record_binary('RX3', packet))
+            self.assertFalse(log.record_binary('RX3', packet[:-1]))
+        row = viewer.snapshot(query={'tag': ['300']})['cir']['RX3']
+        self.assertEqual(sensor_record(dict(kind='cir', anchor='RX3', samples=2, **row))[2], row)
+        self.assertEqual(log.status()[2]['RX3'], (125, row['iq48_base64']))
+
     def test_live_and_recorded_sensor_isolation(self):
         with TemporaryDirectory() as path:
             viewer = WebViewer(CONFIG)
             log = Logger(path, CONFIG, on_sensor=viewer.publish_sensor)
+            log.on_binary_cir = viewer.publish_binary_cir
             try:
                 for mac in (2, 300):
                     packet = blink(mac, 125, 10, 100, 100, 14)

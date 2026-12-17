@@ -75,6 +75,8 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(history['latest']['wall_s'], 40)
         dense = [{'wall_s': time} for time in range(51)]
         self.assertEqual(imu_window(dense, 45)['samples'], dense[35:46])
+        for wall, since in ((45, 41), (45, 45), (20, 14), (55, 51), (60, None)):
+            self.assertEqual(imu_window(deque(dense), wall, since), imu_window(dense, wall, since))
 
     def test_legacy_blink_and_non_tag_frame_do_not_report_acceleration(self):
         frame = tag_frame()
