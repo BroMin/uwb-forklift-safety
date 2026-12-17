@@ -60,7 +60,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
   #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
   #position,#sidebar{grid-column:1/-1}
 }
-canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
 canvas[tabindex]:active{cursor:grabbing}
 #map,#ts{width:100%}
@@ -68,9 +68,10 @@ canvas[tabindex]:active{cursor:grabbing}
 #ts,.imu-chart{height:100%;min-height:0}
 .graph-caption{display:flex;align-items:baseline;justify-content:space-between;gap:4px 10px;min-width:0}
 .graph-caption :is(h2,h3){font-size:14px;font-weight:600;margin:0}
-.graph-meta{color:#a6a398;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
-.graph-meta.stale{color:#f0997b}
-.graph-panel{margin:0;padding:8px;min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+.graph-tag{color:var(--accent);overflow-wrap:anywhere}
+.graph-meta{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
+.graph-meta.stale{color:var(--warn)}
+.graph-panel{margin:0;padding:8px;min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
 .graph-panel canvas{border:0;border-radius:0}
 #position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
 #position-title{margin-right:auto}
@@ -78,20 +79,24 @@ canvas[tabindex]:active{cursor:grabbing}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
-.predicted{color:#85b7eb}.unpredicted{color:#efbd6c}
-#comparison-status:not(:empty){display:block;margin-top:6px;color:#a6a398}
+#position-series .swatch{display:inline-flex;gap:5px;align-items:center}
+:is(#position-series,.graph-caption) input[type=color]{width:23px;height:19px;padding:1px 2px;background:var(--control);border:1px solid var(--swatch);border-radius:5px;cursor:pointer}
+:is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch-wrapper{padding:1px}
+:is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch{border:none;border-radius:2px}
+#map-controls select{max-width:16ch}
+#comparison-status:not(:empty){display:block;margin-top:6px;color:var(--muted)}
 #map-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
 #map-controls label{display:flex;align-items:center;gap:5px}
-#trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:#c9c7bd}
-#trail-slider{flex:1;min-width:0;max-width:260px;accent-color:#85b7eb}
-#trail-number{width:5em;box-sizing:border-box;background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
-:is(#map-controls,.graph-caption) :is(button,select){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+#trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
+#trail-slider{flex:1;min-width:0;max-width:260px;accent-color:var(--accent)}
+#trail-number{width:5em;box-sizing:border-box;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
+:is(#map-controls,.graph-caption) :is(button,select){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
 .graph-caption :is(button,select){cursor:pointer}
-#postprocessing-status{display:block;margin:5px 0;color:#a6a398;font-size:12px}
+#postprocessing-status{display:block;margin:5px 0;color:var(--muted);font-size:12px}
 #postprocessing-status:empty{display:none}
 #performance-panel{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
 #performance-panel h2,#performance-panel h3{font-size:14px;margin:0 0 6px;font-weight:600}
-#performance-panel details{min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+#performance-panel details{min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
 #performance-panel summary{padding:10px 12px;cursor:pointer;font-weight:600}
 #host-metrics[open]>summary,#module-metrics[open]>summary{color:var(--accent)}
 #host-metrics>details{border:0;border-top:1px solid var(--border);border-radius:0}
@@ -101,27 +106,27 @@ canvas[tabindex]:active{cursor:grabbing}
 #module-metrics .metrics-note{word-break:keep-all}
 #module-metrics .metrics-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr))}
 .metrics-content{padding:0 8px 8px;font-size:13px}
-.metrics-content>p{margin:0;color:#a6a398}
+.metrics-content>p{margin:0;color:var(--muted)}
 .metrics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.metrics-group{min-width:0;padding:8px;border:1px solid #3a3a30;border-radius:5px}
+.metrics-group{min-width:0;padding:8px;border:1px solid var(--border);border-radius:5px}
 .metrics-wide{grid-column:1 / -1}
 .metrics-scroll{overflow-x:auto}
 .metrics-content table{width:100%;min-width:390px;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
-.metrics-content th,.metrics-content td{padding:5px;border-bottom:1px solid #3a3a30;text-align:center;vertical-align:middle}
+.metrics-content th,.metrics-content td{padding:5px;border-bottom:1px solid var(--border);text-align:center;vertical-align:middle}
 .metrics-content .metrics-timing{min-width:440px;table-layout:fixed}
 .metrics-timing thead th:first-child{width:33%}
 .metrics-timing thead th:last-child{width:14.5%}
 .metrics-content .metrics-traffic{min-width:700px;table-layout:fixed}
 .metrics-traffic th[rowspan]{width:18%}
-.metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid #58584b}
+.metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid var(--outline)}
 .metrics-content th{font-weight:500}
-.metrics-content thead,.metrics-total{background:#26261e}
+.metrics-content thead,.metrics-total{background:var(--selected)}
 #system-panel table{min-width:0;white-space:normal}
 #system-panel td{font-variant-numeric:tabular-nums}
 .metrics-content .metrics-position{min-width:0;table-layout:fixed;white-space:normal}
 .metrics-position th:first-child{width:32%}
 .metrics-position td{word-break:keep-all}
-.metrics-note{font-size:12px;color:#a6a398;margin:6px 0 0}
+.metrics-note{font-size:12px;color:var(--muted);margin:6px 0 0}
 @media(max-width:940px),(min-width:1200px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
 #imu,#cir{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0;container-type:inline-size}
 #imu{grid-template-rows:auto repeat(5,minmax(0,1fr))}
@@ -139,8 +144,9 @@ canvas[tabindex]:active{cursor:grabbing}
 .cir-panel{display:grid;grid-template-rows:auto minmax(0,1fr);gap:6px}
 .cir-plot{position:relative;min-height:0}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
-.cir-power{flex-basis:100%;font-size:11px;color:#a6a398;font-variant-numeric:tabular-nums}
-.cir-panel .graph-caption{flex-wrap:wrap}
+.cir-power{flex-basis:100%;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cir-panel .graph-caption,.imu-panel .graph-caption{flex-wrap:wrap;gap:2px 6px}
+.cir-panel h3,.imu-panel h3,#twr-palette{min-width:0;max-width:100%}
 @container (max-width:280px){
   .graph-panel{padding:6px}
   .graph-caption :is(h2,h3){font-size:12px}
@@ -155,33 +161,33 @@ canvas[tabindex]:active{cursor:grabbing}
   #trail-controls{margin:5px 0}
   #comparison-status:not(:empty){margin:0;font-size:12px}
 }
-b{font-weight:500;color:#fff}
-.warn{color:#f0997b}
+b{font-weight:500;color:var(--strong)}
+.warn{color:var(--warn)}
 
-#record-picker,#playback{margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#record-picker,#playback{margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 #record-picker[hidden],#playback[hidden]{display:none}
-#record-picker button,#record-picker select,#playback button,#playback select{background:#303028;border:1px solid #58584b;border-radius:5px;color:#e8e6dd;padding:6px 10px;font:inherit}
+#record-picker button,#record-picker select,#playback button,#playback select{background:var(--control);border:1px solid var(--outline);border-radius:5px;color:var(--text);padding:6px 10px;font:inherit}
 #record-picker select{max-width:100%;min-width:150px}
 #record-picker button{cursor:pointer}
-#raw-log{color:#85b7eb}
-#catalog-status{color:#a6a398}
+#raw-log{color:var(--accent)}
+#catalog-status{color:var(--muted)}
 #playback button{min-width:78px;cursor:pointer}
-#playback input{flex:1;min-width:150px;accent-color:#85b7eb}
+#playback input{flex:1;min-width:150px;accent-color:var(--accent)}
 #playback output{font-variant-numeric:tabular-nums}
-#notice:not(:empty){margin:10px 14px 0;color:#f0997b}
-#device-controls{margin-bottom:14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#notice:not(:empty){margin:10px 14px 0;color:var(--warn)}
+#device-controls{margin-bottom:14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 #device-controls[hidden],#control-code-row[hidden]{display:none}
 #device-controls>summary{padding:9px 12px;cursor:pointer;font-weight:600}
 .device-options{display:grid;gap:10px;padding:0 10px 10px;font-size:13px}
 .device-options :is(label,form,fieldset,input){min-width:0;max-width:100%;box-sizing:border-box}
-.device-options form{border-top:1px solid #3a3a30;padding-top:10px}
+.device-options form{border-top:1px solid var(--border);padding-top:10px}
 #tag-slots{flex:1 1 12ch}
 #control-message:empty{display:none}
 .device-options label,.device-options form{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
-.device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid #3a3a30;border-radius:5px;margin:0;padding:4px 7px}
-.device-options :is(button,select,input:not([type=checkbox])){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+.device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid var(--border);border-radius:5px;margin:0;padding:4px 7px}
+.device-options :is(button,select,input:not([type=checkbox])){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
 #tag-period,#cir-before,#cir-after{width:9ch}
-#control-message{color:#efbd6c}
+#control-message{color:var(--message)}
 </style>
 </head>
 <body>
@@ -211,6 +217,10 @@ b{font-weight:500;color:#fff}
     <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
     <button type=button id=open-columns disabled>모두 열기</button>
   </div>
+  <div id=tag-controls>
+    <label>태그 <select id=tag-select><option value=all>전체</option></select></label>
+    <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
+  </div>
   <div id=graph-actions>
       <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
         <select id=refresh-hz>
@@ -230,13 +240,15 @@ b{font-weight:500;color:#fff}
       <h2 id=position-title>위치</h2>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
-      <label class=predicted><input id=show-predicted type=checkbox checked>예측 적용</label>
-      <label class=unpredicted><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
+      <span class=swatch><label><input id=show-predicted type=checkbox checked>예측 적용</label>
+        <input type=color id=predicted-color value="#85b7eb" aria-label="선택 태그 예측 적용 색상" title="선택 태그 예측 적용 색상"></span>
+      <span class=swatch><label><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
+        <input type=color id=unpredicted-color value="#efbd6c" aria-label="선택 태그 예측 미적용 색상" title="선택 태그 예측 미적용 색상"></span>
+      <label><input id=show-tag-ids type=checkbox checked>태그 ID</label>
       <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
       <label><input id=auto-scale type=checkbox>자동 스케일</label>
     </div>
     <div id=map-controls>
-      <label>태그 MAC <select id=tag-select><option>2</option></select></label>
       <label>보기 <select id=map-mode><option value=2d>2D</option><option value=3d>3D</option></select></label>
       <label>원점 <select id=map-origin><option value=config>설정 원점</option><option value=centroid>앵커 중심</option></select></label>
       <button type=button id=reset-map>보기 초기화</button>
@@ -251,7 +263,10 @@ b{font-weight:500;color:#fff}
     <output id=comparison-status role=status></output>
     <output id=postprocessing-status role=status></output>
     <figure id=twr-panel class=graph-panel>
-      <figcaption class=graph-caption><h2>TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2><span id=twr-series class=graph-meta></span></figcaption>
+      <figcaption class=graph-caption>
+        <div class=line-palette id=twr-palette><h2><span class=graph-tag></span> TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2></div>
+        <span id=twr-series class=graph-meta></span>
+      </figcaption>
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
@@ -267,8 +282,8 @@ b{font-weight:500;color:#fff}
        aria-label="IMU와 CIR 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <section id=cir aria-labelledby=cir-title>
     <header class=graph-caption>
-      <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
-      <label><input id=cir-sync type=checkbox> X축 연동</label>
+      <h2 id=cir-title><span class=graph-tag></span> CIR 크기 · 표본 번호</h2>
+        <label><input id=cir-sync type=checkbox> X축 연동</label>
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
@@ -348,10 +363,15 @@ const twrSeries=document.getElementById('twr-series');
 const positionSummary=document.getElementById('position-summary');
 const positionValues=document.getElementById('position-values');
 const GRAPH_WINDOW=GRAPH_WINDOW_JSON;
-const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
 const sensorAnchors=['RX1','RX2','RX3','RX4'];
 const SPAN=SPAN_JSON, TRAIL_MAX=TRAIL_MAX_JSON, POSITION_LIMIT=POSITION_LIMIT_JSON;
 const trailSlider=document.getElementById('trail-slider'), trailNumber=document.getElementById('trail-number');
+const viewKey='uwb.viewer.options.v1';
+const viewOptions=readSettings(viewKey);
+function saveOption(name,value){
+  viewOptions[name]=value;
+  try{localStorage.setItem(viewKey,JSON.stringify(viewOptions));}catch{}
+}
 let mapTrail=Math.max(1,Math.min(TRAIL_MAX,TRAIL_JSON));
 trailSlider.value=trailNumber.value=mapTrail;
 const startupPanel=document.getElementById('startup-panel');
@@ -385,10 +405,90 @@ const mapView=new CanvasView(map,drawPositions,{
   }
 });
 const twrView=new CanvasView(ts,drawPositions,{horizontalOnly:true});
-const predicted={toggle:document.getElementById('show-predicted'), label:'예측 적용',
-                 color:'#85b7eb', rgb:'133,183,235', comparison:false};
-const unpredicted={toggle:document.getElementById('show-unpredicted'), label:'예측 미적용',
-                   color:'#efbd6c', rgb:'239,189,108', comparison:true};
+const predicted={toggle:document.getElementById('show-predicted'),label:'예측 적용',comparison:false};
+const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'예측 미적용',comparison:true};
+const tagNames=TAG_NAMES_JSON;
+const tagSelect=document.getElementById('tag-select'), detailTag=document.getElementById('detail-tag');
+const showIds=document.getElementById('show-tag-ids');
+const pointColors=['predicted-color','unpredicted-color'].map(id=>document.getElementById(id));
+const graphThemes={
+  dark:{
+    key:'uwb.map-style.v1',
+    palette:[['#85b7eb','#efbd6c'],['#5dcaa5','#ff91b3'],['#c7a2ff','#e7e276'],
+             ['#63d9ee','#ff906a'],['#c2df7d','#e794ec']],
+    grid:'#35352c',ticks:'#aba89d',origin:'#6b6b5e',anchor:'#ef9f27',reference:'#e24b4a',marker:'#cf9bef'
+  },
+};
+const validColor=value=>typeof value==='string' && /^#[0-9a-f]{6}$/i.test(value);
+function readSettings(key){
+  try{
+    const saved=JSON.parse(localStorage.getItem(key));
+    if(saved && typeof saved==='object' && !Array.isArray(saved))return saved;
+  }catch{}
+  return {};
+}
+for(const theme of Object.values(graphThemes)){
+  const style=theme.style=readSettings(theme.key);
+  if(!style.lines || typeof style.lines!=='object' || Array.isArray(style.lines))style.lines={};
+}
+const visibilityKey='uwb.map-visibility.v1';
+const visibility=readSettings(visibilityKey);
+showIds.checked=(visibility.ids??graphThemes.dark.style.ids)!==false;
+let chartTheme,mapKey,mapStyle,imuColors;
+function loadTheme(){
+  chartTheme=graphThemes.dark;
+  mapKey=chartTheme.key;
+  mapStyle=chartTheme.style;
+  const [first,second]=chartTheme.palette;
+  imuColors=[first[0],second[0],first[1]];
+  // 테마 전환 시에만 CSS 색상을 읽어 Canvas에서 재사용한다.
+  const css=getComputedStyle(document.documentElement);
+  for(const key of ['page','panel','text','secondary'])chartTheme[key]=css.getPropertyValue('--'+key).trim();
+}
+loadTheme();
+function tagColor(mac,index){
+  const color=mapStyle[mac]?.[index];
+  const palette=chartTheme.palette;
+  return validColor(color)?color:palette[(mac-2)%palette.length][index];
+}
+function tagName(mac){return tagNames[mac]??'MAC '+mac;}
+function detailMac(){return Number(tagSelect.value==='all'?detailTag.value:tagSelect.value);}
+function syncTagColors(){
+  document.getElementById('detail-control').hidden=tagSelect.value!=='all';
+  pointColors.forEach((input,i)=>{input.value=tagColor(detailMac(),i);});
+}
+let preferredTag=viewOptions.tag;
+if(!Number.isInteger(preferredTag) || preferredTag<2 || preferredTag>=65535)preferredTag=2;
+function setTagOptions(macs){
+  const all=tagSelect.value==='all', mac=detailMac();
+  const selected=macs.includes(preferredTag)?preferredTag:macs.includes(mac)?mac:macs[0];
+  const options=()=>macs.map(k=>new Option(tagNames[k]?tagName(k)+' ('+k+')':tagName(k),k));
+  tagSelect.replaceChildren(new Option('전체','all'),...options());
+  detailTag.replaceChildren(...options());
+  tagSelect.value=all?'all':String(selected);
+  detailTag.value=String(selected);
+  syncTagColors();
+}
+setTagOptions([preferredTag]);
+if(viewOptions.allTags===false){
+  tagSelect.value=String(preferredTag);
+  syncTagColors();
+}
+function storeStyle(){
+  try{localStorage.setItem(mapKey,JSON.stringify(mapStyle));}catch{}
+}
+function saveMapStyle(){
+  storeStyle();
+  drawPositions();
+}
+for(const input of pointColors)input.oninput=()=>{
+  mapStyle[detailMac()]=pointColors.map(color=>color.value);
+  saveMapStyle();
+};
+showIds.onchange=()=>{
+  try{localStorage.setItem(visibilityKey,JSON.stringify({ids:showIds.checked}));}catch{}
+  drawPositions();
+};
 const comparisonStatus=document.getElementById('comparison-status');
 const imuSection=document.getElementById('imu');
 const imuSync=document.getElementById('imu-sync');
@@ -398,7 +498,7 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   const figure=document.createElement('figure');
   figure.className='graph-panel imu-panel';
   figure.dataset.anchor=primary?'TAG':anchor;
-  const heading=primary?'<h3>태그 가속도 · mg</h3>':'<h3>'+anchor+' 가속도 · mg</h3>';
+  const heading=primary?'<h3><span class="graph-tag">태그</span> 가속도 · mg</h3>':'<h3>'+anchor+' 가속도 · mg</h3>';
   const values=['x','y','z'].map(axis=>
     '<div class="imu-axis imu-'+axis+'"><b>'+axis.toUpperCase()+'</b>'+
     '<output aria-label="'+axis.toUpperCase()+' 가속도">—</output></div>').join('');
@@ -424,7 +524,7 @@ let lastCirView=null;
 const cirPanels=sensorAnchors.map(name=>{
   const panel=document.createElement('figure');
   panel.className='graph-panel cir-panel';
-  panel.innerHTML='<figcaption class="graph-caption"><h3>'+name+'</h3><span class="graph-meta">수신 대기</span>'+
+  panel.innerHTML='<figcaption class="graph-caption"><h3><span><span class="graph-tag">태그</span> → '+name+'</span></h3><span class="graph-meta">수신 대기</span>'+
     '<span class="cir-power">RSL — · FSL —</span></figcaption>'+
     '<div class="cir-plot"><canvas width="380" height="150" role="img" aria-label="'+name+' CIR 그래프"></canvas></div>';
   cirSection.append(panel);
@@ -451,10 +551,10 @@ cirSync.onchange=()=>{
 };
 if(cirSync.checked)cirSync.onchange();
 
-function positionSeries(frame){
+function positionSeries(frame,mac=frame.tag_mac??2){
   return [
-    {...predicted,points:frame.pts,twr:frame.twr??[],rows:frame.rows??0,bad:frame.bad??0},
-    {...unpredicted,points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
+    {...predicted,mac,color:tagColor(mac,0),points:frame.pts,twr:frame.twr??[],rows:frame.rows??0,bad:frame.bad??0},
+    {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
   ].filter(series=>series.toggle.checked);
 }
 
@@ -500,8 +600,8 @@ function drawMap(visible){
   if(showAxes.checked){
     const origin=P(ox,oy);
     const length=b.half*.68;
-    const axes=[['X','#85B7EB',P(ox+length,oy)],['Y','#5DCAA5',P(ox,oy+length)]];
-    if(is3d)axes.push(['Z','#EFBD6C',P(ox,oy,length*.6)]);
+    const axes=[['X',imuColors[0],P(ox+length,oy)],['Y',imuColors[1],P(ox,oy+length)]];
+    if(is3d)axes.push(['Z',imuColors[2],P(ox,oy,length*.6)]);
     for(const [label,color,end] of axes){
       mc.strokeStyle=mc.fillStyle=color;
       line(origin,end);
@@ -511,41 +611,38 @@ function drawMap(visible){
   for(const series of visible){
     const rec=series.points.slice(-mapTrail);
     series.off=0;
+    mc.fillStyle=series.color;
     rec.forEach((p,i)=>{
       const [x,y]=P(p[1],p[2]);
       if(mapOffscreen(x,y)){series.off++;return;}
       const f=rec.length>1?i/(rec.length-1):1;
-      mc.fillStyle='rgba('+series.rgb+','+(0.15+0.75*f)+')';
+      mc.globalAlpha=0.15+0.75*f;
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
       else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
   }
-  for(const [mac,point] of Object.entries(sensorFrame.latest_tags??{})){
-    if(Number(mac)===sensorFrame.tag_mac || sensorFrame.server_time-point[0]>2)continue;
-    const [x,y]=P(point[1],point[2]);
-    if(mapOffscreen(x,y))continue;
-    mc.fillStyle='hsl('+((Number(mac)*137)%360)+' 70% 70%)';
-    mc.beginPath();mc.arc(x,y,5,0,Math.PI*2);mc.fill();
-    mc.fillText('T'+mac,x+7,y-6);
-  }
+  mc.globalAlpha=1;
   if(TRUE){
-    mc.strokeStyle='#E24B4A';mc.lineWidth=2;
+    mc.strokeStyle=chartTheme.reference;mc.lineWidth=2;
     const [x,y]=P(...TRUE);
     mc.beginPath();mc.moveTo(x-9,y);mc.lineTo(x+9,y);
     mc.moveTo(x,y-9);mc.lineTo(x,y+9);mc.stroke();
   }
   for(const [name,p] of Object.entries(A)){
     const [x,y]=P(...p);
-    mc.fillStyle='#EF9F27';mc.fillRect(x-5,y-5,10,10);
-    mc.fillStyle='#c9c7bd';mc.font='11px system-ui';
+    mc.fillStyle=chartTheme.anchor;mc.fillRect(x-5,y-5,10,10);
+    mc.fillStyle=chartTheme.secondary;mc.font='11px system-ui';
     mc.textAlign=p[0]<b.center[0]?'right':'left';
     mc.fillText(name,x+(p[0]<b.center[0]?-9:9),y+(p[1]<b.center[1]?12:-6));
   }
   mc.textAlign='left';
+  const labels=[];
   for(const series of visible){
     const last=series.points.at(-1);
     if(!last)continue;
     const [x,y]=P(last[1],last[2]);
+    if(mapOffscreen(x,y))continue;
+    if(showIds.checked)labels.push({x,y,text:tagName(series.mac),color:series.color});
     mc.strokeStyle=series.color;mc.lineWidth=2;
     if(series.comparison)mc.strokeRect(x-7,y-7,14,14);
     else{mc.beginPath();mc.arc(x,y,7,0,7);mc.stroke();}
@@ -553,11 +650,12 @@ function drawMap(visible){
   if(sensorFrame.view?.marker){
     const [x,y,z]=sensorFrame.view.marker;
     const [px,py]=P(x,y,z);
-    mc.strokeStyle='#CF9BEF';mc.lineWidth=2;
+    mc.strokeStyle=chartTheme.marker;mc.lineWidth=2;
     if(is3d && z)line(P(x,y),[px,py]);
     mc.beginPath();mc.moveTo(px,py-8);mc.lineTo(px+8,py);mc.lineTo(px,py+8);
     mc.lineTo(px-8,py);mc.closePath();mc.stroke();
   }
+  if(labels.length)drawTagLabels(mc,labels);
   return P;
 }
 function mapOffscreen(x,y){
@@ -652,7 +750,13 @@ function drawPositions(){
     return;
   }
   const visible=positionSeries(sensorFrame);
-  mapProjection=drawMap(visible);
+  const others=[];
+  if(tagSelect.value==='all'){
+    for(const [mac,trail] of Object.entries(sensorFrame.other_trails??{})){
+      others.push(...positionSeries(trail,Number(mac)).filter(s=>s.points.length && sensorFrame.server_time-s.points.at(-1)[0]<=2));
+    }
+  }
+  mapProjection=drawMap(others.concat(visible));
   drawTs(firstPositionSeries(visible));
   drawPositionSummary(sensorFrame===latestFrame?visible:undefined);
   let message='';
@@ -1221,7 +1325,13 @@ sidebar.addEventListener('columnopen',()=>{
   if(duration===null)refreshDeviceSettings();
   refreshMetrics();
 });
+const graphTagLabels=document.querySelectorAll('.graph-tag');
 function drawLatestGraphs(){
+  // 선택 직후에는 이전 그래프가 남아 있으므로 새 데이터와 함께 제목을 바꾼다.
+  if(latestFrame.tag_mac!==sensorFrame.tag_mac){
+    const id=tagName(latestFrame.tag_mac);
+    for(const label of graphTagLabels)label.textContent=id;
+  }
   sensorFrame=latestFrame;
   document.getElementById('postprocessing-status').textContent=sensorFrame.view?.status??'';
   drawPositions();
@@ -1246,6 +1356,9 @@ function mergeImu(frame,previous,since){
 function mergePositions(frame,previous){
   for(const name of ['pts','comparison']){
     if(frame[name])frame[name]=(previous[name]??[]).concat(frame[name]).slice(-frame.point_limit);
+    for(const [mac,trail] of Object.entries(frame.other_trails??{})){
+      if(trail[name])trail[name]=(previous.other_trails?.[mac]?.[name]??[]).concat(trail[name]).slice(-frame.point_limit);
+    }
   }
   const cutoff=frame.server_time-GRAPH_WINDOW;
   for(const name of ['twr','comparison_twr']){
@@ -1271,11 +1384,20 @@ function advanceTime(clock){
   else drawLatestGraphs();
 }
 
-const tagSelect=document.getElementById('tag-select');
-tagSelect.onchange=()=>{
+let tagChangePending=false;
+tagSelect.onchange=detailTag.onchange=()=>{
+  preferredTag=detailMac();
+  viewOptions.allTags=tagSelect.value==='all';
+  saveOption('tag',preferredTag);
+  refreshTag();
+};
+function refreshTag(){
+  tagChangePending=true;
+  if(tagSelect.value!=='all')detailTag.value=tagSelect.value;
+  syncTagColors();
   graphRevision=-1;
   refresh();
-};
+}
 async function tick(){
   timer=null;
   //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
@@ -1303,8 +1425,9 @@ async function tick(){
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
-    url.searchParams.set('tag',tagSelect.value);
-    const incremental=latestFrame.tag_mac===Number(tagSelect.value) &&
+    url.searchParams.set('tag',detailMac());
+    if(tagSelect.value==='all')url.searchParams.set('all','1');
+    const incremental=latestFrame.tag_mac===detailMac() &&
                       (replay?nextReplayFrame!==-Infinity:graphRevision!==-1);
     // 무수신 중 흘러간 화면 시각 대신 마지막 서버 응답을 기준으로 50ms 겹쳐 받는다.
     const imuSince=incremental?receivedWall-0.05:null;
@@ -1336,10 +1459,9 @@ async function tick(){
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
-      if(j.tags?.length && j.tags.join()!==Array.from(tagSelect.options,o=>o.value).join()){
-        tagSelect.replaceChildren(...j.tags.map(mac=>new Option(mac,mac)));
-        if(j.tags.includes(j.tag_mac))tagSelect.value=String(j.tag_mac);
-        else{tagSelect.onchange();return;}
+      if(j.tags?.length && j.tags.join()!==Array.from(detailTag.options,o=>o.value).join()){
+        setTagOptions(j.tags);
+        if(detailMac()!==j.tag_mac){refreshTag();return;}
       }
       if(j.points_delta)mergePositions(j,latestFrame);
       if(j.points_delta!==false && imuSince!==null && j.tag_mac===latestFrame.tag_mac && j.server_time>=imuSince){
@@ -1348,8 +1470,10 @@ async function tick(){
       receivedWall=j.server_time;
       frameClock=replay?t:performance.now()/1000;
       latestFrame=j;
-      if(graphsPaused)drawPositionSummary();
+      // 일시정지 중에도 사용자가 바꾼 태그는 한 번 그린 뒤 다시 멈춘다.
+      if(graphsPaused && !tagChangePending)drawPositionSummary();
       else drawLatestGraphs();
+      tagChangePending=false;
     }else if(!replay)advanceTime(performance.now()/1000);
     if(replay?fetchMetrics:j.performance_revision!==undefined){
       if(replay)nextReplayPerformance=j.next_performance??Infinity;

@@ -92,8 +92,8 @@ class CanvasView {
 function drawGrid(ctx,plot,labelX,labelY){
   const {left,right,top,bottom}=plot;
   ctx.font='11px system-ui';
-  ctx.strokeStyle='#35352c';
-  ctx.fillStyle='#aba89d';
+  ctx.strokeStyle=chartTheme.grid;
+  ctx.fillStyle=chartTheme.ticks;
   ctx.lineWidth=1;
   ctx.beginPath();
   ctx.textAlign='right';
@@ -147,6 +147,37 @@ function mapProjector(view,center,half,rotation=null){
   };
 }
 
+// 화면 경계 안에서 가까운 태그 ID가 서로 겹치지 않는 자리를 먼저 찾는다.
+function drawTagLabels(ctx,labels){
+  const {width,height}=ctx.canvas;
+  if(width<36 || height<26)return;
+  ctx.save();
+  ctx.font='600 12px system-ui';
+  ctx.textAlign='left';
+  ctx.textBaseline='middle';
+  const used=[];
+  for(const {x,y,text,color} of labels){
+    const w=Math.min(width-6,Math.ceil(ctx.measureText(text).width)+16);
+    let left,top;
+    place:for(const dy of [-29,10,-51,32,-73,54]){
+      for(const dx of [10,-w-10]){
+        left=Math.max(3,Math.min(width-w-3,x+dx));
+        top=Math.max(3,Math.min(height-22,y+dy));
+        if(!used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x) &&
+           !labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))break place;
+      }
+    }
+    used.push({x:left,y:top,right:left+w+2,bottom:top+21});
+    ctx.fillStyle=chartTheme.page;
+    ctx.fillRect(left,top,w,19);
+    ctx.fillStyle=color;
+    ctx.fillRect(left,top,3,19);
+    ctx.fillStyle=chartTheme.text;
+    ctx.fillText(text,left+8,top+9.5,w-13);
+  }
+  ctx.restore();
+}
+
 //[4]: 화면에 보이는 주요 격자와 원점 기준 거리 눈금
 function visibleGridLine(from,to,width,height){
   let start=0,end=1;
@@ -190,7 +221,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   const originLines=[];
   ctx.save();
   ctx.font='11px system-ui';
-  ctx.strokeStyle='#35352c';
+  ctx.strokeStyle=chartTheme.grid;
   ctx.lineWidth=1;
   ctx.beginPath();
   for(const [axis,[low,high]] of ranges.entries()){
@@ -248,7 +279,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
     }
   }
   if(originLines.length){
-    ctx.strokeStyle=highlightOrigin?'#6b6b5e':'#35352c';
+    ctx.strokeStyle=highlightOrigin?chartTheme.origin:chartTheme.grid;
     ctx.lineWidth=highlightOrigin?1.8:1;
     ctx.beginPath();
     for(const [from,to] of originLines){
@@ -259,8 +290,8 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   }
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  ctx.strokeStyle='#1c1c16';
-  ctx.fillStyle='#c9c7bd';
+  ctx.strokeStyle=chartTheme.panel;
+  ctx.fillStyle=chartTheme.secondary;
   ctx.lineWidth=3;
   for(const {text,left,y} of labels){
     ctx.strokeText(text,left,y);
