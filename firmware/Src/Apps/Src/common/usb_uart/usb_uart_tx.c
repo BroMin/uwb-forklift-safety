@@ -130,8 +130,11 @@ static error_e enqueue_tx_msg(uint8_t *str, int len, bool best_effort, perf_samp
     uint32_t started = p ? perf_now() : 0;
     const uint16_t size = sizeof(txHandle.Report.buf) / sizeof(txHandle.Report.buf[0]);
 
-    /* Check if buffer available, wait if not .*/
-    if (qmutex_lock(tx_buffer_mutex, best_effort ? 0 : USB_UART_MUTEX_TIMEMOUT_MS) != QERR_SUCCESS)
+    /* SDK waitForCommand echoes each key (or backspace) inside qirq_lock.
+     * It cannot wait for the interrupted owner of this mutex to run.
+     * Keep normal command replies on the existing timed path. */
+    bool echo = (len == 1 || (len == 3 && !memcmp(str, "\b \b", 3))) && __get_BASEPRI() != 0;
+    if (qmutex_lock(tx_buffer_mutex, (best_effort || echo) ? 0 : USB_UART_MUTEX_TIMEMOUT_MS) != QERR_SUCCESS)
     {
         return _ERR;
     }
