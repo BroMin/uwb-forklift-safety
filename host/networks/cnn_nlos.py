@@ -14,7 +14,7 @@ class Model(Weights):
     def predict(self, inputs):
         x = np.maximum(self.conv(inputs, 'conv2d'), 0)
         x = np.maximum(x[::2], x[1::2])
-        x = np.maximum(self.conv(x, 'conv2d_1'), 0)
+        x = np.maximum(self.conv(x, 'conv2d_1', block=5), 0)
         x = self.norm(self.conv(x, 'conv2d_2'), 4)
         x = self.norm(self.dense(x.ravel(), 'dense_1'), 5)
         x = np.maximum(self.dense(x, 'dense_2'), 0)

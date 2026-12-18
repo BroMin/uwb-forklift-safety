@@ -71,7 +71,7 @@ class Weights:
         mean, var = self.weights[key+'_2'], self.weights[key+'_3']
         return (np.maximum(x, 0)-mean)*(gain/np.sqrt(var+.001))+bias
 
-    def conv(self, x, key, stride=1):
+    def conv(self, x, key, stride=1, block=None):
         """시간 축 SAME 패딩. 짝수 크기 커널은 오른쪽에 한 표본 더 채운다."""
         w, b = self.pair(key)
         width = len(w)
@@ -79,7 +79,10 @@ class Weights:
         data = np.zeros((len(x)+pad, x.shape[1]), np.float32)
         data[pad//2:pad//2+len(x)] = x
         windows = sliding_window_view(data, width, axis=0)[::stride].transpose(0, 2, 1)
-        return windows.reshape(len(windows), -1) @ w.reshape(-1, len(b)) + b
+        # 큰 커널은 시간 축을 나눠 작은 행렬 곱으로 처리한다. BLAS 스레드 경쟁을 줄인다.
+        rows = block or len(windows)
+        out = windows.reshape(len(windows)//rows, rows, -1) @ w.reshape(-1, len(b))
+        return out.reshape(len(windows), len(b)) + b
 
     def upsample(self, x, key):
         """커널 5, 스트라이드 2인 전치 합성곱. 양쪽 패딩 1, 2를 제외한다."""
