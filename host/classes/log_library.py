@@ -14,10 +14,11 @@ from threading import Lock
 
 from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
+from ..common.imu_motion import ImuMotion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
-from .web_viewer import (LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
+from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
                          imu_window, normalize_view, sensor_log_record, twr_window)
 
 
@@ -69,6 +70,7 @@ class LogPlayback:
         self.imu = {name: [] for name in SENSOR_ANCHORS}
         self.tag_imu = []
         self.anchor_imu = {name: [] for name in SENSOR_ANCHORS}
+        self.imu_zeros = {}
         self.cir = {name: [] for name in SENSOR_ANCHORS}
         self.signal = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
@@ -86,6 +88,7 @@ class LogPlayback:
             self.duration = self.end_time - self.start_time
             for tag in self.tags.values():
                 tag.start_time, tag.end_time, tag.duration = self.start_time, self.end_time, self.duration
+            self._prepare_motion()
             return
         if fix_path is not None and not fix_path.is_symlink() and fix_path.is_file():
             self.filename = fix_path.name
@@ -108,6 +111,23 @@ class LogPlayback:
         self.start_time = min(bounds, default=0.0)
         self.end_time   = max(bounds, default=0.0)
         self.duration   = self.end_time - self.start_time
+        self._prepare_motion()
+
+    def _prepare_motion(self):
+        """원본 표본 순서대로 한 번만 계산하여 재생·되감기에 같은 값을 사용한다."""
+        streams = dict(self.anchor_imu)
+        for mac, tag in self.tags.items():
+            master = self.config.master if self.config else next((k for k, v in tag.imu.items() if v), 'RX1')
+            streams[mac] = tag.tag_imu or tag.imu[master]
+        for name, rows in streams.items():
+            motion = ImuMotion()
+            events = iter(sorted(self.imu_zeros.get(name, ()), key=itemgetter(0)))
+            event = next(events, None)
+            for row in rows:
+                while event and event[0] < row['wall_s']:
+                    motion.set_zero(event[1])
+                    event = next(events, None)
+                motion.update(row)
 
     def _tag(self, mac):
         """파일, 앵커 IMU와 성능 지표를 공유하고 태그별 인덱스만 분리한다."""
@@ -173,7 +193,17 @@ class LogPlayback:
                 elif record.kind == 'view':
                     try:
                         view = json.loads(record.payload)
-                        if isinstance(view, dict) and 'filter_result' in view:
+                        if isinstance(view, dict) and isinstance(view.get('imu_zero'), dict):
+                            for key, data in view['imu_zero'].items():
+                                if key != 'tag' and key not in self.anchor_imu:
+                                    continue
+                                if (isinstance(data, list) and len(data) == 2 and isinstance(data[1], list)
+                                        and len(data[1]) == 3 and type(data[0]) in (int, float)
+                                        and abs(data[0]) < 1e12
+                                        and all(type(x) in (int, float) and abs(x) <= 32768 for x in data[1])):
+                                    name = record.tag_mac if key == 'tag' else key
+                                    self.imu_zeros.setdefault(name, []).append(data)
+                        elif isinstance(view, dict) and 'filter_result' in view:
                             self._tag(record.tag_mac)._index_filter(record.wall, view['filter_result'])
                         else:
                             self._tag(record.tag_mac).views.append((record.wall, normalize_view(view)))
@@ -460,6 +490,7 @@ class LogPlayback:
             primary = imu_window(samples, wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
+            state['board_speed'] = board_window(self.anchor_imu, wall, imu_since, GRAPH_WINDOW_S)
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))

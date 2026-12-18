@@ -266,7 +266,8 @@ class MultiTagTests(unittest.TestCase):
             live = viewer.snapshot(query={'tag': ['300']})
             playback = LogPlayback(log.path)
             rows = playback.snapshot(playback.duration, tag_mac=300)['imu']
-            self.assertEqual(live['imu'], [sensor_record(row)[2] for row in rows])
+            self.assertEqual(live['imu'], [dict(sensor_record(row)[2], xyz_filtered_mg=row['xyz_filtered_mg'],
+                                                speed_mps=row['speed_mps']) for row in rows])
             self.assertEqual(len(rows), 14)
             self.assertEqual(rows[-1]['sample_seq'], 10)
             self.assertEqual(rows[-1]['sample_us'], 32244)

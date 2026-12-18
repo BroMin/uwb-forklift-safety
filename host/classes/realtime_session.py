@@ -647,6 +647,7 @@ class RealtimeSession:
                 if self.metrics is not None and isinstance(self.logger, Logger):
                     self.logger.metrics = self.metrics
                 self.sensors = self.logger
+                self.viewer.record_zero = self.logger.record_view
                 self.viewer.filename = self.logger.path.name
             else:
                 self.sensors = SensorLog(on_sensor=self.viewer.publish_sensor)

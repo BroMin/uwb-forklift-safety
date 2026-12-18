@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from .communication import communication_record
 from .system_status import SystemStatus
 from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
+from ..common.imu_motion import ImuMotion, board_speed, board_window, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, load_filters
@@ -59,6 +60,7 @@ def filter_sensors(wall, previous, imu, anchors, cir):
         return [row for row in rows if previous is None or row['wall_s'] > previous]
 
     return deepcopy(dict(imu=batch(imu), anchor_imu={k: batch(v) for k, v in anchors.items()},
+                         board_speed_mps=board_speed(anchors, wall),
                          cir={k: row for k, row in cir.items() if row['wall_s'] <= wall}))
 
 
@@ -244,6 +246,7 @@ class TagHistory:
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
+        self.motion = ImuMotion()
         self._cir     = {}
         self._signal  = {}
         self._view    = None
@@ -307,6 +310,8 @@ class WebViewer:
         self._trail   = trail
         self._tags = {}
         self._anchor_imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
+        self.anchor_motion = {anchor: ImuMotion() for anchor in SENSOR_ANCHORS}
+        self.record_zero = None
         self._performance = None
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
@@ -401,12 +406,42 @@ class WebViewer:
                 tag.append_filtered(wall, result, rsl)
                 return dict(selection=chain.selection, revision=self.filter_revision, result=result)
 
+    def zero_imu(self, body):
+        """선택 태그 또는 보드 전체에 직전 정지 구간의 영점을 적용한다."""
+        if not isinstance(body, dict) or set(body) != {'target'}:
+            raise ValueError('영점 대상을 지정하세요.')
+        target = body['target']
+        with self._updates:
+            if target == 'board':
+                streams = {k: (self.anchor_motion[k], v) for k, v in self._anchor_imu.items()}
+            elif type(target) is int and target in self._tags:
+                tag = self._tags[target]
+                streams = {'tag': (tag.motion, tag._tag_imu)}
+            else:
+                raise ValueError('선택한 태그의 IMU 수신을 기다려 주세요.')
+            now = time.time()
+            zeros = {k: recent_zero(rows, now) for k, (_, rows) in streams.items()}
+            missing = [k for k, xyz in zeros.items() if xyz is None]
+            if missing:
+                raise RuntimeError(', '.join(missing) + ' · 수신을 확인하고 1초간 정지한 뒤 다시 시도하세요.')
+            event = {}
+            for k, (motion, rows) in streams.items():
+                motion.set_zero(zeros[k])
+                event[k] = [rows[-1]['wall_s'], zeros[k]]
+        # 센서 기록기의 잠금과 뷰어 잠금을 동시에 잡지 않는다.
+        if self.record_zero is not None:
+            self.record_zero(now, {'imu_zero': event}, tag_mac=2 if target == 'board' else target)
+        return {'target': target, 'wall_s': now}
+
     def publish_anchor_batch(self, anchor: str, samples: list[dict]):
         """검증된 UW1 앵커 IMU 표본을 한 번에 추가하고 한 번만 갱신을 알린다."""
         if not samples or anchor not in self._anchor_imu:
             return
         with self._updates:
             series = self._anchor_imu[anchor]
+            samples = [row.copy() for row in samples]
+            for row in samples:
+                self.anchor_motion[anchor].update(row)
             series.extend(samples)
             cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
             while series and series[0]['wall_s'] < cutoff:
@@ -420,6 +455,9 @@ class WebViewer:
             return
         with self._updates:
             tag = self._history(mac)
+            samples = [row.copy() for row in samples]
+            for row in samples:
+                tag.motion.update(row)
             cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
             for series in (tag._imu[anchor], tag._tag_imu):
                 series.extend(samples)
@@ -452,8 +490,10 @@ class WebViewer:
                 tag._signal[anchor] = record
             else:
                 if kind == 'anchor_imu':
+                    self.anchor_motion[anchor].update(record)
                     series = (self._anchor_imu[anchor],)
                 elif 'sample_seq' in record or anchor == self.config.master:
+                    tag.motion.update(record)
                     series = (tag._imu[anchor], tag._tag_imu)
                 else:
                     series = (tag._imu[anchor],)
@@ -615,6 +655,7 @@ class WebViewer:
                     imu = imu_window(tag._tag_imu, now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
+                    state['board_speed'] = board_window(self._anchor_imu, now, since, GRAPH_WINDOW_S)
                     state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()
                                            if samples}
                 if tag._view is not None:
@@ -726,7 +767,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         """같은 출처와 제어 코드를 검증한 뒤 호스트 필터와 장치 명령을 분리한다."""
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-zero') or controls is None:
             self.send_error(404)
             return
         try:
@@ -744,7 +785,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             if not 0 < length <= limit or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
             body = json.loads(self.rfile.read(length))
-            result = viewer.set_filters(body) if self.path == '/filters' else controls.set(body)
+            if self.path == '/imu-zero':
+                result = viewer.zero_imu(body)
+            elif self.path == '/filters':
+                result = viewer.set_filters(body)
+            else:
+                result = controls.set(body)
         except ValueError as error:
             self.send_control_result({'error': str(error)}, 400)
         except RuntimeError as error:
