@@ -647,13 +647,38 @@ Solver 필터는 `SolverFilter`를 상속하고 `SolverFrame`의 `ranges_m`과 `
 
 #### CIR 신경망 모듈
 
-`run.config`의 기본 목록은 `"neural_networks": ["dummy_mlp.py"]`다. 비우면 모델을 로드하지 않는다.
-`host/networks/`에 모델 파일을 추가한 뒤 같은 목록에 파일명을 이어 적고 프로그램을 다시 시작한다.
-실시간 **필터 설정 → CIR 신경망**에서 시작 시 등록한 모델을 선택하고 **신경망 적용**을 누른다.
-체크 상태는 실행 중에만 유지된다. 측위 필터의 **모두 해제**는 신경망에 영향을 주지 않는다.
+`run.config`에서 시작할 때 불러올 모델을 지정한다. 기본값은 다음과 같다. 기존 설정에 `dummy_mlp.py`가 있으면 목록을 직접 바꾸고 재시작한다.
 
-- 기본 모델은 `dummy_mlp.npz`의 float32 파라미터 10,004,256바이트를 읽는다. 첫 경로 기준 128개 복소 표본을 정규화해
-  256 → 2,048 → 960 → 8 순으로 계산한다. 출력은 부하 시험용이며 기본 측위나 구역 판정에 사용하지 않는다.
+```json
+"neural_networks": ["cnn_nlos.py", "cae_nlos.py"]
+```
+
+실시간 **필터 설정 → CIR 신경망**에서 모델을 선택하고 **신경망 적용**을 누른다. 체크 상태는 실행 중에만 유지된다.
+측위 필터의 **모두 해제**와 독립적이다. 목록이 비어 있으면 모델을 로드하지 않는다.
+
+**CIR 크기 · 표본 번호**에서 선택한 태그의 각 앵커가 받은 CIR 한 건씩을 확인한다.
+
+- **CNN · NLOS**는 가려진 경로로 분류하는 점수다. 50% 이상을 강조한다. 현장 데이터로 확률을 교정하지 않았다.
+- **CAE MAE**는 LOS 파형으로 학습한 오토인코더의 정규화 진폭 복원 오차다. 공개 LOS 교정 표본 6,263건의
+  97.5백분위인 0.03588을 넘으면 강조한다. **CAE 복원**을 켜면 관측 구간에서 원래 진폭 단위로 환산한 점선을 겹쳐 그린다.
+  파형이 낯설다는 신호로 활용하며 직접 경로의 도착 시각이나 위상을 복원할 수는 없다.
+- 첫 경로의 정수 표본을 모델 입력의 50번에 맞춘다. 공개 교정 파형의 주 피크 위치를 참고한 추정이다.
+  **CIR 앞 50개 이상, 뒤 100개 이상**을 권장한다. 150표본 중 앞이 부족하면 실측 구간의 최소·최대 진폭으로
+  정규화한 뒤 앞을 0으로 채우고 개수를 표시한다. 첫 경로 정보나 뒤 100표본이 부족하면 판정을 건너뛴다.
+- 실시간은 최신 결과가 준비되는 동안 최대 100 ms 이내의 이전 파형과 해당 판정을 함께 표시할 수 있다.
+  로그 재생에서는 로컬 설정의 두 모델 중 등록된 모델로 표시할 CIR만 다시 계산한다.
+  두 모델의 출력은 기본 측위와 위험 구역 계산에 쓰이지 않는다.
+
+가중치는 [공개 저장소](https://github.com/JCSantamariaP/uwb-nlos-cae/tree/568fc64cab2c6e474fe2c66e721454e3d268b557)의
+`best_cnn_model.keras`와 `best_model.keras`에서 NumPy 배열로 추출했다.
+[평가 코드](https://github.com/JCSantamariaP/uwb-nlos-cae/blob/568fc64cab2c6e474fe2c66e721454e3d268b557/analysis_and_plots.py#L59-L65)의
+방식으로 `best_calib_data.npy`에서 CAE 기준을 구했다. [MIT 라이선스](host/networks/LICENSE-uwb-nlos-cae.txt)를 포함한다.
+실행할 때 Keras 설치나 모델 다운로드가 필요 없다.
+
+**모델 추가** 시 `host/networks/`에 파일을 두고 설정 목록에 파일명을 이어 적는다.
+
+- 선택형 부하 시험 모델 `dummy_mlp.py`는 `dummy_mlp.npz`의 float32 파라미터 10,004,256바이트를 읽는다.
+  첫 경로 기준 128개 복소 표본을 정규화해 256 → 2,048 → 960 → 8 순으로 계산한다.
 - 파일 상단에 `MODEL_NAME`을 두고 인자 없는 `Model` 클래스를 정의한다. 파일명에서 `.py`를 뺀 값이 모델 ID다.
   `layers`의 첫 함수는 `CirInput`을 받고 이후 함수와 `predict`는 앞 단계의 반환값을 받는다.
   전처리 함수가 없으면 `layers = ()`로 두고 `predict`가 직접 입력을 받는다.
@@ -681,13 +706,13 @@ class Model:
 Solver와 측위 결과 필터 양쪽에서 `needs_inference = True`를 선언하면 다음과 같이 읽을 수 있다.
 
 ```python
-result = frame.inference.get("dummy_mlp", {}).get("RX1")
+result = frame.inference.get("cnn_nlos", {}).get("RX1")
 if result is not None:
-    features = result.values["embedding"]
+    nlos_score = float(result.values["nlos"])
 ```
 
 실시간 측위는 추론을 기다리지 않는다. 비활성화·지연·누락 시 해당 결과가 없을 수 있으므로 필터에서 처리한다.
-BINLOG 재계산 시에는 추론을 요청한 필터에 한해 현재 PC의 모델로 해당 CIR을 동기 실행한다.
+BINLOG의 측위 필터 재계산 시에는 추론을 요청한 필터에 한해 현재 PC의 모델로 해당 CIR을 동기 실행한다.
 실시간 추론 완료 여부와 출력 텐서는 기록하지 않으므로 재계산 결과와 실시간 결과는 다를 수 있다.
 
 `host_performance_monitor`를 켜면 **성능 지표 → 호스트 → 런타임**에서 센서 매칭, 필터별 시간,
