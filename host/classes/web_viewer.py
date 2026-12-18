@@ -26,7 +26,8 @@ from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
-from ..filters import FilterChain, load_filters
+from ..filters import FilterChain, layer_order, load_filters
+from ..stages.loading import load_stage
 from ..filters.base import CIR_HISTORY, match_cir
 
 
@@ -327,13 +328,19 @@ class WebViewer:
         self._history_id = revision
         self.filter_modules = (load_filters(getattr(config, 'filters', []))
                                if filter_modules is None else filter_modules)
+        self.solver = (load_stage(getattr(config, 'stages', {}), 'solver')
+                       if any(getattr(cls, 'solver_input', False) for _, cls in self.filter_modules.values()) else None)
         self.filters = None
         self.filter_revision = 0
         self._server  = None
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        settings = {'FILTER_CATALOG_JSON': [dict(key=k, title=v[0]) for k, v in self.filter_modules.items()],
+        catalog = [dict(key=k, title=self.filter_modules[k][0],
+                        raw=bool(getattr(self.filter_modules[k][1], 'solver_input', False)),
+                        ekf=bool(getattr(self.filter_modules[k][1], 'range_solver', False)))
+                   for k in layer_order(self.filter_modules)]
+        settings = {'FILTER_CATALOG_JSON': catalog,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
                                         maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
@@ -354,7 +361,7 @@ class WebViewer:
 
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
-        chain = FilterChain(selection, self.config, self.filter_modules)
+        chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver)
         with self._updates:
             if (self.filters.selection if self.filters else []) == chain.selection:
                 return dict(selection=chain.selection, revision=self.filter_revision)
@@ -397,7 +404,8 @@ class WebViewer:
                         sensors['blink_cir'] = {
                             k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl)
                             for k, rsl in zip(chain.anchors, rsls)}
-            result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
+            result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
+                               timing=timing, tag_k=tag_k, comparison=comparison)
         with self._updates:
             tag = self._history(tag_mac)
             self._graph_revision += 1
@@ -588,7 +596,7 @@ class WebViewer:
             options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
         if 'filters' in query:
-            playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules)
+            playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules, solver=self.solver)
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
         return dict(state, span=self._span, trail=self._trail)

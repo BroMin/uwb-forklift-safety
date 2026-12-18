@@ -2,17 +2,17 @@
 
 from base64 import b64decode
 from dataclasses import replace
-from math import dist, hypot, isfinite
+from math import isfinite
 
 import numpy as np
 
+from ..common.constants import WRAP
 from .base import Frame
 
 FILTER_NAME = 'CIR 신뢰도 · 가중 최소제곱 (WLS)'
 WINDOW = 32
 MIN_WEIGHT = .2
 MIN_MASTER_SCORE = .25
-MAX_CORRECTION_M = .15
 
 
 def confidence(row):
@@ -44,56 +44,27 @@ def confidence(row):
     return early / (1 + (max(0, peak-3)/4)**2 + (gap_db/6)**2)
 
 
-def weighted_xy(positions, ranges, weights, point):
-    """초기 좌표 point에서 가중 거리 잔차 제곱합을 줄인다. 거리·좌표는 m, 불안정하면 None이다."""
-    x, y = point
-    observations = tuple(zip(positions, ranges, weights))
-    for _ in range(6):
-        xx = xy = yy = bx = by = cost = 0.
-        for (ax, ay), distance, w in observations:
-            dx, dy = x - ax, y - ay
-            length = hypot(dx, dy)
-            if length < 1e-8:
-                return None
-            u, v = dx/length, dy/length
-            error = length - distance
-            xx += w*u*u
-            xy += w*u*v
-            yy += w*v*v
-            bx += w*u*error
-            by += w*v*error
-            cost += w*error*error
-        det = xx*yy - xy*xy
-        if not det > 1e-4 * (xx+yy)**2:
-            return None
-        dx, dy = (yy*bx - xy*by)/det, (xx*by - xy*bx)/det
-        if hypot(dx, dy) < 1e-6:
-            break
-        for _ in range(6):
-            nx, ny = x-dx, y-dy
-            if sum(w*(hypot(nx-ax, ny-ay)-d)**2 for (ax, ay), d, w in observations) < cost:
-                x, y = nx, ny
-                break
-            dx *= .5
-            dy *= .5
-        else:
-            break
-    return x, y
-
-
 class Filter:
     """태그별 CIR 점수와 직전 적용 상태를 유지한다. TWR과 원래 거리 관측은 보존한다."""
+    solver_input = True
     needs_cir = True
     status = None
 
     def process(self, frame: Frame) -> Frame:
         """마스터를 공유하는 TWR·TDoA 관측에서 기준 경로가 약하면 재계산을 보류한다."""
         rows = (frame.sensors or {}).get('blink_cir', {})
-        scores = {k: confidence(rows.get(k)) for k in frame.anchors}
+        scores = dict(zip(frame.anchors, frame.quality))
+        if not scores:
+            for i, k in enumerate(frame.anchors):
+                row = rows.get(k)
+                if row and frame.timing and row['rx_ts40'] != frame.timing.rx[i] % WRAP:
+                    row = None
+                scores[k] = confidence(row)
         reason = None
         if len(frame.ranges_m) != len(scores) or len(scores) < 3:
             reason = '거리 정보 부족'
-        elif not all(isfinite(d) and d > 0 for d in frame.ranges_m):
+        elif not all(isfinite(d) and d > 0 for i, d in enumerate(frame.ranges_m)
+                     if not frame.accepted or frame.accepted[i]):
             reason = '거리 이상'
         elif None in scores.values():
             reason = 'CIR 부족'
@@ -104,12 +75,6 @@ class Filter:
             if max(weights) - min(weights) < 1e-6:
                 reason = '동일 가중치'
             else:
-                point = weighted_xy(frame.positions_m, frame.ranges_m, weights, frame.xy_m)
-                if point is None:
-                    reason = '불안정한 해'
-                elif dist(point, frame.xy_m) > MAX_CORRECTION_M:
-                    reason = '보정량 초과'
-                else:
-                    frame = replace(frame, xy_m=point)
+                frame = replace(frame, weights=tuple(weights))
         self.status = dict(scores=scores, fallback=reason, seq=frame.blink_seq)
         return frame

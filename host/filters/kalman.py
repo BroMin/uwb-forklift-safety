@@ -38,14 +38,22 @@ class Filter:
 
     def process(self, frame: Frame) -> Frame | None:
         """호스트 시각 [s]과 좌표 [m]로 갱신한다. 제외한 관측은 지도에 점을 추가하지 않는다."""
-        t = frame.wall_s
         x, y = frame.xy_m
-        if not isfinite(t) or not (abs(x) < POSITION_LIMIT_M and abs(y) < POSITION_LIMIT_M):
+        if not (abs(x) < POSITION_LIMIT_M and abs(y) < POSITION_LIMIT_M):
+            self.candidate = None
+            return None
+        point = self.update(frame, x, y)
+        return replace(frame, xy_m=point) if point is not None else None
+
+    def update(self, frame, x, y=0.):
+        """독립 축의 등속 상태를 갱신한다. 단일 거리 [m]에는 두 번째 축의 잔차가 항상 0이다."""
+        t = frame.wall_s
+        if not isfinite(t):
             self.candidate = None
             return None
         if self.last is None or abs(t - self.last) >= RESET_GAP_S:
             self._start(t, x, y)
-            return frame
+            return x, y
         dt = t - self.last
         if dt < 0:
             return None
@@ -72,7 +80,7 @@ class Filter:
                 self.candidate = t, x, y, count
                 return None
             self._start(t, x, y)
-            return frame
+            return x, y
 
         #[3]: 양 축의 위치·속도를 갱신한다. TWR 및 원본 관측은 그대로 둔다.
         kp, kv = pp / s, pv / s
@@ -82,4 +90,4 @@ class Filter:
         self.pp, self.pv, self.vv = r * kp, r * kv, vv - kv * pv
         self.last = t
         self.candidate = None
-        return replace(frame, xy_m=(self.x, self.y))
+        return self.x, self.y

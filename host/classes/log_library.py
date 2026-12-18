@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from threading import Lock
 
-from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
+from ..common.binlog import fix_fields, fix_timing, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, motion_mg
 from ..common.protocol import parse_listener_report
@@ -256,7 +256,7 @@ class LogPlayback:
             selection = self.recorded_filters[-1][1]
         self.recorded_filters.append((wall, selection, revision, result))
 
-    def apply_filters(self, state, selection, config, modules):
+    def apply_filters(self, state, selection, config, modules, *, solver=None):
         """선택한 로그의 현재 재생 시각까지 태그별로 기록 결과를 복원하거나 다시 계산한다."""
         recorded = selection == 'recorded'
         if not recorded:
@@ -273,7 +273,7 @@ class LogPlayback:
                 cached = tag.recalculation
                 if (cached is None or cached[0] != selection or end < cached[1]
                         or (not recorded and cached[2].modules is not modules)):
-                    chain = None if recorded else FilterChain(selection, tag.config or config, modules)
+                    chain = None if recorded else FilterChain(selection, tag.config or config, modules, solver=solver)
                     history = TagHistory(limit)
                     start = 0
                 else:
@@ -312,7 +312,7 @@ class LogPlayback:
 
     def _recalculate(self, chain, history, mac, start, end):
         """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
-        def process(wall, seq, x, y, d1, dts, delta, rsls):
+        def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None):
             sensors = {} if chain.needs_motion or chain.needs_cir else None
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
@@ -324,7 +324,8 @@ class LogPlayback:
                 sensors['blink_cir'] = {
                     k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl)
                     for k, rsl in zip(chain.anchors, rsls)} if self.binary else {}
-            value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
+            value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
+                              timing=timing, tag_k=tag_k, comparison=comparison)
             history.append_filtered(wall, value)
 
         if not self.binary:
@@ -342,7 +343,9 @@ class LogPlayback:
                 row = fix_fields(entry[1], self.config)
                 process(wall, row['seq'], row['x'], row['y'], row['d1'],
                         [row[f'dt_{k}'] for k in self.config.slaves], row['delta'],
-                        [row[f'rsl_{k}'] for k in chain.anchors])
+                        [row[f'rsl_{k}'] for k in chain.anchors], fix_timing(entry[1]), row['k'],
+                        (row['x_no_prediction'], row['y_no_prediction'], row['d1_no_prediction'])
+                        if 'x_no_prediction' in row else None)
 
     def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
         """공통 지도 범위와 신호 세기 표시 규칙을 적용해 좌표를 보관한다."""
