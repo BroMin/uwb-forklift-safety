@@ -87,6 +87,7 @@ class FilterChain:
         self.times = {k: [0, 0] for k in self.selection}
         self.errors = {}
         self.solver_ranges = {}
+        self.rejections = {}
         # 연속된 거리 필터는 한 번만 풀고, 좌표가 필요한 모듈 앞에서 해를 갱신한다.
         self.solution_keys = {k for k in self.solver_keys if getattr(self.factories[k], 'needs_solution', False)}
         self.solve_after = {k for i, k in enumerate(self.solver_keys) if k not in self.solution_keys and
@@ -97,7 +98,7 @@ class FilterChain:
     def status(self, mac):
         """선택한 태그의 오류와 실행 전체의 모듈별 평균 처리 시간(µs)을 제공한다."""
         layers = self.instances.get(mac, {})
-        return dict(selection=self.selection, error=self.errors.get(mac),
+        return dict(selection=self.selection, error=self.errors.get(mac), rejected=self.rejections.get(mac),
                     cir_wls=getattr(layers.get('cir_wls.py'), 'status', None),
                     nlos_wls=getattr(layers.get('nlos_wls.py'), 'status', None),
                     validity=getattr(layers.get('signal_quality.py'), 'status', None),
@@ -178,6 +179,7 @@ class FilterChain:
             if mac not in self.instances:
                 self.instances[mac] = {key: factory() for key, factory in self.factories.items()}
             self.errors.pop(mac, None)
+            self.rejections.pop(mac, None)
 
             #[1]: Solver 필터링. 사용자가 지정한 순서를 유지하고 관측이 바뀐 구간만 다시 푼다.
             if self.solver_keys or self.legacy_keys:
@@ -194,6 +196,9 @@ class FilterChain:
                 for stage in self.solver_keys:
                     frame = self._process(stage, frame)
                     if frame is None:
+                        status = getattr(self.instances[mac][stage], 'status', None)
+                        if isinstance(status, dict) and status.get('rejected'):
+                            self.rejections[mac] = status['fallback']
                         return None
                     if stage in self.solution_keys:
                         base = frame

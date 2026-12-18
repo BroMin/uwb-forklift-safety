@@ -151,6 +151,8 @@ class SolverFilters(unittest.TestCase):
 
     def test_all_modules_and_replay(self):
         viewer = WebViewer(CFG)
+        from base64 import b64encode
+        self.addCleanup(viewer.close)
         viewer.set_filters(CFG.filters[::-1])
         self.assertEqual(viewer.filters.selection[-2:], ['imu_kalman.py', 'kalman.py'])
         with TemporaryDirectory() as directory:
@@ -159,6 +161,14 @@ class SolverFilters(unittest.TestCase):
                     raw = observation(i) if i >= 2 else None
                     comparison = (*POINT, RANGES[0]) if i%2 else None
                     args = (100+i*.02, i, *POINT, RANGES[0], DTS, [-62.]*4)
+                    iq = bytearray(160*6)
+                    iq[32*6] = 100
+                    for j, anchor in enumerate(ANCHORS):
+                        row = dict(wall_s=args[0], blink_seq=i, rx_ts40=raw.rx[j] % WRAP if raw else i,
+                                   sample_start=0, fp_index_q6=32*64, rsl_cdbm=-6200, fsl_cdbm=-6400,
+                                   iq48_base64=b64encode(iq).decode())
+                        log.save_sensor(dict(row, kind='cir', tag_mac=2, anchor=anchor), iq)
+                        viewer.publish_binary_cir(2, anchor, row)
                     log.record_fix(*args, 0, 0, timing=raw, comparison=comparison)
                     viewer.publish_fix(args[0], *POINT, RANGES[0], args[-1], seq=i, dts=DTS,
                                        timing=raw, tag_k=0., comparison=comparison)

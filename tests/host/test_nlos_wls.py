@@ -5,7 +5,6 @@ from contextlib import closing
 from dataclasses import replace
 from math import dist
 from tempfile import TemporaryDirectory
-import time
 import unittest
 
 import numpy as np
@@ -68,12 +67,14 @@ class NeuralWlsTests(unittest.TestCase):
         combined = Filter().process(replace(frame, weights=(.7,)*4))
         self.assertTrue(all(.2 <= w <= .7 for w in combined.weights))
 
-    def test_missing_stale_or_invalid_preserves_input(self):
+    def test_missing_or_stale_rejects_only_required_anchors(self):
         layer = Filter()
         frame = replace(inputs(), weights=(.6,)*4)
         for f in [replace(frame, inference=None), replace(frame, blink_seq=0), replace(frame, tag_mac=3),
-                  replace(frame, timing=BlinkTiming(15, (10, 11, 12, 99), (0,)*4)),
-                  replace(frame, ranges_m=()), replace(frame, ranges_m=(1., 1., -1., -1.))]:
+                  replace(frame, timing=BlinkTiming(15, (10, 11, 12, 99), (0,)*4))]:
+            self.assertIsNone(layer.process(f))
+            self.assertTrue(layer.status['rejected'])
+        for f in [replace(frame, ranges_m=()), replace(frame, ranges_m=(1., 1., -1., -1.))]:
             self.assertIs(layer.process(f), f)
             self.assertTrue(layer.status['fallback'])
         cnn, cae = frame.inference.values()
@@ -82,7 +83,7 @@ class NeuralWlsTests(unittest.TestCase):
         self.assertEqual(layer.status['fallback'], '마스터 신뢰도 낮음')
         cnn['RX1'] = replace(cnn['RX1'], values=dict(nlos=.01))
         del cae['RX4']
-        self.assertIs(layer.process(frame), frame)
+        self.assertIsNone(layer.process(frame))
         mask = (True, True, True, False)
         valid = layer.process(replace(frame, accepted=mask))
         self.assertEqual(valid.accepted, mask)
@@ -136,12 +137,6 @@ class NeuralWlsTests(unittest.TestCase):
                     log.save_sensor(dict(row, kind='cir', tag_mac=2, anchor=name), b64decode(row['iq48_base64']))
                     live.publish_binary_cir(2, name, row)
                 log.record_fix(10.02, 255, *LS, RANGES[0], DTS, frame.rsl_dbm, 0., 0.)
-            end = time.monotonic()+3
-            while not all(v['completed'] == 4 for v in live.networks.status().values()):
-                if time.monotonic() > end:
-                    self.fail('추론 시간 초과')
-                time.sleep(.005)
-
             def publish():
                 return live.publish_fix(10.02, *LS, RANGES[0], frame.rsl_dbm, seq=255, dts=DTS)['result']
             value = publish()
@@ -152,5 +147,6 @@ class NeuralWlsTests(unittest.TestCase):
                 self.assertIsNone(state['filters']['nlos_wls']['fallback'])
                 np.testing.assert_allclose(state['filtered'][0][1:4], value, atol=1e-6)
             live.set_networks(['cnn_nlos'])
-            self.assertEqual(publish()[:2], LS)
+            self.assertIsNone(publish())
+            self.assertIn('CNN·CAE', live.snapshot()['filters']['rejected'])
             self.assertTrue(live.snapshot()['filters']['nlos_wls']['fallback'])

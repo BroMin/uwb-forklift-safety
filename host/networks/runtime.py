@@ -1,6 +1,6 @@
 """실시간은 모델별 작업 스레드, 과거 로그 재계산은 같은 모델의 동기 실행을 사용한다."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from importlib import import_module
 from threading import Condition, Thread
 from time import monotonic_ns
@@ -22,7 +22,8 @@ class Runner:
         if not all(callable(layer) for layer in (*self.layers, model.predict)):
             raise ValueError(f'{name} 모델의 전처리 또는 추론 함수 오류')
         self.ready = Condition()
-        self.pending = OrderedDict()
+        self.pending = deque()
+        self.busy = False
         self.results = OrderedDict()
         self.completed = self.dropped = self.failed = self.cached_bytes = 0
         self.error = ''
@@ -33,20 +34,14 @@ class Runner:
         self.on_complete = None
 
     def submit(self, source, row):
-        """태그·앵커 조합마다 아직 시작하지 않은 가장 최신 표본 하나만 보관한다."""
+        """같은 태그·앵커의 연속 표본도 수신 순서대로 모두 처리한다."""
         with self.ready:
             if self.closed or not self.enabled:
                 return
             if self.thread is None:
                 self.thread = Thread(target=self._worker, name='CIR-'+self.name, daemon=True)
                 self.thread.start()
-            key = source.mac, source.anchor
-            if key in self.pending:
-                self.dropped += 1
-            elif len(self.pending) >= 128:
-                self.pending.popitem(last=False)
-                self.dropped += 1
-            self.pending[key] = source, row.copy(), monotonic_ns(), self.revision
+            self.pending.append((source, row.copy(), monotonic_ns(), self.revision))
             self.ready.notify()
 
     def enable(self, active):
@@ -55,6 +50,7 @@ class Runner:
                 self.enabled = active
                 self.revision += 1
                 self.pending.clear()
+                self.ready.notify_all()
                 self.results.clear()
                 self.cached_bytes = 0
 
@@ -64,10 +60,21 @@ class Runner:
                 self.ready.wait_for(lambda: self.pending or self.closed)
                 if self.closed:
                     return
-                _, (source, row, queued, revision) = self.pending.popitem(last=False)
-            result = self.run(source, row, queued, revision)
+                source, row, queued, revision = self.pending.popleft()
+                self.busy = True
+            try:
+                result = self.run(source, row, queued, revision)
+            finally:
+                with self.ready:
+                    self.busy = False
+                    self.ready.notify_all()
             if result is not None and self.on_complete:
                 self.on_complete(source)
+
+    def wait(self):
+        """계산 스레드만 대기한다. 접수한 표본은 성공 또는 실패가 확정될 때까지 기다린다."""
+        with self.ready:
+            self.ready.wait_for(lambda: self.closed or not (self.busy or self.pending))
 
     def _measure(self, stage, start):
         end = monotonic_ns()
@@ -117,7 +124,7 @@ class Runner:
         with self.ready:
             last = next(reversed(self.results.values()))[0] if self.results else None
             return dict(enabled=self.enabled, completed=self.completed, dropped=self.dropped, failed=self.failed,
-                        pending=len(self.pending), error=self.error, model=type(self.model).__module__.split('.')[-1],
+                        pending=len(self.pending)+int(self.busy), error=self.error, model=type(self.model).__module__.split('.')[-1],
                         parameter_bytes=getattr(self.model, 'parameter_bytes', None),
                         source=f'{last.source.mac} · {last.source.anchor} · {last.source.seq:02X}' if last else '',
                         outputs=', '.join(f'{k} · {v.kind} {last.values[k].shape if last else v.shape} {v.unit}'.strip()
@@ -156,6 +163,11 @@ class Networks:
             source = Observation.from_row(mac, anchor, row)
             for runner in self.runners.values():
                 runner.submit(source, row)
+
+    def wait(self):
+        """현재 Blink에 제출한 모든 모델의 계산을 마친다."""
+        for runner in self.runners.values():
+            runner.wait()
 
     def match(self, mac, rows, *, replay=False):
         """동일 CIR에 대한 결과만 모델 ID → 앵커 이름 순으로 제공한다."""

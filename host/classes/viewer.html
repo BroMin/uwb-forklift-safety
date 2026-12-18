@@ -521,7 +521,7 @@ b{font-weight:500;color:var(--strong)}
       </section>
       <section id=network-panel hidden>
         <h3>CIR 신경망</h3>
-        <p>각 모델은 독립 실행 · 측위 시점에 준비된 결과만 사용</p>
+        <p>같은 Blink의 모델 실행을 모두 마친 뒤 다음 Blink 처리</p>
         <div id=network-list></div>
         <div id=network-actions>
           <button type=button id=network-apply>신경망 적용</button>
@@ -1835,13 +1835,14 @@ function updateFilterPanel(frame){
         Object.entries(wls.scores).map(([k,q])=>k+' '+(q==null?'—':q.toFixed(2))).join(' · '):'CIR WLS · —';
       const nn=current?.nlos_wls;
       nlosConfidence.textContent=nn?'CNN + CAE · Blink '+(nn.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+
-        ' · '+(nn.fallback?'가중치 유지 · '+nn.fallback:'WLS 적용')+'\n신뢰도 → 가중치\n'+
+        ' · '+(nn.rejected?'필터 좌표 제외 · '+nn.fallback:nn.fallback?'가중치 유지 · '+nn.fallback:'WLS 적용')+'\n신뢰도 → 가중치\n'+
         Object.entries(nn.scores).map(([k,q])=>k+'  '+(q==null?'—':q.toFixed(2))+
           (nn.excluded.includes(k)?'  제외':nn.fallback||q==null?'':' → '+nn.weights[k].toFixed(2))).join('\n'):'';
       ekfText.textContent='거리 EKF · '+(current?.ekf??'—');
     }
   }
   const error=current?.error?'모듈 오류 · '+current.error:
+    current?.rejected?'필터 좌표 제외 · '+current.rejected:
     current?.recorded && !frame.filtered_rows?'이 시점까지 기록된 필터 결과가 없습니다.':
     frame.filtered_bad?'필터 적용 제외 '+frame.filtered_bad.toLocaleString()+'건':'';
   if(filterError.textContent!==error)filterError.textContent=error;

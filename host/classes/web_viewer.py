@@ -572,6 +572,7 @@ class WebViewer:
                         if chain.needs_sensors:
                             sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
                 if chain.needs_inference:
+                    self.networks.wait()
                     inference = self.networks.match(tag_mac, sensors['blink_cir'])
             if self.performance is not None:
                 matched = time.monotonic_ns()
@@ -608,6 +609,8 @@ class WebViewer:
                 solver = (*row[1:3], chain.solver_ranges.get(tag_mac)) if chain.solver_keys else None
                 tag.append_filtered(wall, result, rsl, solver=solver)
                 report = dict(selection=chain.selection, revision=self.filter_revision, result=result)
+                if tag_mac in chain.rejections:
+                    report['rejected'] = chain.rejections[tag_mac]
                 if solver is not None:
                     report['solver'] = solver
                 return report

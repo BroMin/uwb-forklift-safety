@@ -190,10 +190,10 @@ function renderRuntime(details,snapshot,anchors){
   }
   const tables=groups.filter(([,steps])=>steps.length).map(([title,steps])=>timingTable(title,steps,stages));
   if(networks.length){
-    tables.push(['신경망 처리 현황',['모델','대기','완료','생략','실패'],
+    tables.push(['신경망 처리 현황',['모델','대기·실행','완료','생략','실패'],
       networks.map(([name,v])=>[name+(v.enabled?'':' · 꺼짐'),
         ...['pending','completed','dropped','failed'].map(key=>metric(v[key],'건'))]),{},
-      '생략은 처리 대기 중 새 CIR로 교체되거나 큐 한도를 넘은 건수입니다.']);
+      '모델별로 받은 표본을 순서대로 처리합니다. 생략 건수에는 이전 버전의 로그도 표시됩니다.']);
     for(const [name,v] of networks){
       tables.push(['추론 출력 · '+name,['항목','값'],[
         ['파라미터',metric(Number.isFinite(v.parameter_bytes)?v.parameter_bytes/1e6:null,' MB',2)],

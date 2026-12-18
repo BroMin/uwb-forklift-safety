@@ -87,8 +87,13 @@ class TestNetworks(unittest.TestCase):
             self.assertTrue(entered.wait(2) and fast.wait(2))
             for i in range(8, 18):
                 net.submit(3, 'RX1', sample(i))
-            self.assertEqual(net.status()['slow']['dropped'], 9)
+            self.assertEqual(net.status()['slow']['pending'], 11)
+            self.assertEqual(net.status()['slow']['dropped'], 0)
             self.assertFalse(net.match(3, {'RX1': sample()})['slow'])
+            release.set()
+            net.wait()
+            for runner in net.runners.values():
+                self.assertEqual([key.seq for key in runner.results], list(range(7, 18)))
         finally:
             release.set()
             net.close()
