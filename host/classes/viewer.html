@@ -117,6 +117,15 @@ canvas[tabindex]:active{cursor:grabbing}
 #comparison-status:not(:empty){display:block;margin-top:6px;color:var(--muted)}
 #map-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
 #map-controls label{display:flex;align-items:center;gap:5px}
+#zone-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:13px;
+  padding:7px 9px;margin-bottom:7px;background:var(--panel);border:1px solid var(--border);border-radius:6px}
+#zone-strip label{display:flex;align-items:center;gap:5px;cursor:pointer}
+#zone-strip input{margin:0;accent-color:var(--zone,var(--accent))}
+#zone-strip output{font-variant-numeric:tabular-nums}
+#zone-strip label:has(:disabled){opacity:.5}
+#zone-strip label:has(:disabled),#zone-strip input:disabled{cursor:default}
+#zone-speed{margin-left:auto;color:var(--secondary)}
+#zone-speed.unknown{color:var(--message)}
 #trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
 #trail-slider{flex:1;min-width:0;max-width:260px;accent-color:var(--accent)}
 #trail-number{width:5em;box-sizing:border-box;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
@@ -337,6 +346,10 @@ b{font-weight:500;color:var(--strong)}
       <label>원점 <select id=map-origin><option value=config>설정 원점</option><option value=centroid>앵커 중심</option></select></label>
       <button type=button id=reset-map>보기 초기화</button>
     </div>
+    <div id=zone-strip role=group aria-label="속력에 따른 동적 구역">
+      <label><input id=show-zones type=checkbox checked>동적 구역</label>
+      <output id=zone-speed title="앵커 보드 IMU 추정 속력 · 구역은 시각화용"></output>
+    </div>
     <canvas id=map width=780 height=780 aria-label="앵커와 태그 위치 지도"></canvas>
     <div id=trail-controls>
       <label id=trail-label for=trail-slider>최근 좌표</label>
@@ -535,6 +548,25 @@ if(savedScale?.span===SPAN && typeof savedScale.auto==='boolean'){
 const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
+const showZones=document.getElementById('show-zones'), zoneSpeed=document.getElementById('zone-speed');
+showZones.checked=viewOptions.zones!==false;
+// 앵커 중심에서 RX1·RX2 변의 중점으로 향하는 축을 사용한다. 화면 회전과 독립적이다.
+const zoneAngle=Math.atan2((A.RX1[1]+A.RX2[1])/2-centroid[1],(A.RX1[0]+A.RX2[0])/2-centroid[0]);
+const zoneCos=Math.cos(zoneAngle),zoneSin=Math.sin(zoneAngle);
+const zoneUnit=Array.from({length:128},(_,i)=>[Math.cos(i*Math.PI/64),Math.sin(i*Math.PI/64)]);
+const zoneSettings=ZONES_JSON.map(zone=>{
+  const label=document.createElement('label');
+  const toggle=document.createElement('input'),value=document.createElement('output');
+  toggle.type='checkbox';
+  toggle.id='show-zone-'+zone.level;
+  toggle.checked=viewOptions[toggle.id]!==false;
+  label.title='중심에서 경계까지 · RX1·RX2 방향 반경 × 옆 방향 반경';
+  toggle.onchange=()=>{saveOption(toggle.id,toggle.checked);drawPositions();};
+  label.append(toggle,zone.name,value);
+  zoneSpeed.before(label);
+  return {...zone,label,toggle,value};
+});
+showZones.onchange=()=>{saveOption('zones',showZones.checked);drawPositions();};
 const rotation={yaw:-0.62,pitch:0.88};
 const camera=viewOptions.camera;
 if(mapMode.value==='3d' && Number.isFinite(camera?.yaw) && Number.isFinite(camera.pitch) &&
@@ -904,7 +936,50 @@ function bounds(visible){
     if(TRUE) r=Math.max(r,Math.hypot(TRUE[0]-cx0,TRUE[1]-cy0));
     mapHalf=Math.max(1.2,Math.min(visible.some(series=>series.comparison)?30:8,r*1.4));
   }
-  return {center,half:mapHalf};
+  // 범례의 반경이 변해도 지도 축척은 고정해 확장과 축소를 눈으로 비교한다.
+  const fitZones=showZones.checked && zoneSettings.some(z=>z.toggle.checked);
+  const zoneHalf=fitZones?zoneSettings[0].maximum_m*1.12+Math.hypot(cx0-centroid[0],cy0-centroid[1]):0;
+  return {center,half:Math.max(mapHalf,zoneHalf)};
+}
+function drawZones(P){
+  const state=sensorFrame.zones;
+  const known=Number.isFinite(state?.speed_mps) && sensorFrame.server_time<=state.valid_until;
+  const colors=document.documentElement.dataset.theme==='white'
+    ?['#148552','#ae7500','#d53c3c']:['#55ce89','#f0c548','#ff6868'];
+  zoneSpeed.hidden=!showZones.checked;
+  zoneSpeed.classList.toggle('unknown',!known);
+  const caption=known?'보드 '+(state.speed_mps*3.6).toFixed(2)+' km/h':'속력 미확인 · 기본 원';
+  if(zoneSpeed.textContent!==caption)zoneSpeed.textContent=caption;
+  const axes=known?state.axes_m:zoneSettings.map(z=>[z.stopped_m,z.stopped_m]);
+  const paths=showZones.checked?axes.map(([major,minor])=>{
+    const path=new Path2D();
+    for(let j=0;j<zoneUnit.length;j++){
+      const [c,s]=zoneUnit[j],u=major*c,v=minor*s;
+      const [x,y]=P(centroid[0]+zoneCos*u-zoneSin*v,centroid[1]+zoneSin*u+zoneCos*v);
+      if(j===0)path.moveTo(x,y);else path.lineTo(x,y);
+    }
+    path.closePath();
+    return path;
+  }):[];
+  mc.save();
+  mc.setLineDash(known?[]:[6,5]);
+  mc.lineWidth=1.6;
+  zoneSettings.forEach(({label,toggle,value},i)=>{
+    toggle.disabled=!showZones.checked;
+    label.style.setProperty('--zone',colors[i]);
+    const [major,minor]=axes[i];
+    const text=showZones.checked?(major===minor?major.toFixed(2):major.toFixed(2)+' × '+minor.toFixed(2))+' m':'';
+    if(value.textContent!==text)value.textContent=text;
+    if(!showZones.checked || !toggle.checked)return;
+    // 각 단계의 띠에서 바로 안쪽 타원을 빼므로 영역 색이 중첩되지 않는다.
+    const band=new Path2D(paths[i]);
+    if(paths[i+1])band.addPath(paths[i+1]);
+    mc.fillStyle=colors[i]+'1c';
+    mc.fill(band,'evenodd');
+    mc.strokeStyle=colors[i];
+    mc.stroke(paths[i]);
+  });
+  mc.restore();
 }
 function drawMap(visible){
   const b=bounds(visible);
@@ -916,6 +991,7 @@ function drawMap(visible){
   };
   mc.clearRect(0,0,map.width,map.height);
   drawPositionGrid(mc,mapView,P,b,[ox,oy],is3d,!showAxes.checked);
+  drawZones(P);
   if(showArea.checked && boundary.length>=3){
     mc.save();
     mc.globalAlpha=mapStyle.alpha;

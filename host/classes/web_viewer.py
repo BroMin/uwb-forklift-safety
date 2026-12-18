@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
 from .system_status import SystemStatus
-from .zone import zone_state
+from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
 from ..common.imu_motion import ImuMotion, board_motion, board_speed, board_window, recent_zero
 from ..common.serial import tag_display_names
@@ -327,6 +327,8 @@ class WebViewer:
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         settings = {'FILTER_CATALOG_JSON': [dict(key=k, title=v[0]) for k, v in self.filter_modules.items()],
+                    'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
+                                        maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'host_performance_monitor', True),
