@@ -29,7 +29,7 @@ DEFAULT_RUN_CONFIG = {
         "mode_check": "host.stages.defaults:StatModeCheck",
         "anchor_layout": "host.stages.defaults:FixedAnchorLayout",
         "synchronization": "host.stages.defaults:WindowSynchronizer",
-        "positioning": "host.stages.defaults:LeastSquaresPositioner",
+        "solver": "host.stages.defaults:LeastSquaresSolver",
         "postprocessing": "host.stages.defaults:NoPostProcessing",
         "performance": "host.stages.defaults:ReportLatency",
         "logging": "host.stages.defaults:BinaryRecording"
@@ -175,6 +175,16 @@ def parse_run_config(config: dict) -> RunConfig:
     if not isinstance(stages, dict) or any(not isinstance(name, str) or not isinstance(path, str)
                                           for name, path in stages.items()):
         raise ValueError("stages에는 단계 이름과 모듈경로:클래스 문자열을 지정하세요.")
+    # 이전 설정과 BINLOG를 읽되 사용자 정의 클래스 경로는 바꾸지 않는다.
+    stages = stages.copy()
+    if "positioning" in stages:
+        legacy = stages.pop("positioning")
+        stages.setdefault("solver", legacy)
+    if "solver" in stages:
+        stages["solver"] = {
+            "host.stages.defaults:LeastSquaresPositioner": "host.stages.defaults:LeastSquaresSolver",
+            "host.stages.defaults:LinearPositioner": "host.stages.defaults:LinearSolver",
+        }.get(stages["solver"], stages["solver"])
 
     #[1]: 앵커 위치는 미터 단위이고, 슬레이브 순서는 거리차와 CSV 열 순서에 쓰인다.
     positions = config.get("anchor_positions_m")
@@ -200,5 +210,5 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
+                     stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      save_performance_logs=save_performance_logs, filters=filters)

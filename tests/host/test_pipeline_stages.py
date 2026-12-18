@@ -9,20 +9,30 @@ from host.classes.realtime_session import RealtimeSession
 from host.classes.tracker import Tracker
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.stages.base import Devices
-from host.stages.defaults import LinearPositioner, ReportLatency
+from host.stages.defaults import LeastSquaresSolver, LinearSolver, ReportLatency
 from host.stages.loading import load_stage, load_stages
 from host.stages.pipeline import start_realtime
 
 
 class PipelineStageTests(unittest.TestCase):
-    def test_loader_supports_alternative_positioner_and_validates_parent(self):
+    def test_legacy_solver_settings(self):
+        old = {'positioning': 'host.stages.defaults:LinearPositioner'}
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=old))
+        self.assertEqual(config.stages, {'solver': 'host.stages.defaults:LinearSolver'})
+        self.assertIn('positioning', old)
+        both = dict(old, solver='host.stages.defaults:LeastSquaresSolver')
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=both))
+        self.assertEqual(config.stages, {'solver': both['solver']})
+
+    def test_loader_supports_alternative_solver_and_validates_parent(self):
         config = parse_run_config(DEFAULT_RUN_CONFIG)
-        settings = {'positioning': 'host.stages.defaults:LinearPositioner'}
-        self.assertIsInstance(load_stage(settings, 'positioning'), LinearPositioner)
-        with self.assertRaisesRegex(ValueError, 'Positioner'):
-            load_stage({'positioning': 'host.stages.defaults:ReportLatency'}, 'positioning')
+        self.assertIsInstance(load_stage(config.stages, 'solver'), LeastSquaresSolver)
+        settings = {'solver': 'host.stages.defaults:LinearSolver'}
+        self.assertIsInstance(load_stage(settings, 'solver'), LinearSolver)
+        with self.assertRaisesRegex(ValueError, 'Solver'):
+            load_stage({'solver': 'host.stages.defaults:ReportLatency'}, 'solver')
         with self.assertRaisesRegex(ValueError, '알 수 없는 실행 단계'):
-            load_stages({'pos': 'host.stages.defaults:LinearPositioner'})
+            load_stages({'pos': 'host.stages.defaults:LinearSolver'})
         self.assertNotIn('performance', load_stages(config.stages, host_performance_monitor=False))
 
     def test_startup_uses_discovered_devices_and_calls_stages_in_order(self):
@@ -34,7 +44,7 @@ class PipelineStageTests(unittest.TestCase):
             'mode_setup': SimpleNamespace(configure=lambda *args: order.append('setup')),
             'mode_check': SimpleNamespace(verify=lambda *args: order.append('verify') or {}),
             'anchor_layout': SimpleNamespace(resolve=lambda *args: order.append('layout') or config.anchor_positions_m),
-            'positioning': SimpleNamespace(build=lambda cfg: order.append('positioning') or (lambda _: [1.0, 2.0])),
+            'solver': SimpleNamespace(build=lambda cfg: order.append('solver') or (lambda _: [1.0, 2.0])),
             'synchronization': Mock(), 'logging': Mock(),
         }
         modules = {'serial': SimpleNamespace(), 'serial.tools': SimpleNamespace(list_ports=Mock())}
@@ -44,7 +54,7 @@ class PipelineStageTests(unittest.TestCase):
               patch('host.stages.pipeline.RealtimeSession') as runtime):
             runtime.return_value.run.side_effect = lambda *_: order.append('runtime')
             start_realtime(args, config, 100)
-        self.assertEqual(order, ['discover', 'setup', 'verify', 'layout', 'positioning', 'runtime'])
+        self.assertEqual(order, ['discover', 'setup', 'verify', 'layout', 'solver', 'runtime'])
         runtime.return_value.run.assert_called_once_with(devices)
         self.assertIsNone(runtime.call_args.kwargs['performance'])
 

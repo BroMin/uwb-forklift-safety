@@ -154,7 +154,7 @@ class J20HostTests(unittest.TestCase):
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 expected = DEFAULT_RUN_CONFIG | old
                 expected.update(host_performance_monitor=False, uwb_performance_monitor=True,
-                                stages=DEFAULT_RUN_CONFIG["stages"] | old["stages"])
+                                stages=DEFAULT_RUN_CONFIG["stages"] | {"solver": "custom:Positioner"})
                 self.assertEqual(saved, expected)
                 self.assertEqual(start.call_args.args[1], load_run_config(path))
                 with patch.object(Path, "replace") as replace:

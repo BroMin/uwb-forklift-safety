@@ -471,12 +471,13 @@ python -m host.analysis.performance data/performance/기준폴더 data/performan
 | `mode_check` | `ModeCheck` | J20 `STAT`으로 앱과 동기 마스터 확인. 불일치나 무응답은 경고 |
 | `anchor_layout` | `AnchorLayout` | 지정된 앵커 좌표 검증. 별도 구현은 여기서 새 배치를 반환 |
 | `synchronization` | `Synchronizer` | Sync 보고 짝짓기와 시계 오프셋 예측 |
-| `positioning` | `Positioner` | 마스터·슬레이브 순서의 거리 배열로 X·Y 좌표 계산 |
+| `solver` | `Solver` | 마스터·슬레이브 순서의 거리 배열로 X·Y 좌표 계산 |
 | `postprocessing` | `PostProcessor` | 좌표를 받아 웹 뷰어용 표시 상태와 보조 위치 계산 |
 | `performance` | `Performance` | 단계별 경과 시간과 첫 수신·좌표 체크포인트 집계 |
 | `logging` | `Recording` | 실행별 바이너리 로그 기록 |
 
-예를 들어 `positioning`을 `host.stages.defaults:LinearPositioner`로 바꾸면 선형 위치 계산을
+기본 `stages.solver`는 `host.stages.defaults:LeastSquaresSolver`다. 이전 `stages.positioning`도 읽으며 두 키가 있으면 `solver`를 우선한다.
+`solver`를 `host.stages.defaults:LinearSolver`로 바꾸면 선형 위치 계산을
 비교할 수 있다. `replay`에 `--stage-config 비교용.config`를 주면 기록 당시의 배치와 보정값을
 사용하면서 동기화·측위 구현을 비교용 설정에서 가져온다.
 

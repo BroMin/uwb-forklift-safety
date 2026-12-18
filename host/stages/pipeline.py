@@ -57,12 +57,12 @@ def start_realtime(args, config: RunConfig, started_ns: int):
     options['slaves'] = list(config.slaves)
     options['stages'] = {name: stage_reference(config.stages, name) for name in STAGES}
     config = parse_run_config(options)
-    tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, positioner=stages['positioning'])
+    tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, solver=stages['solver'])
 
     #[4]: 같은 관측을 동기화·측위·성능 측정·기록 모듈로 전달
     tracker = Tracker(tag_k, delta, config, estimate_xy, synchronizer=stages['synchronization'],
                       performance=performance, compare_prediction=True)
-    comparison_estimator = load_stage(config.stages, 'positioning').build(config)
+    comparison_estimator = load_stage(config.stages, 'solver').build(config)
     RealtimeSession(args, config, tracker, performance=performance, recording=stages['logging'],
                     modes=modes, comparison_estimator=comparison_estimator,
                     postprocessor=stages.get('postprocessing'), filter_modules=filter_modules).run(devices)

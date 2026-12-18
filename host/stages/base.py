@@ -1,11 +1,15 @@
 """실시간 UWB 실행 단계와 교체용 구현 사이의 계약."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import dist, isfinite
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
+
 from ..common.config import RunConfig
+from ..common.positioning import weighted_xy
 
 
 @dataclass(frozen=True)
@@ -53,12 +57,50 @@ class Synchronizer(ABC):
         """samples의 (장치 시각 [count], 오프셋 [count])로 timestamp의 오프셋 [count]을 구한다."""
 
 
-class Positioner(ABC):
+class Solver(ABC):
     """앵커 순서에 맞춘 거리 배열을 태그 좌표로 계산한다."""
+    max_correction_m = .15
 
     @abstractmethod
     def build(self, config: RunConfig) -> Callable:
         """config의 앵커 지오메트리로 거리 배열 [m]을 X·Y 좌표 [m]로 바꾸는 함수를 반환한다."""
+
+    def build_filtered(self, config: RunConfig) -> Callable:
+        """거리 필터 출력을 한 번에 풀고, 변경 없는 관측은 비교용 기본 해를 재사용한다."""
+        estimates = {}
+
+        def solve(frame):
+            if not frame.ranges_m:
+                return frame, None
+            used = frame.accepted or (True,)*len(frame.anchors)
+            if len(used) != len(frame.anchors) or not used[0] or sum(used) < 3:
+                raise ValueError('유효 앵커 부족')
+            keys = tuple(i for i, ok in enumerate(used) if ok)
+            ranges = tuple(frame.ranges_m[i] for i in keys)
+            if not all(used) or ranges != frame.original_ranges_m:
+                if keys not in estimates:
+                    subset = replace(config, slaves=tuple(frame.anchors[i] for i in keys[1:]))
+                    estimates[keys] = self.build(subset)
+                point = tuple(estimates[keys](np.asarray(ranges, dtype=float)))
+                frame = replace(frame, xy_m=point, master_distance_m=ranges[0])
+            if not frame.weights:
+                return frame, None
+            if len(frame.weights) != len(used) or not all(isfinite(w) and w > 0 for w in frame.weights):
+                raise ValueError('앵커별 가중치 오류')
+            positions = tuple(frame.positions_m[i] for i in keys)
+            weights = tuple(frame.weights[i] for i in keys)
+            point = weighted_xy(positions, ranges, weights, frame.xy_m)
+            if point is None:
+                return frame, '불안정한 해'
+            if dist(point, frame.xy_m) > self.max_correction_m:
+                return frame, '보정량 초과'
+            return replace(frame, xy_m=point), None
+
+        return solve
+
+
+# 기존 사용자 정의 Solver의 상속 경로를 유지한다.
+Positioner = Solver
 
 
 class PostProcessor(ABC):

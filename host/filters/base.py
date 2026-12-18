@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from ..common.positioning import BlinkTiming
+
 
 CIR_HISTORY = 32
 CIR_MAX_AGE_S = .1
@@ -23,6 +25,8 @@ class Frame:
     """한 Blink의 보정 결과. 앵커 순서는 마스터, 슬레이브 순이며 모든 거리는 m 단위다.
 
     process(frame)은 변경할 필드만 dataclasses.replace로 교체하거나 해당 관측을 버릴 때 None을 반환한다.
+    solver_input=True인 필터는 ranges_m과 weights를 갱신한다. original_ranges_m은 원본이다.
+    timing에는 TX/RX와 시계 보정값 [count], Sync ID, 앵커별 FSL [dBm]이 있다. 구형 로그에서는 None이다.
     sensors=True인 모듈에는 해당 시각까지 수집한 IMU와 CIR 사본을 제공한다.
     needs_cir=True이면 sensors['blink_cir']에 같은 Blink의 앵커별 CIR 사본 또는 None을 담는다.
     imu·anchor_imu 표본은 xyz_mg(원본), xyz_filtered_mg(저역통과), speed_mps(추정 속력)를 담는다.
@@ -38,3 +42,12 @@ class Frame:
     xy_m: tuple[float, float]
     master_distance_m: float | None
     sensors: dict | None = None
+    weights: tuple[float, ...] = ()
+    quality: tuple[float, ...] = ()
+    accepted: tuple[bool, ...] = ()
+    original_ranges_m: tuple[float, ...] = ()
+    tdoa_counts: tuple[float, ...] = ()
+    timing: BlinkTiming | None = None
+    tag_k_m: float | None = None
+    ant_delay_m: float | None = None
+    comparison: tuple[float, float, float] | None = None

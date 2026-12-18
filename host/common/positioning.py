@@ -7,6 +7,7 @@
 """
 
 from bisect import bisect_right
+from dataclasses import dataclass
 from math import hypot
 from operator import itemgetter
 
@@ -15,20 +16,30 @@ import numpy as np
 from .constants import C, CLOCK_MAX_AGE_S, U
 
 
-def prepare_positioning(config, tag_k: float | None, delta: float | None, *, positioner=None):
+@dataclass(frozen=True, slots=True)
+class BlinkTiming:
+    """태그 TX, 마스터·슬레이브 RX의 래핑을 푼 시각과 태그·슬레이브 시계 보정값 [count]."""
+    tx: int
+    rx: tuple[int, ...]
+    offsets: tuple[float, ...]
+    sync_id: int | None = None
+    fsl_dbm: tuple[float | None, ...] = (None,) * 4
+
+
+def prepare_positioning(config, tag_k: float | None, delta: float | None, *, solver=None):
     """실행에 사용할 거리 보정값과 좌표 계산 함수를 준비한다.
 
     입력
         config (RunConfig)          — 앵커 순서·좌표와 기본 보정값
         tag_k, delta (float | None) — 태그 왕복 측정량과 슬레이브 거리차 보정값 [m]
-        positioner (Positioner | None) — 선택한 좌표 계산 모듈
+        solver (Solver | None) — 선택한 좌표 계산 모듈
     """
     tag_k = config.tag_k_m if tag_k is None else tag_k
     delta = config.ant_delay_m if delta is None else delta
     if not (np.isfinite(tag_k) and np.isfinite(delta)):
         raise ValueError('--delta와 --k에는 유한한 값을 지정하세요.')
-    if positioner is not None:
-        return tag_k, delta, positioner.build(config)
+    if solver is not None:
+        return tag_k, delta, solver.build(config)
     roles = (config.master, *config.slaves)
     return tag_k, delta, make_xy_solver([config.anchor_positions_m[name] for name in roles])
 
@@ -154,6 +165,43 @@ def make_xy_solver(positions, *, check_rank: bool = True):
         return point
 
     return estimate_xy
+
+
+def weighted_xy(positions, ranges, weights, point):
+    """초기 좌표 point에서 가중 거리 잔차 제곱합을 줄인다. 거리·좌표는 m, 불안정하면 None이다."""
+    x, y = point
+    observations = tuple(zip(positions, ranges, weights))
+    for _ in range(6):
+        xx = xy = yy = bx = by = cost = 0.
+        for (ax, ay), distance, w in observations:
+            dx, dy = x - ax, y - ay
+            length = hypot(dx, dy)
+            if length < 1e-8:
+                return None
+            u, v = dx/length, dy/length
+            error = length - distance
+            xx += w*u*u
+            xy += w*u*v
+            yy += w*v*v
+            bx += w*u*error
+            by += w*v*error
+            cost += w*error*error
+        det = xx*yy - xy*xy
+        if not det > 1e-4 * (xx+yy)**2:
+            return None
+        dx, dy = (yy*bx - xy*by)/det, (xx*by - xy*bx)/det
+        if hypot(dx, dy) < 1e-6:
+            break
+        for _ in range(6):
+            nx, ny = x-dx, y-dy
+            if sum(w*(hypot(nx-ax, ny-ay)-d)**2 for (ax, ay), d, w in observations) < cost:
+                x, y = nx, ny
+                break
+            dx *= .5
+            dy *= .5
+        else:
+            break
+    return x, y
 
 
 def position_spread(points):
