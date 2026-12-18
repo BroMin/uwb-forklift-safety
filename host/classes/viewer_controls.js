@@ -343,20 +343,20 @@ function setupColumns(wrap){
   const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
   const bars=[...wrap.querySelectorAll('.splitter')];
   const openAll=document.getElementById('open-columns');
-  const defaults=[.38,.14,.14,.15,.19];
+  const defaults=[.29,.14,.13,.13,.15,.16];
   let ratios=defaults.slice(), visible=[];
   try{
     let saved=JSON.parse(localStorage.getItem(key));
     if(Array.isArray(saved) && saved.length===4){
-      const [map,imu,cir,sidebar]=saved.map(n=>n*.85);
-      saved=[map,imu,cir,.15,sidebar];
+      const [map,imu,cir,sidebar]=saved.map(n=>n*.71);
+      saved=[map,.14,imu,cir,.15,sidebar];
     }
     if(Array.isArray(saved) && saved.length===columns.length &&
        saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
        Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
     const hidden=JSON.parse(localStorage.getItem(hiddenKey));
     if(Array.isArray(hidden))toggles.forEach((input,i)=>{input.checked=!hidden.includes(columns[i].id);});
-    else if(innerWidth<1200)document.getElementById('toggle-filters').checked=false;
+    else if(innerWidth<1450)document.getElementById('toggle-filters').checked=false;
   }catch{}
 
   function applyWidths(){

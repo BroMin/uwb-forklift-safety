@@ -115,6 +115,21 @@ class SolverFilters(unittest.TestCase):
         np.testing.assert_allclose(seen[1].xy_m, (-.1, -.15))
         self.assertEqual(self.pipe.status(2)['ekf'], '초기화')
 
+    def test_raw_clocks_and_twr_per_tag(self):
+        viewer = WebViewer(CFG)
+        for mac in (2, 3):
+            raw = replace(observation(mac), tx=-mac, rx=tuple(WRAP + mac + i for i in range(4)))
+            viewer.publish_fix(100., *POINT, mac / 10, [-62.]*4, tag_mac=mac, seq=mac, timing=raw)
+        for mac in (2, 3):
+            blink = viewer.snapshot(query={'tag': [str(mac)]})['blink']
+            self.assertEqual(blink['tx'], WRAP - mac)
+            self.assertEqual(blink['rx'], {key: mac + i for i, key in enumerate(ANCHORS)})
+            self.assertEqual(blink['master'], CFG.master)
+            self.assertEqual(blink['twr_m'], mac / 10)
+            self.assertEqual(blink['seq'], mac)
+        viewer.publish_fix(101., *POINT, .4, [-62.]*4, tag_mac=2)
+        self.assertIsNone(viewer.snapshot(query={'tag': ['2']})['blink'])
+
     def test_all_modules_and_replay(self):
         viewer = WebViewer(CFG)
         viewer.set_filters(CFG.filters[::-1])
@@ -136,12 +151,14 @@ class SolverFilters(unittest.TestCase):
                     self.assertEqual(fix_timing(r), observation(i) if i >= 2 else None)
                     self.assertEqual('x_no_prediction' in fix_fields(r, config), bool(i%2))
             live = viewer.snapshot()
+            self.assertEqual(live['blink']['tx'], observation(9).tx % WRAP)
             self.assertEqual(len(live['filtered']), 10)
             replay = WebViewer(CFG, playback=LogPlayback(log.path))
             for t in (1., .025, 1.):
                 state = replay.snapshot(t, query={'filters': [json.dumps(CFG.filters)]})
                 self.assertIsNone(state['filters']['error'])
                 n = 2 if t < .1 else 10
+                self.assertEqual(state['blink'], None if n == 2 else live['blink'])
                 self.assertEqual([p[:4] for p in state['filtered']], [p[:4] for p in live['filtered'][:n]])
 
     def test_ekf_motion_and_gap(self):

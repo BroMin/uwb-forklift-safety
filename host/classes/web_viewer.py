@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from .communication import communication_record
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
-from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
+from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M, WRAP
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
@@ -35,6 +35,16 @@ SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
 GRAPH_WINDOW_S = 10
 TRAIL_MAX      = 2000
 POSITION_HISTORY = 400
+
+
+def blink_measurement(config, wall, seq, timing, d1):
+    """한 측위 건의 장치별 원시 40비트 시각 [count]과 보정된 마스터 TWR [m]을 묶는다."""
+    if timing is None:
+        return None
+    return dict(wall_s=wall, seq=seq, sync_id=timing.sync_id, master=config.master,
+                tx=int(timing.tx) % WRAP,
+                rx={k: int(t) % WRAP for k, t in zip((config.master, *config.slaves), timing.rx)},
+                twr_m=d1 if math.isfinite(d1) else None)
 
 
 def imu_window(samples, wall: float, since=None) -> dict:
@@ -246,6 +256,7 @@ class TagHistory:
     def __init__(self, trail):
         self._trail_limit = max(TRAIL_MAX, trail)
         self._points = deque()
+        self._blink = None
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
@@ -412,6 +423,7 @@ class WebViewer:
                 tag._bad += 1
                 return
             tag._view = view
+            tag._blink = (wall, seq, timing, d1) if timing is not None else None
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
@@ -670,6 +682,7 @@ class WebViewer:
                 points, twr = series(tag._points, added)
                 since = None if history and added is None else options.get('imu_since')
                 state.update(pts=points, twr=twr, file=self.filename, rows=tag._rows, bad=tag._bad,
+                             blink=blink_measurement(self.config, *tag._blink) if tag._blink else None,
                              cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:

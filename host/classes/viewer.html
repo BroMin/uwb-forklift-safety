@@ -50,8 +50,9 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
   #wrap{flex:1 0 0;min-height:580px;gap:0;grid-template-rows:minmax(0,1fr);
-    overflow-x:auto;grid-template-columns:var(--tracks,38fr 14px 14fr 14px 14fr 14px 15fr 14px 19fr)}
+    overflow-x:auto;grid-template-columns:var(--tracks,29fr 14px 14fr 14px 13fr 14px 13fr 14px 15fr 14px 16fr)}
   #wrap #position{min-width:330px}
+  #wrap #timing{min-width:190px}
   #wrap #imu,#wrap #cir{min-width:175px}
   #wrap #filters{min-width:215px}
   /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
@@ -71,11 +72,12 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 }
 @media(max-width:919px){
   #position{height:clamp(630px,95dvh,920px)}
+  #timing{min-height:560px}
   #imu,#cir{min-height:800px}
 }
 @media(min-width:620px) and (max-width:919px){
   #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
-  #position,#filters,#sidebar{grid-column:1/-1}
+  #position,#timing,#filters,#sidebar{grid-column:1/-1}
 }
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
@@ -93,7 +95,18 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-panel canvas{border:0;border-radius:0}
 #position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
 #position-title{margin-right:auto}
-#twr-panel{margin-top:10px;flex:1 1 0;min-height:100px;display:grid;grid-template-rows:auto minmax(0,1fr)}
+#timing{display:grid;min-width:0;grid-template-rows:auto auto minmax(150px,1fr);gap:8px}
+#timing .graph-caption{flex-wrap:wrap}
+#blink-panel{font-size:13px;font-variant-numeric:tabular-nums}
+#blink-times{display:grid;grid-template-columns:auto 1fr;gap:9px 4px;margin:12px 0;padding:10px 0;
+  border-block:1px solid var(--border)}
+#blink-times dt{color:var(--secondary)}
+#blink-times dd{text-align:right;margin:0;font:13px ui-monospace,monospace}
+#blink-distance{font-size:18px;color:var(--accent)}
+#blink-note{display:block;margin-top:6px;color:var(--muted);white-space:pre-line;line-height:16px;min-height:32px}
+#twr-series{max-width:100%;font-size:12px}
+#twr-panel{min-width:0;display:grid;grid-template-rows:auto minmax(0,1fr)}
+#twr-panel .line-palette{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
@@ -291,7 +304,8 @@ b{font-weight:500;color:var(--strong)}
 <div id=notice role=status></div>
 <div id=column-tools class=graph-caption>
   <div id=column-toggles role=group aria-label="표시할 열">
-    <label><input type=checkbox checked aria-controls=position>위치·TWR</label>
+    <label><input type=checkbox checked aria-controls=position>위치</label>
+    <label><input type=checkbox checked aria-controls=timing>TX/RX·TWR</label>
     <label><input type=checkbox checked aria-controls=imu>IMU</label>
     <label><input type=checkbox checked aria-controls=cir>CIR</label>
     <label><input type=checkbox checked id=toggle-filters aria-controls=filters>필터 설정 <span id=filter-state></span></label>
@@ -364,16 +378,31 @@ b{font-weight:500;color:var(--strong)}
     <output id=comparison-status role=status></output>
     <output id=filter-alert role=status></output>
     <output id=postprocessing-status role=status></output>
+  </section>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position
+       aria-label="위치와 TX/RX 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <section id=timing aria-labelledby=timing-title>
+    <header class=graph-caption><h2 id=timing-title><span class=graph-tag></span> TX/RX · TWR</h2></header>
+    <div id=blink-panel class=graph-panel>
+      <div class=graph-caption><strong>원시 시각</strong><span id=blink-id class=graph-meta>대기 중</span></div>
+      <dl id=blink-times></dl>
+      <div class=graph-caption><span id=blink-master>마스터 TWR</span><strong id=blink-distance>—</strong></div>
+      <small id=blink-note>장치별 40비트 카운터 · 시계 보정 전</small>
+    </div>
     <figure id=twr-panel class=graph-panel>
       <figcaption class=graph-caption>
-        <div class=line-palette id=twr-palette><h2><span class=graph-tag></span> TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2></div>
-        <span id=twr-series class=graph-meta></span>
+        <div class=line-palette id=twr-palette><h2>TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2></div>
+        <select id=twr-series aria-label="TWR 그래프 거리 선택">
+          <option value="0">드리프트 보정 적용</option>
+          <option value="1">드리프트 보정 미적용</option>
+          <option value="2">필터 적용</option>
+        </select>
       </figcaption>
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
-  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position
-       aria-label="위치와 IMU 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=timing
+       aria-label="TX/RX와 IMU 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <section id=imu aria-labelledby=imu-title>
     <header class=graph-caption>
       <h2 id=imu-title>IMU · 최근 GRAPH_WINDOW_JSON초</h2>
@@ -533,7 +562,7 @@ const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
 const autoScale=document.getElementById('auto-scale');
 // 화면 설정만 복원한다. J20 제어값이나 재생·일시정지 상태는 저장하지 않는다.
-for(const id of ['map-mode','map-origin','speed','imu-mode']){
+for(const id of ['map-mode','map-origin','speed','imu-mode','twr-series']){
   const select=document.getElementById(id);
   if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
   select.addEventListener('change',()=>saveOption(id,select.value));
@@ -594,7 +623,7 @@ const mapView=new CanvasView(map,drawPositions,{
     return true;
   }
 });
-const twrView=new CanvasView(ts,drawPositions,{horizontalOnly:true});
+const twrView=new CanvasView(ts,redrawTwr,{horizontalOnly:true});
 const predicted={toggle:document.getElementById('show-predicted'),label:'드리프트 보정 적용',index:0};
 const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'드리프트 보정 미적용',index:1,comparison:true};
 const filtered={toggle:document.getElementById('show-filtered'),label:'필터 적용',index:2};
@@ -753,7 +782,42 @@ function linePicker(parent,key,label,fallback,redraw){
   return input;
 }
 const twrPalette=document.getElementById('twr-palette');
-const redrawTwr=()=>drawTs(firstPositionSeries(positionSeries(sensorFrame)));
+const timingColumn=document.getElementById('timing');
+const blinkTimes=document.getElementById('blink-times');
+const blinkId=document.getElementById('blink-id');
+const blinkMaster=document.getElementById('blink-master');
+const blinkDistance=document.getElementById('blink-distance');
+const blinkNote=document.getElementById('blink-note');
+const timeCells=new Map();
+for(const key of ['TX',...sensorAnchors]){
+  const name=document.createElement('dt'),value=document.createElement('dd');
+  name.textContent=key==='TX'?'태그 TX':key;
+  blinkTimes.append(name,value);
+  timeCells.set(key,value);
+}
+function redrawTwr(){
+  if(timingColumn.hidden)return;
+  const b=sensorFrame.blink;
+  const age=b?sensorFrame.server_time-b.wall_s:0;
+  blinkId.textContent=b?'Blink '+(b.seq==null?'—':b.seq.toString(16).toUpperCase().padStart(2,'0'))+
+    (age>1?' · '+age.toFixed(1)+'초 전':''):'시각 없음';
+  blinkId.classList.toggle('stale',age>1);
+  for(const [key,cell] of timeCells){
+    const value=key==='TX'?b?.tx:b?.rx[key];
+    cell.textContent=value==null?'—':String(value);
+  }
+  blinkMaster.textContent=(b?.master??MASTER)+' TWR';
+  const distance=b?b.twr_m:sensorFrame.twr?.at(-1)?.[1];
+  blinkDistance.textContent=distance==null?'—':distance.toFixed(3)+' m';
+  blinkNote.textContent=b?'시계 보정 전 · 40비트 카운트\n'+(b.sync_id==null?'':'Sync '+b.sync_id):
+    (duration===null?'측위 시각 수신 대기':'이 시점에 원시 시각 기록 없음');
+  drawTs(positionSeries(sensorFrame,undefined,true).find(s=>s.index===Number(twrSeries.value)));
+}
+twrSeries.onchange=()=>{
+  redrawTwr();
+  graphRevision=-1;
+  refresh();
+};
 const twrColor=linePicker(twrPalette,'twr','TWR 거리',imuColors[0],redrawTwr);
 const resetTwr=document.createElement('button');
 resetTwr.textContent='위치 색상 사용';
@@ -910,7 +974,7 @@ cirSync.onchange=()=>{
   drawCir(sensorFrame.server_time);
 };
 
-function positionSeries(frame,mac=frame.tag_mac??2){
+function positionSeries(frame,mac=frame.tag_mac??2,includeHidden=false){
   const bypass=frame.filtered===undefined;
   return [
     {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0},
@@ -918,7 +982,7 @@ function positionSeries(frame,mac=frame.tag_mac??2){
     {...filtered,mac,color:tagColor(mac,2),points:bypass?frame.pts:frame.filtered,
      twr:(bypass?frame.twr:frame.filtered_twr)??[],rows:(bypass?frame.rows:frame.filtered_rows)??0,
      bad:(bypass?frame.bad:frame.filtered_bad)??0}
-  ].filter(series=>series.toggle.checked);
+  ].filter(series=>includeHidden || series.toggle.checked);
 }
 
 function firstPositionSeries(visible){
@@ -1081,7 +1145,6 @@ function mapOffscreen(x,y){
 }
 function drawTs(series){
   tc.clearRect(0,0,ts.width,ts.height);
-  twrSeries.textContent=series?.label??'';
   twrColor.disabled=!series;
   if(!series){resetTwr.hidden=true;return;}
   syncLineColor(twrColor,'twr-'+series.mac+'-'+series.index,series.color);
@@ -1169,6 +1232,7 @@ function drawPositionSummary(visible){
   if(metricVisible(positionSummary))stats(firstPositionSeries(visible??positionSeries(latestFrame)));
 }
 function drawPositions(){
+  redrawTwr();
   if(positionColumn.hidden){
     mapProjection=null;
     drawPositionSummary();
@@ -1182,7 +1246,6 @@ function drawPositions(){
     }
   }
   mapProjection=drawMap(others.concat(visible));
-  drawTs(firstPositionSeries(visible));
   drawPositionSummary(sensorFrame===latestFrame?visible:undefined);
   let message='';
   const excluded=sensorFrame.comparison_bad??0;
@@ -1940,6 +2003,7 @@ if(duration!==null){
 
 // 열을 다시 열면 일시정지 상태를 유지하고 현재 프레임을 다시 그린다.
 positionColumn.addEventListener('columnopen',drawPositions);
+timingColumn.addEventListener('columnopen',redrawTwr);
 imuSection.addEventListener('columnopen',drawImuPanels);
 cirSection.addEventListener('columnopen',()=>{
   updateCir(cirPanels,sensorFrame.cir);
@@ -2061,7 +2125,7 @@ async function tick(){
     const imuSince=incremental?receivedWall-0.05:null;
     if(imuSince!==null)url.searchParams.set('imu_since',imuSince);
     url.searchParams.set('points',mapTrail);
-    if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
+    if(unpredicted.toggle.checked || twrSeries.value==='1')url.searchParams.set('compare','1');
     if(fetchMetrics)url.searchParams.set('performance','1');
     if(replay){
       if(selectedId!==null)url.searchParams.set('log',selectedId);

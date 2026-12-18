@@ -21,7 +21,7 @@ from ..filters import FilterChain, validate
 from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
 from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
-                         imu_window, normalize_view, sensor_log_record, twr_window)
+                         blink_measurement, imu_window, normalize_view, sensor_log_record, twr_window)
 
 
 def matching_sensor_log(csv_path):
@@ -424,8 +424,9 @@ class LogPlayback:
 
     def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, **options):
         """선택한 MAC의 상세 데이터와 같은 시각에 관측한 다른 태그들의 위치를 반환한다."""
-        tag = self.tags.get(tag_mac, self)
-        state = tag._snapshot(seconds, **options)
+        mac = tag_mac if tag_mac in self.tags else TAG_MAC
+        tag = self.tags[mac]
+        state = tag._snapshot(seconds, blink_mac=mac, **options)
         wall = state['server_time']
         latest = {}
         limit = options.get('point_limit') or self.point_limit
@@ -444,7 +445,7 @@ class LogPlayback:
 
     def _snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
                  include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
-                 point_limit: int | None = None, imu_since: float | None = None):
+                 point_limit: int | None = None, imu_since: float | None = None, blink_mac: int | None = None):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -455,6 +456,7 @@ class LogPlayback:
             include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
             next_update (bool) — 다음으로 표시 데이터가 바뀌는 재생 시각도 반환할지 여부
             point_limit (int | None) — 좌표 종류별로 반환할 최근 표본 수
+            blink_mac (int | None) — 선택 태그의 최신 TX/RX를 읽는다. 필터 재계산 중에는 생략한다.
             imu_since (float | None) — 이미 받은 가속도를 제외할 때의 시작 시각 [s]
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
@@ -466,7 +468,9 @@ class LogPlayback:
         n_points  = bisect_right(self.points, wall, key=itemgetter(0))
         limit = self.point_limit if point_limit is None else point_limit
 
-        #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
+        #[2]: 선택한 Blink와 최신 CIR, 성능 집계를 같은 파일에서 읽는다.
+        blink = None
+        fix_end = bisect_right(self.filter_offsets, wall, key=itemgetter(0)) if blink_mac is not None else 0
         latest = {}
         performance = None
         offsets = []
@@ -475,8 +479,15 @@ class LogPlayback:
             if end:
                 offsets.append((anchor, *records[end - 1]))
         counter_end = bisect_right(self.counter_offsets, wall, key=itemgetter(0)) if include_performance else 0
-        if (offsets or counter_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
+        if (offsets or counter_end or fix_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
             with self.sensor_path.open('rb') as stream:
+                if fix_end:
+                    stamp, offset = self.filter_offsets[fix_end - 1]
+                    stream.seek(offset)
+                    entry = next(read_records(stream), None)
+                    if entry and (entry[1].kind, entry[1].wall, entry[1].tag_mac) == ('fix', stamp, blink_mac):
+                        row = fix_fields(entry[1], self.config)
+                        blink = blink_measurement(self.config, stamp, row['seq'], fix_timing(entry[1]), row['d1'])
                 for anchor, stamp, offset in offsets:
                     stream.seek(offset)
                     if self.binary:
@@ -505,6 +516,7 @@ class LogPlayback:
             'pts':         self.points[max(0, n_points - limit):n_points],
             'point_limit': limit,
             'twr':         twr_window(self.points, wall),
+            'blink':       blink,
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
             'cir':         latest,
