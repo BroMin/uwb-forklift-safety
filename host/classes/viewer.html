@@ -290,14 +290,14 @@ b{font-weight:500;color:var(--strong)}
 #filter-diagnostics summary{cursor:pointer}
 #filter-diagnostics p{white-space:pre-line;font-variant-numeric:tabular-nums}
 #filter-diagnostics p:empty{display:none}
-:is(#filter-list,#network-list) label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;
+:is(#filter-list,#imu-filter-list,#network-list) label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;
   gap:3px 8px;margin-bottom:6px;padding:8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);cursor:pointer}
-:is(#filter-list,#network-list) label:has(:checked){background:var(--selected);border-color:var(--accent)}
-:is(#filter-list,#network-list) h3{font-size:13px;margin:14px 0 6px;color:var(--secondary)}
-:is(#filter-list,#network-list) label span{word-break:keep-all}
-:is(#filter-list,#network-list) output{grid-column:2;line-height:16px;color:var(--muted);font-size:12px;
+:is(#filter-list,#imu-filter-list,#network-list) label:has(:checked){background:var(--selected);border-color:var(--accent)}
+:is(#filter-list,#imu-filter-list,#network-list) h3{font-size:13px;margin:14px 0 6px;color:var(--secondary)}
+:is(#filter-list,#imu-filter-list,#network-list) label span{word-break:keep-all}
+:is(#filter-list,#imu-filter-list,#network-list) output{grid-column:2;line-height:16px;color:var(--muted);font-size:12px;
   font-variant-numeric:tabular-nums;white-space:nowrap}
-:is(#filter-list,#network-list) input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+:is(#filter-list,#imu-filter-list,#network-list) input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
 #network-panel{margin-top:16px;border-top:1px solid var(--border)}
 #network-panel h3{margin:12px 0 6px;font-size:13px}
 #network-message{display:block;color:var(--message);margin-top:6px}
@@ -306,22 +306,23 @@ b{font-weight:500;color:var(--strong)}
   padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
-#filter-form button[type=submit]{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
-#filter-list .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
-#filter-list .filter-row label{flex:1;min-width:0;margin:0}
-#filter-list .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
+#filter-form button[type=submit],#filter-form #imu-apply{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
+:is(#filter-list,#imu-filter-list) .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
+:is(#filter-list,#imu-filter-list) .filter-row label{flex:1;min-width:0;margin:0}
+:is(#filter-list,#imu-filter-list) .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
   background:none;border:0;color:var(--muted);font-size:18px;padding:0;user-select:none}
-#filter-list button.filter-handle{cursor:grab;touch-action:none}
-#filter-list button.filter-handle:is(:hover,:focus-visible){background:var(--selected);color:var(--accent)}
-#filter-list .moving button{cursor:grabbing}
-#filter-list .moving label{opacity:.55}
-#filter-list .drop-before::before,#filter-list .drop-after::after{content:"";position:absolute;inset-inline:0;
+:is(#filter-list,#imu-filter-list) button.filter-handle{cursor:grab;touch-action:none}
+:is(#filter-list,#imu-filter-list) button.filter-handle:is(:hover,:focus-visible){background:var(--selected);color:var(--accent)}
+:is(#filter-list,#imu-filter-list) .moving button{cursor:grabbing}
+:is(#filter-list,#imu-filter-list) .moving label{opacity:.55}
+:is(#filter-list,#imu-filter-list) .drop-before::before,:is(#filter-list,#imu-filter-list) .drop-after::after{content:"";position:absolute;inset-inline:0;
   height:3px;background:var(--accent);border-radius:2px;pointer-events:none}
-#filter-list .drop-before::before{top:-4px}
-#filter-list .drop-after::after{bottom:-4px}
-#filter-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
-#filter-message,#filter-error,#filter-alert{display:block;color:var(--message);margin-top:6px}
-#filter-message:empty,#filter-error:empty,#filter-alert:empty{display:none}
+:is(#filter-list,#imu-filter-list) .drop-before::before{top:-4px}
+:is(#filter-list,#imu-filter-list) .drop-after::after{bottom:-4px}
+#filter-actions,#imu-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+#imu-filter-panel{margin-top:14px;border-top:1px solid var(--border)}
+#filter-message,#filter-error,#filter-alert,#imu-filter-message,#imu-filter-error{display:block;color:var(--message);margin-top:6px}
+#filter-message:empty,#filter-error:empty,#filter-alert:empty,#imu-filter-message:empty,#imu-filter-error:empty{display:none}
 </style>
 </head>
 <body>
@@ -498,13 +499,24 @@ b{font-weight:500;color:var(--strong)}
       <div id=filter-list></div>
       <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
       <div id=filter-actions>
-        <button type=submit>설정 적용</button>
-        <button type=button id=filter-reset>모두 해제</button>
+        <button type=submit>측위 적용</button>
+        <button type=button id=filter-reset>측위 해제</button>
         <button type=button id=order-reset title="run.config의 기본 순서로 정렬">기본 순서</button>
         <button type=button id=filter-recorded hidden>기록 결과 보기</button>
       </div>
       <output id=filter-message role=status></output>
       <output id=filter-error role=status></output>
+      <section id=imu-filter-panel hidden>
+        <div id=imu-filter-list></div>
+        <p id=imu-filter-help></p>
+        <div id=imu-actions>
+          <button type=button id=imu-apply>IMU 적용</button>
+          <button type=button id=imu-clear>IMU 해제</button>
+          <button type=button id=imu-order-reset>기본 순서</button>
+        </div>
+        <output id=imu-filter-message role=status></output>
+        <output id=imu-filter-error role=status></output>
+      </section>
       <section id=network-panel hidden>
         <h3>CIR 신경망</h3>
         <p>선택한 모델은 각각 독립적으로 실행됩니다. 측위는 추론을 기다리지 않습니다.</p>
@@ -1684,6 +1696,54 @@ if(!filterModules.length){
   filterForm.querySelector('[type=submit]').hidden=true;
   document.getElementById('filter-reset').hidden=true;
 }
+const imuModules=IMU_CATALOG_JSON;
+const imuList=document.getElementById('imu-filter-list');
+const imuPanel=document.getElementById('imu-filter-panel');
+const imuMessage=document.getElementById('imu-filter-message');
+const imuError=document.getElementById('imu-filter-error');
+let imuDirty=false,imuPending=false,imuKey=null,showImuChange=false;
+function editImu(){
+  imuDirty=true;
+  imuMessage.textContent='IMU 변경 사항을 적용하세요.';
+}
+const imuOrder=setupFilterOrder(imuList,imuModules,viewOptions.imuFilterOrder,editImu);
+imuList.onchange=editImu;
+imuPanel.hidden=!imuModules.length;
+for(const m of imuModules)m.check.checked=m.enabled;
+let replayImu=imuModules.filter(m=>m.enabled).map(m=>m.key);
+document.getElementById('imu-filter-help').textContent=duration===null
+  ?'태그·앵커 공통 · 변경 시 속력과 영점 초기화'
+  :'태그·앵커 공통 · 현재 시각까지 속력 재계산';
+document.getElementById('imu-order-reset').onclick=imuOrder.reset;
+document.getElementById('imu-apply').onclick=()=>applyImu(imuModules.filter(m=>m.check.checked).map(m=>m.key));
+document.getElementById('imu-clear').onclick=()=>applyImu([]);
+async function applyImu(selection){
+  if(imuPending || filterPending)return;
+  imuPending=true;
+  const controls=imuPanel.querySelectorAll('button,input');
+  for(const element of controls)element.disabled=true;
+  imuMessage.textContent='IMU 설정 적용 중';
+  try{
+    if(duration===null){
+      const response=await fetch('/imu-filters',{method:'POST',
+        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
+        body:JSON.stringify(selection),signal:AbortSignal.timeout(5000)});
+      if(response.status===403)filterCodeRow.hidden=false;
+      if(!response.ok)throw new Error((await response.json()).error??'IMU 필터 설정 실패');
+    }else replayImu=selection;
+    saveOption('imuFilterOrder',imuModules.map(m=>m.key));
+    imuDirty=false;
+    imuKey=null;
+    showImuChange=true;
+    graphRevision=-1;
+    refresh();
+  }catch(error){
+    imuMessage.textContent=error.message;
+  }finally{
+    imuPending=false;
+    for(const element of controls)element.disabled=false;
+  }
+}
 let networkDirty=false;
 if(networkModules.length && duration===null){
   const panel=document.getElementById('network-panel');
@@ -1732,6 +1792,13 @@ function updateFilterPanel(frame){
   if(!networkDirty && frame.active_networks){
     for(const item of networkModules)if(item.check)item.check.checked=frame.active_networks.includes(item.key);
   }
+  const imu=frame.imu_filters;
+  const imuSelection=JSON.stringify(imu?.selection);
+  if(imu && !imuDirty && !imuPending && imuKey!==imuSelection){
+    imuKey=imuSelection;
+    imuOrder.restore(imu.selection);
+    for(const m of imuModules)m.check.checked=imu.selection.includes(m.key);
+  }
   const current=frame.filters;
   const selection=current?.selection??[];
   const key=JSON.stringify([frame.filter_revision,current?.recorded,selection]);
@@ -1744,10 +1811,11 @@ function updateFilterPanel(frame){
       for(const item of filterModules)item.check.checked=selection.includes(item.key);
     }
   }
-  if(!filterColumn.hidden && (changed || performance.now()>=filterRefresh)){
+  if(!filterColumn.hidden && (changed || showImuChange || performance.now()>=filterRefresh)){
     filterRefresh=performance.now()+1000;
-    for(const item of filterModules){
-      const us=current?.mean_us?.[item.key];
+    imuError.textContent=imu?.error?'모듈 오류 · '+imu.error:'';
+    for(const item of [...filterModules,...imuModules]){
+      const us=(item.group==='imu'?imu:current)?.mean_us?.[item.key];
       const text=us===undefined?'—':us.toFixed(2)+' µs';
       if(item.time.value!==text)item.time.value=text;
     }
@@ -1781,7 +1849,7 @@ filterColumn.addEventListener('columnopen',refreshFilterPanel);
 diagnostics.ontoggle=refreshFilterPanel;
 filterList.onchange=editFilters;
 async function applyFilters(selection){
-  if(filterPending)return;
+  if(filterPending || imuPending)return;
   filterPending=true;
   const controls=filterForm.querySelectorAll('button,input');
   for(const element of controls)element.disabled=true;
@@ -2373,6 +2441,7 @@ async function tick(){
     if(replay){
       if(selectedId!==null)url.searchParams.set('log',selectedId);
       if(replayFilters.length)url.searchParams.set('filters',JSON.stringify(replayFilters));
+      url.searchParams.set('imu_filters',JSON.stringify(replayImu));
       url.searchParams.set('t',t);
       url.searchParams.set('next_update','1');
     }else{
@@ -2409,8 +2478,10 @@ async function tick(){
       updateFilterPanel(j);
       if(showFilterChange && !filterDirty)filterMessage.textContent='설정을 적용했습니다.';
       // 일시정지 중에도 사용자가 바꾼 태그는 한 번 그린 뒤 다시 멈춘다.
-      if(graphsPaused && !tagChangePending && !showFilterChange)drawPositionSummary();
+      if(showImuChange && !imuDirty)imuMessage.textContent='IMU 설정을 적용했습니다.';
+      if(graphsPaused && !tagChangePending && !showFilterChange && !showImuChange)drawPositionSummary();
       else drawLatestGraphs();
+      showImuChange=false;
       tagChangePending=false;
       showFilterChange=false;
     }else if(!replay)advanceTime(performance.now()/1000);

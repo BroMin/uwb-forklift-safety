@@ -173,8 +173,10 @@ function renderRuntime(details,snapshot,anchors){
     ['Solver 필터링',layerRows('solver.')],
     ['측위 결과 필터링',layerRows('post.')],
     ['필터 적용 좌표',[['positioning.filtered','거리 기반 재계산'],['positioning.chain','필터 전체 · 재계산 포함']]],
-    ['IMU · 표본당',[['imu.anchor.filter','앵커 저역통과'],['imu.anchor.speed','앵커 속력 추정'],
-      ['imu.tag.filter','태그 저역통과'],['imu.tag.speed','태그 속력 추정'],['imu.tag.zero','자동 영점 검사']]],
+    ['IMU 필터링 · 앵커',layerRows('imu.anchor.layer.')],
+    ['IMU 필터링 · 태그',layerRows('imu.tag.layer.')],
+    ['IMU · 표본당',[['imu.anchor.filter','앵커 필터 전체'],['imu.anchor.speed','앵커 속력 추정'],
+      ['imu.tag.filter','태그 필터 전체'],['imu.tag.speed','태그 속력 추정'],['imu.tag.zero','자동 영점 검사']]],
     ['후속 처리',[['postprocessing.process','UI 상태 계산']]],
     ['성능 분석',[['performance.observe_sample','성능 집계 갱신'],['performance.snapshot','성능 스냅샷']]],
     ['저장',[['logging.write_sample','로그 버퍼 쓰기'],['logging.flush','로그 버퍼 비우기']]]

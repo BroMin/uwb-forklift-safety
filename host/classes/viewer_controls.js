@@ -466,7 +466,7 @@ function setupFilterOrder(list,items,saved,changed){
   const groups=new Map();
   let drag=null;
   function render(){
-    const counts={solver:0,position:0};
+    const counts={solver:0,position:0,imu:0};
     for(const m of items){
       m.name.textContent=(++counts[m.group])+' · '+m.title;
       groups.get(m.group).append(m.row);
@@ -482,8 +482,8 @@ function setupFilterOrder(list,items,saved,changed){
       let n=0;
       items.forEach((m,i)=>{if(part.includes(m))next[i]=part[n++];});
     }
-    const cir=next.findIndex(m=>m.key==='cir_wls.py');
-    const nn=next.findIndex(m=>m.key==='nlos_wls.py');
+    const cir=next.findIndex(m=>m.group==='solver' && m.key==='cir_wls.py');
+    const nn=next.findIndex(m=>m.group==='solver' && m.key==='nlos_wls.py');
     if(nn>=0 && nn<cir){
       if(order.includes(next[nn]))next.splice(nn,0,next.splice(cir,1)[0]);
       else next.splice(cir,0,next.splice(nn,1)[0]);
@@ -495,6 +495,7 @@ function setupFilterOrder(list,items,saved,changed){
   }
   function canMove(m,target){
     if(!target || m===target || m.phase!==target.phase)return false;
+    if(m.group!=='solver')return true;
     const from=items.indexOf(m), to=items.indexOf(target);
     if(m.key==='cir_wls.py' && items.slice(from+1,to+1).some(v=>v.key==='nlos_wls.py'))return false;
     if(m.key==='nlos_wls.py' && items.slice(to,from).some(v=>v.key==='cir_wls.py'))return false;
@@ -520,7 +521,7 @@ function setupFilterOrder(list,items,saved,changed){
   for(const m of items){
     if(!groups.has(m.group)){
       const heading=document.createElement('h3');
-      heading.textContent=m.group==='solver'?'Solver 필터링':'측위 결과에 대한 필터링';
+      heading.textContent={solver:'Solver 필터링',position:'측위 결과에 대한 필터링',imu:'IMU 필터링'}[m.group];
       const box=document.createElement('div');
       groups.set(m.group,box);
       list.append(heading,box);
@@ -538,8 +539,8 @@ function setupFilterOrder(list,items,saved,changed){
     m.time.title='평균 처리 시간';
     label.append(m.check,m.name,m.time);
     const movable=items.some(target=>target.phase===m.phase && target!==m &&
-      !(m.key==='cir_wls.py' && target.key==='nlos_wls.py') &&
-      !(m.key==='nlos_wls.py' && target.key==='cir_wls.py'));
+      (m.group!=='solver' || !(m.key==='cir_wls.py' && target.key==='nlos_wls.py') &&
+      !(m.key==='nlos_wls.py' && target.key==='cir_wls.py')));
     const handle=m.handle=document.createElement(movable?'button':'span');
     handle.className='filter-handle';
     row.append(handle,label);
