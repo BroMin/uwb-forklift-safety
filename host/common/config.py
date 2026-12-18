@@ -23,7 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
-    "filters": ["kalman.py", "imu_kalman.py"],
+    "filters": ["cir_wls.py", "kalman.py", "imu_kalman.py"],
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
         "mode_check": "host.stages.defaults:StatModeCheck",

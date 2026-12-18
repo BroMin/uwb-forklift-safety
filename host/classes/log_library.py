@@ -18,6 +18,7 @@ from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
+from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
 from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
                          imu_window, normalize_view, sensor_log_record, twr_window)
@@ -296,18 +297,33 @@ class LogPlayback:
                                  filters=chain.status(mac) if chain else dict(recorded=True,
                                      selection=rows[end-1][1] if end else []))
 
+    def _recent_cir(self, stream, mac, anchor, wall):
+        """재계산에 필요한 최근 CIR만 최신순으로 검증해 읽는다."""
+        rows = self.cir[anchor]
+        end = bisect_right(rows, wall, key=itemgetter(0))
+        for stamp, offset in reversed(rows[max(0, end-CIR_HISTORY):end]):
+            if wall - stamp > CIR_MAX_AGE_S:
+                break
+            stream.seek(offset)
+            entry = next(read_records(stream), None)
+            if not entry or (entry[1].kind, entry[1].wall, entry[1].tag_mac, entry[1].anchor) != ('cir', stamp, mac, anchor):
+                raise ValueError('CIR 로그가 변경됐습니다.')
+            yield sensor_fields(entry[1])
+
     def _recalculate(self, chain, history, mac, start, end):
         """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
         def process(wall, seq, x, y, d1, dts, delta, rsls):
-            sensors = None
+            sensors = {} if chain.needs_motion or chain.needs_cir else None
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
                 state = self._snapshot(wall - self.start_time, point_limit=1, imu_since=previous)
                 sensors = filter_sensors(wall, previous, state['imu'], self.anchor_imu, state['cir'])
             if chain.needs_motion:
-                if sensors is None:
-                    sensors = {}
                 sensors['motion_mg'] = motion_mg(wall, self.motion_rows, self.anchor_imu)
+            if chain.needs_cir:
+                sensors['blink_cir'] = {
+                    k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl)
+                    for k, rsl in zip(chain.anchors, rsls)} if self.binary else {}
             value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
             history.append_filtered(wall, value)
 

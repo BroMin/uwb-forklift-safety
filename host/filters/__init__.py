@@ -51,6 +51,7 @@ class FilterChain:
         self.factories = {k: modules[k][1] for k in self.selection}
         self.needs_sensors = any(getattr(cls, 'sensors', False) for cls in self.factories.values())
         self.needs_motion = any(getattr(cls, 'needs_motion', False) for cls in self.factories.values())
+        self.needs_cir = any(getattr(cls, 'needs_cir', False) for cls in self.factories.values())
         self.instances = {}
         self.previous = {}
         self.times = {k: [0, 0] for k in self.selection}
@@ -59,7 +60,8 @@ class FilterChain:
 
     def status(self, mac):
         """선택한 태그의 오류와 실행 전체의 모듈별 평균 처리 시간(µs)을 제공한다."""
-        return dict(selection=self.selection, error=self.errors.get(mac),
+        wls = self.instances.get(mac, {}).get('cir_wls.py')
+        return dict(selection=self.selection, error=self.errors.get(mac), cir_wls=getattr(wls, 'status', None),
                     mean_us={k: round(total / count / 1000, 2) for k, (total, count) in self.times.items() if count})
 
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None):

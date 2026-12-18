@@ -27,6 +27,7 @@ from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed,
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, load_filters
+from ..filters.base import CIR_HISTORY, match_cir
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
@@ -249,6 +250,7 @@ class TagHistory:
         self._tag_imu = deque()
         self.motion = TagMotion()
         self._cir     = {}
+        self._recent_cir = {anchor: deque(maxlen=CIR_HISTORY) for anchor in SENSOR_ANCHORS}
         self._signal  = {}
         self._view    = None
         self._rows    = 0
@@ -256,6 +258,11 @@ class TagHistory:
         self._comparison_rows = 0
         self._comparison_bad  = 0
         self.clear_filtered()
+
+    def append_cir(self, anchor, record):
+        """표시용 최신값과 Blink 대조용 짧은 이력에서 같은 표본을 참조한다."""
+        self._cir[anchor] = record
+        self._recent_cir[anchor].append(record)
 
     def clear_filtered(self):
         self._filtered = deque()
@@ -378,7 +385,7 @@ class WebViewer:
         chain = self.filters
         if chain and math.isfinite(wall):
             sensors = None
-            if chain.needs_sensors or chain.needs_motion:
+            if chain.needs_sensors or chain.needs_motion or chain.needs_cir:
                 with self._updates:
                     tag = self._history(tag_mac)
                     sensors = {}
@@ -386,6 +393,10 @@ class WebViewer:
                         sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
                     if chain.needs_motion:
                         sensors['motion_mg'] = motion_mg(wall, tag._tag_imu, self._anchor_imu)
+                    if chain.needs_cir:
+                        sensors['blink_cir'] = {
+                            k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl)
+                            for k, rsl in zip(chain.anchors, rsls)}
             result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
         with self._updates:
             tag = self._history(tag_mac)
@@ -478,7 +489,7 @@ class WebViewer:
         if anchor not in SENSOR_ANCHORS:
             return
         with self._updates:
-            self._history(mac)._cir[anchor] = record
+            self._history(mac).append_cir(anchor, record)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -492,7 +503,7 @@ class WebViewer:
             if kind != 'anchor_imu':
                 tag = self._history(row.get('tag_mac', 2))
             if kind == 'cir':
-                tag._cir[anchor] = record
+                tag.append_cir(anchor, record)
             elif kind == 'signal':
                 tag._signal[anchor] = record
             else:
