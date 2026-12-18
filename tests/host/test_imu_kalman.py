@@ -11,7 +11,7 @@ from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
-from host.common.imu_motion import motion_mg
+from host.common.imu_motion import motion_mg, TagMotion
 from host.filters.base import Frame
 from host.filters.imu_kalman import Filter as Adaptive
 from host.filters.kalman import Filter as Baseline
@@ -86,9 +86,41 @@ class AdaptiveTests(unittest.TestCase):
             replay = WebViewer(config, playback=LogPlayback(log.path))
             with patch('host.classes.web_viewer.time.time', return_value=103.18):
                 live = viewer.snapshot()
+            self.assertTrue(any(s.get('auto_zero') for s in live['imu']))
             for end in (3.18, 1., 3.18):
                 result = replay.snapshot(end, query={'filters': ['["imu_kalman.py"]']})
                 self.assertIsNone(result['filters']['error'])
                 n = len(result['filtered'])
                 self.assertEqual(n, round(end*50)+1)
                 self.assertEqual([p[:4] for p in result['filtered']], [p[:4] for p in live['filtered'][:n]])
+                self.assertEqual([p['speed_mps'] for p in result['imu']], [p['speed_mps'] for p in live['imu'][:n]])
+
+
+class TagZeroTests(unittest.TestCase):
+    def simulate(self, hz, scenario):
+        motion = TagMotion()
+        rows, points = [], []
+        anchors = {k: [] for k in range(4)}
+        for i in range(4*hz):
+            t = i/hz
+            xyz = (0, 0, 1000) if t < 1.2 else (0, 0, 1250) if t < 1.4 else (110, 0, 994)
+            row = sample(i, hz, xyz)
+            for stream in anchors.values():
+                stream.append(dict(wall_s=row['wall_s'], speed_mps=.5 if scenario=='board' else 0.))
+            if scenario != 'missing':
+                points.append((row['wall_s'], t if scenario=='coast' else 0., 0.))
+            motion.update_tag(row, points, anchors)
+            rows.append(row)
+        return rows
+
+    def test_lift_put_down(self):
+        for hz in (10, 50, 400):
+            rows = self.simulate(hz, 'rest')
+            self.assertTrue(any(r.get('auto_zero') for r in rows))
+            self.assertEqual(rows[-1]['speed_mps'], 0.)
+
+    def test_no_zero_without_rest_evidence(self):
+        for scenario in ('coast', 'board', 'missing'):
+            rows = self.simulate(50, scenario)
+            self.assertFalse(any(r.get('auto_zero') for r in rows))
+            self.assertIsNone(rows[-1]['speed_mps'])

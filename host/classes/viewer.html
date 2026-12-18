@@ -1284,6 +1284,9 @@ function drawImu(panel,frame){
     panel.speed.style.color=color;
     meta.textContent=Number.isFinite(speed)?(primary?'태그 IMU':'앵커 3대 이상 · 중앙값'):
       (duration===null?'정지 후 영점·수신 확인':'추정값 없음');
+    if(primary && Number.isFinite(speed) && samples.some(s=>s.auto_zero && end-s.wall_s<1.5)){
+      meta.textContent='태그 자동 영점 적용';
+    }
     let peak=.5;
     for(const row of samples)if(Number.isFinite(row.speed_mps))peak=Math.max(peak,row.speed_mps);
     const plot=view.chart(45,canvas.width-18,12,canvas.height-24,-GRAPH_WINDOW,0,0,Math.ceil(peak*2)/2);

@@ -23,7 +23,7 @@ from .communication import communication_record
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
-from ..common.imu_motion import ImuMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
+from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, load_filters
@@ -247,7 +247,7 @@ class TagHistory:
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
-        self.motion = ImuMotion()
+        self.motion = TagMotion()
         self._cir     = {}
         self._signal  = {}
         self._view    = None
@@ -464,7 +464,7 @@ class WebViewer:
             tag = self._history(mac)
             samples = [row.copy() for row in samples]
             for row in samples:
-                tag.motion.update(row)
+                tag.motion.update_tag(row, tag._points, self._anchor_imu)
             cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
             for series in (tag._imu[anchor], tag._tag_imu):
                 series.extend(samples)
@@ -500,7 +500,7 @@ class WebViewer:
                     self.anchor_motion[anchor].update(record)
                     series = (self._anchor_imu[anchor],)
                 elif 'sample_seq' in record or anchor == self.config.master:
-                    tag.motion.update(record)
+                    tag.motion.update_tag(record, tag._points, self._anchor_imu)
                     series = (tag._imu[anchor], tag._tag_imu)
                 else:
                     series = (tag._imu[anchor],)

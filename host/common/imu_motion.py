@@ -1,6 +1,7 @@
 """태그·앵커마다 독립적으로 가속도를 평활화하고 짧은 구간의 속력을 추정한다."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections import deque
 from math import ceil, exp, hypot, pi
 from operator import itemgetter
 from statistics import median
@@ -44,6 +45,8 @@ def recent_zero(rows, now):
 
 class ImuMotion:
     """센서 하나의 상태. 영점에서 정지하고 짧은 이동 중 자세가 유지된다고 가정한다."""
+
+    require_position_after_tilt = False
 
     def __init__(self):
         self.wall = self.stamp = self.filtered = self.zero = None
@@ -107,6 +110,7 @@ class ImuMotion:
             self.moving += dt
         if self.tilt >= (.15 if change > 200 else .75):
             self.zero = None
+            self.expired = self.require_position_after_tilt
             return None
         if self.moving > MAX_MOTION_S:
             # 등속 이동 중인 장치를 정지로 오인하지 않도록 수동 영점을 기다린다.
@@ -126,6 +130,77 @@ class ImuMotion:
             self.moving = 0.
             return 0.
         return round(speed, 3)
+
+
+class TagMotion(ImuMotion):
+    """태그는 속력이 누적돼도 보드·상대 좌표·가속도가 함께 안정되면 영점을 복구한다."""
+
+    require_position_after_tilt = True
+
+    def __init__(self):
+        super().__init__()
+        self.recent = deque()
+        self.next_check = 0.
+
+    def set_zero(self, xyz):
+        super().set_zero(xyz)
+        self.recent.clear()
+
+    def update_tag(self, row, points, anchors):
+        """이 표본의 호스트 시각 [s]까지 확보한 보정 좌표 [m]와 앵커 IMU만 참조한다."""
+        self.update(row)
+        wall = row['wall_s']
+        # 10 Hz에서도 정지 판정에 필요한 8개 이상의 표본을 모은다.
+        span = .85 if row.get('sample_hz') == 10 else .55
+        start, middle = wall-span, wall-span/2
+        self.recent.append((wall, row['xyz_mg']))
+        while self.recent[0][0] < start:
+            self.recent.popleft()
+        if not self.expired and (self.zero is None or self.moving < .3):
+            return
+        if wall < self.next_check or self.recent[0][0] > start+.11:
+            return
+        self.next_check = wall+.1
+        zero = stationary_mean([xyz for _, xyz in self.recent])
+        if zero is None:
+            return
+
+        #[1]: 일시적으로 멈춘 앵커 한 대나 오래된 영점으로 판단하지 않는다.
+        for t in (start, middle, wall):
+            speed = board_speed(anchors, t)
+            if speed is None or speed > .04:
+                return
+
+        #[2]: 정지 후보 구간 전반과 후반의 평균 위치 및 산포를 확인한다.
+        key = itemgetter(0)
+        first = bisect_left(points, start, key=key)
+        end = bisect_right(points, wall, key=key)
+        if end-first < 6 or points[first][0] > start+.12 or points[end-1][0] < wall-.12:
+            return
+        previous = start
+        sx = sy = square = early_x = early_y = 0.
+        early = 0
+        for i in range(first, end):
+            t, x, y = points[i][:3]
+            if t-previous > .15:
+                return
+            previous = t
+            sx += x
+            sy += y
+            square += x*x+y*y
+            if t < middle:
+                early_x += x
+                early_y += y
+                early += 1
+        count = end-first
+        late = count-early
+        if min(early, late) < 2 or square/count-(sx/count)**2-(sy/count)**2 > .09**2:
+            return
+        if hypot(early_x/early-(sx-early_x)/late, early_y/early-(sy-early_y)/late) > .045:
+            return
+        self.set_zero(zero)
+        row['speed_mps'] = 0.
+        row['auto_zero'] = True
 
 
 def motion_mg(wall, tag_rows, anchors):

@@ -14,7 +14,7 @@ from threading import Lock
 
 from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
-from ..common.imu_motion import ImuMotion, board_motion, board_window, motion_mg
+from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, motion_mg
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
@@ -122,14 +122,18 @@ class LogPlayback:
             tag.motion_rows = tag.tag_imu or tag.imu[master]
             streams[mac] = tag.motion_rows
         for name, rows in streams.items():
-            motion = ImuMotion()
+            tag = self.tags.get(name)
+            motion = TagMotion() if tag else ImuMotion()
             events = iter(sorted(self.imu_zeros.get(name, ()), key=itemgetter(0)))
             event = next(events, None)
             for row in rows:
                 while event and event[0] < row['wall_s']:
                     motion.set_zero(event[1])
                     event = next(events, None)
-                motion.update(row)
+                if tag:
+                    motion.update_tag(row, tag.points, self.anchor_imu)
+                else:
+                    motion.update(row)
 
     def _tag(self, mac):
         """파일, 앵커 IMU와 성능 지표를 공유하고 태그별 인덱스만 분리한다."""
