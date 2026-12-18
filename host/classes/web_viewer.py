@@ -3,6 +3,7 @@
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import deque
+from copy import deepcopy
 import csv
 import hmac
 import ipaddress
@@ -20,14 +21,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
 from .system_status import SystemStatus
-from ..common.constants import ANCHOR_ROLES
+from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
+from ..filters import FilterChain, load_filters
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
 GRAPH_WINDOW_S = 10
-LIMIT_M        = 30.0
 TRAIL_MAX      = 2000
 POSITION_HISTORY = 400
 
@@ -49,6 +50,16 @@ def imu_window(samples, wall: float, since=None) -> dict:
     else:
         rows = list(islice(samples, start, end))
     return dict(samples=rows, latest=samples[end - 1] if end else None)
+
+
+def filter_sensors(wall, previous, imu, anchors, cir):
+    """관측 시각까지 새로 들어온 IMU와 가장 최근 CIR을 복사해 필터와 원본을 분리한다."""
+    def batch(samples):
+        rows = imu_window(samples, wall, previous)['samples']
+        return [row for row in rows if previous is None or row['wall_s'] > previous]
+
+    return deepcopy(dict(imu=batch(imu), anchor_imu={k: batch(v) for k, v in anchors.items()},
+                         cir={k: row for k, row in cir.items() if row['wall_s'] <= wall}))
 
 
 def twr_window(points, wall: float) -> list:
@@ -240,6 +251,19 @@ class TagHistory:
         self._bad     = 0
         self._comparison_rows = 0
         self._comparison_bad  = 0
+        self.clear_filtered()
+
+    def clear_filtered(self):
+        self._filtered = deque()
+        self._filtered_rows = self._filtered_bad = 0
+
+    def append_filtered(self, wall, result, rsl=None):
+        """실시간·재생에서 동일한 표시 범위와 제외 건수를 유지한다."""
+        if result is not None and abs(result[0]) < LIMIT_M and abs(result[1]) < LIMIT_M:
+            self.append_point(self._filtered, (wall, *result, rsl))
+            self._filtered_rows += 1
+        else:
+            self._filtered_bad += 1
 
     def append_point(self, points, row):
         """지도용 개수와 TWR용 시간 범위를 모두 벗어난 좌표만 버린다."""
@@ -252,7 +276,7 @@ class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
-                 filename='', library=None, recording_id=None, live=None, controls=None):
+                 filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -267,6 +291,7 @@ class WebViewer:
             recording_id (str | None)   — 기본으로 선택한 로그의 목록 ID
             live (bool | None)          — 실시간 수신기가 연결된 실행인지 여부
             controls (DeviceControl | None) — 실행 중 J20 장치 제어
+            filter_modules (dict | None) — 장치 탐색 전에 준비한 로컬 모듈
         """
         #[1]: 화면에 표시할 좌표, 센서와 성능 집계
         self.port     = port
@@ -287,11 +312,16 @@ class WebViewer:
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
         self._history_id = revision
+        self.filter_modules = (load_filters(getattr(config, 'filters', []))
+                               if filter_modules is None else filter_modules)
+        self.filters = None
+        self.filter_revision = 0
         self._server  = None
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
+        settings = {'FILTER_CATALOG_JSON': [dict(key=k, title=v[0]) for k, v in self.filter_modules.items()],
+                    'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'host_performance_monitor', True),
                     'MODULE_MONITOR_JSON': getattr(config, 'uwb_performance_monitor', False)}
@@ -307,7 +337,22 @@ class WebViewer:
             self._tags[mac] = TagHistory(self._trail)
         return self._tags[mac]
 
-    def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, comparison: tuple[float, float, float] | None = None,
+    def set_filters(self, selection):
+        """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
+        chain = FilterChain(selection, self.config, self.filter_modules)
+        with self._updates:
+            if (self.filters.selection if self.filters else []) == chain.selection:
+                return dict(selection=chain.selection, revision=self.filter_revision)
+            self.filters = chain if chain.selection else None
+            self.filter_revision += 1
+            for tag in self._tags.values():
+                tag.clear_filtered()
+            self._graph_revision += 1
+            self._updates.notify_all()
+            return dict(selection=chain.selection, revision=self.filter_revision)
+
+    def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, seq=None, dts=None, delta=0.,
+                    comparison: tuple[float, float, float] | None = None,
                     view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
@@ -318,7 +363,18 @@ class WebViewer:
             rsls (list)  — 앵커별 신호 세기 [dBm]
             comparison (tuple | None) — 예측 미적용 x, y, 마스터 거리 [m]
             view (dict | None) — 후속 처리 표시 상태
+            seq (int | None) — Blink 번호
+            dts (list | None), delta (float) — 슬레이브별 시각차 [count], 거리 보정값 [m]
         """
+        # 측위 발행 스레드에서만 실행한다. 모듈 호출 중 J20 수신 잠금은 잡지 않는다.
+        chain = self.filters
+        if chain and math.isfinite(wall):
+            sensors = None
+            if chain.needs_sensors:
+                with self._updates:
+                    tag = self._history(tag_mac)
+                    sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
+            result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
         with self._updates:
             tag = self._history(tag_mac)
             self._graph_revision += 1
@@ -341,6 +397,9 @@ class WebViewer:
                     tag._comparison_rows += 1
                 else:
                     tag._comparison_bad += 1
+            if chain and chain is self.filters:
+                tag.append_filtered(wall, result, rsl)
+                return dict(selection=chain.selection, revision=self.filter_revision, result=result)
 
     def publish_anchor_batch(self, anchor: str, samples: list[dict]):
         """검증된 UW1 앵커 IMU 표본을 한 번에 추가하고 한 번만 갱신을 알린다."""
@@ -470,6 +529,8 @@ class WebViewer:
         if query.get('all') == ['1']:
             options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
+        if 'filters' in query:
+            playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules)
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
         return dict(state, span=self._span, trail=self._trail)
@@ -498,10 +559,10 @@ class WebViewer:
                 # 같은 시각의 좌표와 예측별 제외 건을 구분하도록 유효한 좌표 수를 각각 추적한다.
                 compare = 'include_comparison' in options
                 others = sorted(k for k in self._tags if k != mac) if query.get('all') == ['1'] else []
-                scope = f'{self._history_id}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
+                scope = f'{self._history_id}:{self.filter_revision}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
                 history = query.get('history', [''])[0]
                 tracks = [tag] + [self._tags[k] for k in others]
-                counts = [n for h in tracks for n in (h._rows, h._comparison_rows)]
+                counts = [n for h in tracks for n in (h._rows, h._comparison_rows, h._filtered_rows)]
                 delta = [None] * len(counts)
                 if self.live:
                     state['history'] = scope + '/' + ','.join(map(str, counts))
@@ -511,12 +572,13 @@ class WebViewer:
                         if (key == scope and len(previous) == len(counts)
                                 and all(v.isdecimal() and len(v) <= 18 for v in previous)):
                             diff = [n - int(old) for n, old in zip(counts, previous)]
-                            if all(0 <= diff[2*i] <= len(h._points) and
-                                   (not compare or 0 <= diff[2*i+1] <= len(h._comparison))
+                            if all(0 <= diff[3*i] <= len(h._points) and
+                                   (not compare or 0 <= diff[3*i+1] <= len(h._comparison)) and
+                                   0 <= diff[3*i+2] <= len(h._filtered)
                                    for i, h in enumerate(tracks)):
                                 delta = diff
                         state['points_delta'] = delta[0] is not None
-                added, extra = delta[:2]
+                added, extra, filtered = delta[:3]
 
                 # 다른 태그는 지도 좌표만 보낸다. 상세 센서와 TWR은 선택한 태그에 한정한다.
                 if others:
@@ -527,9 +589,11 @@ class WebViewer:
                     state['other_trails'] = {}
                     for i, k in enumerate(others, 1):
                         h = tracks[i]
-                        row = dict(pts=trail(h._points, delta[2*i]))
+                        row = dict(pts=trail(h._points, delta[3*i]))
                         if compare:
-                            row['comparison'] = trail(h._comparison, delta[2*i+1])
+                            row['comparison'] = trail(h._comparison, delta[3*i+1])
+                        if self.filters:
+                            row['filtered'] = trail(h._filtered, delta[3*i+2])
                         state['other_trails'][k] = row
 
                 def series(rows, count):
@@ -555,6 +619,12 @@ class WebViewer:
                                            if samples}
                 if tag._view is not None:
                     state['view'] = tag._view
+                if self.filters:
+                    state['filtered'], state['filtered_twr'] = series(tag._filtered, filtered)
+                    state.update(filtered_rows=tag._filtered_rows, filtered_bad=tag._filtered_bad,
+                                 filters=self.filters.status(mac))
+                if self.filter_revision:
+                    state['filter_revision'] = self.filter_revision
                 if compare:
                     comparison, distances = series(tag._comparison, extra)
                     state.update(comparison=comparison, comparison_twr=distances,
@@ -653,9 +723,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        """브라우저와 같은 주소로 온 JSON 설정 요청만 J20에 전달한다."""
-        controls = self.server.viewer.controls
-        if self.path != '/controls' or controls is None:
+        """같은 출처와 제어 코드를 검증한 뒤 호스트 필터와 장치 명령을 분리한다."""
+        viewer = self.server.viewer
+        controls = viewer.controls
+        if self.path not in ('/controls', '/filters') or controls is None:
             self.send_error(404)
             return
         try:
@@ -669,9 +740,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 self.send_control_result({'error': '실행 터미널의 장치 제어 코드를 입력하세요.'}, 403)
                 return
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 512 or self.headers.get_content_type() != 'application/json':
+            limit = 16384 if self.path == '/filters' else 512
+            if not 0 < length <= limit or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
-            result = controls.set(json.loads(self.rfile.read(length)))
+            body = json.loads(self.rfile.read(length))
+            result = viewer.set_filters(body) if self.path == '/filters' else controls.set(body)
         except ValueError as error:
             self.send_control_result({'error': str(error)}, 400)
         except RuntimeError as error:

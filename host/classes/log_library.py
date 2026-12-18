@@ -16,7 +16,9 @@ from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fi
 from ..common.constants import I_MAC, I_SEQ
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
-from .web_viewer import LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record, twr_window
+from ..filters import FilterChain, validate
+from .web_viewer import (LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
+                         imu_window, normalize_view, sensor_log_record, twr_window)
 
 
 def matching_sensor_log(csv_path):
@@ -71,6 +73,10 @@ class LogPlayback:
         self.signal = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
         self.views = []
+        self.filter_offsets = []
+        self.recorded_filters = []
+        self.filter_lock = Lock()
+        self.recalculation = None
         self.config = None
         self.tags = {TAG_MAC: self}
 
@@ -108,6 +114,7 @@ class LogPlayback:
         if mac not in self.tags:
             tag = copy(self)
             tag.points, tag.bad_times, tag.views = [], [], []
+            tag.filter_offsets, tag.recorded_filters = [], []
             tag.comparison, tag.comparison_bad_times = [], []
             tag.imu = {name: [] for name in SENSOR_ANCHORS}
             tag.tag_imu = []
@@ -131,6 +138,7 @@ class LogPlayback:
                 end = max(end, record.wall)
                 if record.kind == 'fix':
                     row = fix_fields(record, self.config)
+                    self._tag(record.tag_mac).filter_offsets.append((record.wall, offset))
                     rsls = [row[f'rsl_{anchor}'] for anchor in (self.config.master, *self.config.slaves)]
                     self._tag(record.tag_mac)._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
                     if 'x_no_prediction' in row:
@@ -164,7 +172,11 @@ class LogPlayback:
                     self.counter_offsets.append((record.wall, offset))
                 elif record.kind == 'view':
                     try:
-                        self._tag(record.tag_mac).views.append((record.wall, normalize_view(json.loads(record.payload))))
+                        view = json.loads(record.payload)
+                        if isinstance(view, dict) and 'filter_result' in view:
+                            self._tag(record.tag_mac)._index_filter(record.wall, view['filter_result'])
+                        else:
+                            self._tag(record.tag_mac).views.append((record.wall, normalize_view(view)))
                     except (ValueError, RecursionError):
                         continue
         self.imu.update(recovered)
@@ -174,6 +186,8 @@ class LogPlayback:
             tag.comparison.sort(key=itemgetter(0))
             tag.comparison_bad_times.sort()
             tag.views.sort(key=itemgetter(0))
+            tag.filter_offsets.sort()
+            tag.recorded_filters.sort(key=itemgetter(0))
             tag.tag_imu.sort(key=itemgetter('wall_s'))
             for samples in tag.imu.values():
                 samples.sort(key=itemgetter('wall_s'))
@@ -183,6 +197,96 @@ class LogPlayback:
             samples.sort(key=itemgetter('wall_s'))
         self.counter_offsets.sort(key=itemgetter(0))
         return start if start is not None else 0.0, end if end is not None else 0.0
+
+    def _index_filter(self, wall, data):
+        """기록된 모듈은 이름과 결과만 읽는다. 로그에 든 코드를 로드하지 않는다."""
+        if not isinstance(data, dict):
+            return
+        selection = data.get('selection')
+        if isinstance(selection, dict):
+            # 기존 단계별 기록은 표시 전용으로 유지한다.
+            selection = [f'{k} · {v}' for k, v in selection.items() if isinstance(v, str)]
+        if not isinstance(selection, list) or not all(isinstance(k, str) for k in selection):
+            return
+        result = data.get('result')
+        if result is not None:
+            if (not isinstance(result, list) or len(result) != 3 or
+                    not all(type(v) in (float, int) and -LIMIT_M < v < LIMIT_M for v in result[:2]) or
+                    (result[2] is not None and (type(result[2]) not in (float, int) or not math.isfinite(result[2])))):
+                result = None
+        revision = data.get('revision')
+        if self.recorded_filters and self.recorded_filters[-1][1] == selection:
+            selection = self.recorded_filters[-1][1]
+        self.recorded_filters.append((wall, selection, revision, result))
+
+    def apply_filters(self, state, selection, config, modules):
+        """선택한 로그의 현재 재생 시각까지 태그별로 기록 결과를 복원하거나 다시 계산한다."""
+        recorded = selection == 'recorded'
+        if not recorded:
+            selection = validate(selection, modules)
+            if not selection:
+                return
+        wall, limit = state['server_time'], state['point_limit']
+        with self.filter_lock:
+            for mac, target in [(state['tag_mac'], state), *state.get('other_trails', {}).items()]:
+                tag = self.tags[mac]
+                rows = tag.recorded_filters if recorded else tag.filter_offsets if tag.binary else tag.points
+                end = bisect_right(rows, wall, key=itemgetter(0))
+                # 재생 중에는 새 관측만 순서대로 처리한다. 되감거나 모듈을 교체하면 처음부터 다시 계산한다.
+                cached = tag.recalculation
+                if (cached is None or cached[0] != selection or end < cached[1]
+                        or (not recorded and cached[2].modules is not modules)):
+                    chain = None if recorded else FilterChain(selection, tag.config or config, modules)
+                    history = TagHistory(limit)
+                    start = 0
+                else:
+                    _, start, chain, history = cached
+                tag.recalculation = None
+                if end > start:
+                    if recorded:
+                        for i in range(start, end):
+                            stamp, active, revision, value = rows[i]
+                            if i and rows[i-1][1:3] != (active, revision):
+                                history.clear_filtered()
+                            if active:
+                                history.append_filtered(stamp, value)
+                    else:
+                        tag._recalculate(chain, history, mac, start, end)
+                tag.recalculation = selection, end, chain, history
+                target['filtered'] = list(history._filtered)[-limit:]
+                if target is state:
+                    state.update(filtered_rows=history._filtered_rows, filtered_bad=history._filtered_bad,
+                                 filtered_twr=twr_window(history._filtered, wall),
+                                 filters=chain.status(mac) if chain else dict(recorded=True,
+                                     selection=rows[end-1][1] if end else []))
+
+    def _recalculate(self, chain, history, mac, start, end):
+        """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
+        def process(wall, seq, x, y, d1, dts, delta, rsls):
+            sensors = None
+            if chain.needs_sensors:
+                previous = chain.previous.get(mac)
+                state = self._snapshot(wall - self.start_time, point_limit=1, imu_since=previous)
+                sensors = filter_sensors(wall, previous, state['imu'], self.anchor_imu, state['cir'])
+            value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
+            history.append_filtered(wall, value)
+
+        if not self.binary:
+            for wall, x, y, d1, rsl in self.points[start:end]:
+                process(wall, None, x, y, d1, None, 0, () if rsl is None else (rsl,))
+            return
+        if self.sensor_path.is_symlink():
+            raise FileNotFoundError
+        with self.sensor_path.open('rb') as stream:
+            for wall, offset in self.filter_offsets[start:end]:
+                stream.seek(offset)
+                entry = next(read_records(stream), None)
+                if not entry or (entry[1].kind, entry[1].wall, entry[1].tag_mac) != ('fix', wall, mac):
+                    raise ValueError('좌표 로그가 변경됐습니다.')
+                row = fix_fields(entry[1], self.config)
+                process(wall, row['seq'], row['x'], row['y'], row['d1'],
+                        [row[f'dt_{k}'] for k in self.config.slaves], row['delta'],
+                        [row[f'rsl_{k}'] for k in chain.anchors])
 
     def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
         """공통 지도 범위와 신호 세기 표시 규칙을 적용해 좌표를 보관한다."""
