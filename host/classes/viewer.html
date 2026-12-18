@@ -308,7 +308,7 @@ b{font-weight:500;color:var(--strong)}
   padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
-#filter-form button[type=submit],#filter-form #imu-apply{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
+#filter-form button[type=submit],#filter-form #imu-apply,#filter-form #network-apply{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
 :is(#filter-list,#imu-filter-list) .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
 :is(#filter-list,#imu-filter-list) .filter-row label{flex:1;min-width:0;margin:0}
 :is(#filter-list,#imu-filter-list) .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
@@ -321,7 +321,7 @@ b{font-weight:500;color:var(--strong)}
   height:3px;background:var(--accent);border-radius:2px;pointer-events:none}
 :is(#filter-list,#imu-filter-list) .drop-before::before{top:-4px}
 :is(#filter-list,#imu-filter-list) .drop-after::after{bottom:-4px}
-#filter-actions,#imu-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+#filter-actions,#imu-actions,#network-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
 #imu-filter-panel{margin-top:14px;border-top:1px solid var(--border)}
 #filter-message,#filter-error,#filter-alert,#imu-filter-message,#imu-filter-error{display:block;color:var(--message);margin-top:6px}
 #filter-message:empty,#filter-error:empty,#filter-alert:empty,#imu-filter-message:empty,#imu-filter-error:empty{display:none}
@@ -504,7 +504,6 @@ b{font-weight:500;color:var(--strong)}
       <div id=filter-list></div>
       <div id=filter-actions>
         <button type=submit>측위 적용</button>
-        <button type=button id=filter-reset>측위 해제</button>
         <button type=button id=order-reset title="run.config의 기본 순서로 정렬">기본 순서</button>
         <button type=button id=filter-recorded hidden>기록 결과 보기</button>
       </div>
@@ -515,7 +514,6 @@ b{font-weight:500;color:var(--strong)}
         <p id=imu-filter-help></p>
         <div id=imu-actions>
           <button type=button id=imu-apply>IMU 적용</button>
-          <button type=button id=imu-clear>IMU 해제</button>
           <button type=button id=imu-order-reset>기본 순서</button>
         </div>
         <output id=imu-filter-message role=status></output>
@@ -523,9 +521,11 @@ b{font-weight:500;color:var(--strong)}
       </section>
       <section id=network-panel hidden>
         <h3>CIR 신경망</h3>
-        <p>선택한 모델은 각각 독립적으로 실행됩니다. 측위는 추론을 기다리지 않습니다.</p>
+        <p>각 모델은 독립 실행 · 측위 시점에 준비된 결과만 사용</p>
         <div id=network-list></div>
-        <button type=button id=network-apply>신경망 적용</button>
+        <div id=network-actions>
+          <button type=button id=network-apply>신경망 적용</button>
+        </div>
         <output id=network-message role=status></output>
       </section>
       <details id=filter-diagnostics>
@@ -1709,7 +1709,6 @@ document.getElementById('order-reset').hidden=document.getElementById('order-hel
 if(!filterModules.length){
   filterList.textContent='run.config의 filters 목록이 비어 있습니다.';
   filterForm.querySelector('[type=submit]').hidden=true;
-  document.getElementById('filter-reset').hidden=true;
 }
 const imuModules=IMU_CATALOG_JSON;
 const imuList=document.getElementById('imu-filter-list');
@@ -1731,7 +1730,6 @@ document.getElementById('imu-filter-help').textContent=duration===null
   :'태그·앵커 공통 · 현재 시각까지 속력 재계산';
 document.getElementById('imu-order-reset').onclick=imuOrder.reset;
 document.getElementById('imu-apply').onclick=()=>applyImu(imuModules.filter(m=>m.check.checked).map(m=>m.key));
-document.getElementById('imu-clear').onclick=()=>applyImu([]);
 async function applyImu(selection){
   if(imuPending || filterPending)return;
   imuPending=true;
@@ -1887,7 +1885,6 @@ filterForm.onsubmit=event=>{
   event.preventDefault();
   applyFilters(filterModules.filter(item=>item.check.checked).map(item=>item.key));
 };
-document.getElementById('filter-reset').onclick=()=>applyFilters([]);
 recordedButton.onclick=()=>applyFilters('recorded');
 const windowForm=document.getElementById('cir-window');
 const cirBefore=document.getElementById('cir-before');
