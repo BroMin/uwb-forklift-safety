@@ -21,8 +21,7 @@ class SolverFrame:
     timing에는 TX/RX와 시계 보정값 [count], Sync ID, 앵커별 FSL [dBm]이 있다. 구형 로그에서는 None이다.
     sensors=True인 모듈에는 해당 시각까지 수집한 IMU와 CIR 사본을 제공한다.
     needs_cir=True이면 sensors['blink_cir']에 같은 Blink의 앵커별 CIR 사본 또는 None을 담는다.
-    imu·anchor_imu 표본은 xyz_mg(원본), xyz_filtered_mg(저역통과), speed_mps(추정 속력)를 담는다.
-    board_speed_mps는 앵커 보드의 추정 속력이다. 추정할 수 없는 속력은 None이다.
+    imu·anchor_imu에는 xyz_mg 원본만 제공한다. 필요한 전처리는 필터 내부에서 수행한다.
     """
     tag_mac: int
     wall_s: float

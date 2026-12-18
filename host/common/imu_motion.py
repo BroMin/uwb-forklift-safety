@@ -43,6 +43,14 @@ def recent_zero(rows, now):
     return None
 
 
+def low_pass(previous, raw, dt):
+    """센서별 원본 가속도 [mg]를 실제 표본 간격 [s]으로 평활화한다."""
+    if previous is None:
+        return tuple(raw)
+    gain = 1 - exp(-2*pi*CUTOFF_HZ*dt)
+    return tuple(p + gain*(v-p) for p, v in zip(previous, raw))
+
+
 class ImuMotion:
     """센서 하나의 상태. 영점에서 정지하고 짧은 이동 중 자세가 유지된다고 가정한다."""
 
@@ -73,12 +81,7 @@ class ImuMotion:
             dt = 0.
         self.wall, self.stamp = wall, stamp if type(stamp) is int else None
 
-        #[1]: 주파수가 바뀌어도 실제 표본 간격으로 저역통과 계수를 계산한다.
-        if self.filtered is None:
-            self.filtered = tuple(raw)
-        else:
-            gain = 1 - exp(-2*pi*CUTOFF_HZ*dt)
-            self.filtered = tuple(p + gain*(v-p) for p, v in zip(self.filtered, raw))
+        self.filtered = low_pass(self.filtered, raw, dt)
         row['xyz_filtered_mg'] = tuple(round(v, 1) for v in self.filtered)
         row['speed_mps'] = self._speed(raw, dt)
 

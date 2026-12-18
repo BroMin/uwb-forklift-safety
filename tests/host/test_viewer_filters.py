@@ -151,6 +151,7 @@ class ViewerFilterTests(unittest.TestCase):
         frame = seen[0][1]
         self.assertAlmostEqual(frame.ranges_m[1], 3.2 + CNT_M)
         self.assertEqual(frame.blink_seq, 12)
+        self.assertEqual(seen[1][1].sensors['imu'][0]['xyz_mg'][0], 1)
         self.assertEqual(len(frame.sensors['imu']), 1)
         self.assertFalse(frame.sensors['cir'])
         self.assertEqual(frame.sensors['anchor_imu']['RX2'][0]['xyz_mg'], [4, 5, 6])

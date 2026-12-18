@@ -1,5 +1,6 @@
 """호스트 시작 시 run.config 순서로 모듈을 읽고 실행 중에는 사용 여부만 바꾼다."""
 
+from copy import deepcopy
 from dataclasses import replace
 from importlib import import_module
 from inspect import signature
@@ -80,8 +81,8 @@ class FilterChain:
         self.positions = tuple(tuple(config.anchor_positions_m[k]) for k in self.anchors)
         self.factories = {k: modules[k][1] for k in self.selection}
         self.legacy_keys = {k for k in self.position_keys if not issubclass(self.factories[k], PositionFilter)}
-        self.needs_sensors = any(getattr(cls, 'sensors', False) for cls in self.factories.values())
         self.needs_motion = any(getattr(cls, 'needs_motion', False) for cls in self.factories.values())
+        self.needs_sensors = self.needs_motion or any(getattr(cls, 'sensors', False) for cls in self.factories.values())
         self.needs_cir = any(getattr(cls, 'needs_cir', False) for cls in self.factories.values())
         self.instances = {}
         self.previous = {}
@@ -107,12 +108,24 @@ class FilterChain:
         modules = self.instances[frame.tag_mac]
         started = perf_counter_ns()
         try:
-            result = modules[stage].process(frame)
+            # 각 레이어의 전처리는 원본과 다음 레이어에 영향을 주지 않는다.
+            layer = modules[stage]
+            sensors = frame.sensors
+            if sensors is not None and getattr(layer, 'needs_motion', False) and not getattr(layer, 'sensors', False):
+                inputs = dict(imu=sensors.get('imu', []), anchor_imu=sensors.get('anchor_imu', {}))
+            elif sensors is not None and getattr(layer, 'sensors', False):
+                inputs = deepcopy(sensors)
+            elif sensors is not None and getattr(layer, 'needs_cir', False):
+                inputs = {'blink_cir': deepcopy(sensors.get('blink_cir', {}))}
+            else:
+                inputs = None
+            result = layer.process(replace(frame, sensors=inputs))
             if result is None:
                 return None
             if type(result) is not type(frame) or (result.tag_mac, result.wall_s, result.blink_seq) != (
                     frame.tag_mac, frame.wall_s, frame.blink_seq):
                 raise ValueError('입력 식별자 또는 반환 형식 오류')
+            result = replace(result, sensors=sensors)
             if isinstance(frame, PositionFrame):
                 if result.master_distance_m != frame.master_distance_m:
                     raise ValueError('측위 결과 필터는 좌표만 변경할 수 있습니다.')

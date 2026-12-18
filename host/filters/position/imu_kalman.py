@@ -2,10 +2,9 @@
 
 FILTER_NAME = 'IMU 적응형 칼만 필터'
 
-from .._kalman import AdaptiveKalman
+from .._kalman import AdaptiveKalman, MotionInput
 from .kalman import Filter as PositionKalman
 
 
-class Filter(PositionKalman):
-    needs_motion = True
+class Filter(MotionInput, PositionKalman):
     estimator = AdaptiveKalman

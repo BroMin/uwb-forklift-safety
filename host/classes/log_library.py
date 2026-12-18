@@ -14,7 +14,7 @@ from threading import Lock
 
 from ..common.binlog import fix_comparison_slaves, fix_fields, fix_timing, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
-from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, motion_mg
+from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
@@ -324,13 +324,11 @@ class LogPlayback:
     def _recalculate(self, chain, history, mac, start, end):
         """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
         def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None):
-            sensors = {} if chain.needs_motion or chain.needs_cir else None
+            sensors = {} if chain.needs_cir else None
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
                 state = self._snapshot(wall - self.start_time, point_limit=1, imu_since=previous)
-                sensors = filter_sensors(wall, previous, state['imu'], self.anchor_imu, state['cir'])
-            if chain.needs_motion:
-                sensors['motion_mg'] = motion_mg(wall, self.motion_rows, self.anchor_imu)
+                sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu, state['cir'])
             if chain.needs_cir:
                 sensors['blink_cir'] = {
                     k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl)

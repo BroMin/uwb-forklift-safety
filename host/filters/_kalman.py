@@ -1,6 +1,9 @@
 """거리와 좌표의 등속 추정에 공통으로 쓰는 칼만 상태와 잡음 모델."""
 
+from collections import deque
 from math import exp, hypot, isfinite
+
+from ..common.imu_motion import MAX_GAP_S, low_pass, motion_mg
 
 
 MEASUREMENT_STD_M = 0.09       # 축별 위치 측정 표준편차 [m]
@@ -81,6 +84,32 @@ class Kalman:
 QUIET_PSD = .03        # 상대 위치가 안정된 구간 [m²/s³]
 ACTIVE_PSD = 4.        # 가속·감속 구간 [m²/s³]
 CHANGE_MG = 25.        # 약 100 ms 동안의 3축 변화량 [mg]
+
+
+class MotionInput:
+    """각 거리·좌표 필터가 원본 IMU로 자체 5 Hz 저역통과 이력을 유지한다."""
+
+    needs_motion = True
+
+    def __init__(self):
+        super().__init__()
+        self.history = {}
+
+    def process(self, frame):
+        data = frame.sensors
+        if data is not None and 'imu' in data:
+            for name, rows in [('tag', data['imu']), *data['anchor_imu'].items()]:
+                history = self.history.setdefault(name, deque(maxlen=128))
+                for row in rows:
+                    t = row['wall_s']
+                    dt = t-history[-1]['wall_s'] if history else 0.
+                    if not 0 <= dt <= MAX_GAP_S:
+                        history.clear()
+                    previous = history[-1]['xyz_filtered_mg'] if history else None
+                    history.append(dict(wall_s=t, xyz_filtered_mg=low_pass(previous, row['xyz_mg'], dt)))
+            data['motion_mg'] = motion_mg(frame.wall_s, self.history['tag'],
+                                         {k: self.history[k] for k in data['anchor_imu']})
+        return super().process(frame)
 
 
 class AdaptiveKalman(Kalman):

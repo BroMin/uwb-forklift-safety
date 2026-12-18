@@ -23,7 +23,7 @@ from .communication import communication_record
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
-from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
+from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, filter_groups, load_filters
@@ -103,10 +103,10 @@ def filter_sensors(wall, previous, imu, anchors, cir):
     """관측 시각까지 새로 들어온 IMU와 가장 최근 CIR을 복사해 필터와 원본을 분리한다."""
     def batch(samples):
         rows = imu_window(samples, wall, previous)['samples']
-        return [row for row in rows if previous is None or row['wall_s'] > previous]
+        return [{k: v for k, v in row.items() if k not in ('xyz_filtered_mg', 'speed_mps', 'auto_zero')}
+                for row in rows if previous is None or row['wall_s'] > previous]
 
     return deepcopy(dict(imu=batch(imu), anchor_imu={k: batch(v) for k, v in anchors.items()},
-                         board_speed_mps=board_speed(anchors, wall),
                          cir={k: row for k, row in cir.items() if row['wall_s'] <= wall}))
 
 
@@ -440,14 +440,12 @@ class WebViewer:
         row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
         if chain and math.isfinite(wall):
             sensors = None
-            if chain.needs_sensors or chain.needs_motion or chain.needs_cir:
+            if chain.needs_sensors or chain.needs_cir:
                 with self._updates:
                     tag = self._history(tag_mac)
                     sensors = {}
                     if chain.needs_sensors:
                         sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
-                    if chain.needs_motion:
-                        sensors['motion_mg'] = motion_mg(wall, tag._tag_imu, self._anchor_imu)
                     if chain.needs_cir:
                         sensors['blink_cir'] = {
                             k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl)

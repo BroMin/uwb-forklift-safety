@@ -90,9 +90,10 @@ class ImuTests(unittest.TestCase):
         self.assertNotIn('speed_mps', rows[-1])
         for batch in [seen[0]['imu'], *seen[0]['anchor_imu'].values()]:
             self.assertEqual(batch[-1]['xyz_mg'][0], 100)
-            self.assertTrue(0 < batch[-1]['xyz_filtered_mg'][0] < 100)
-            self.assertGreater(batch[-1]['speed_mps'], 0)
-        self.assertEqual(seen[0]['board_speed_mps'], seen[0]['imu'][-1]['speed_mps'])
+            self.assertNotIn('xyz_filtered_mg', batch[-1])
+            self.assertNotIn('speed_mps', batch[-1])
+        self.assertNotIn('board_speed_mps', seen[0])
+        self.assertGreater(viewer._tags[3]._tag_imu[-1]['speed_mps'], 0)
 
     def test_manual_zero_is_atomic_and_tag_specific(self):
         viewer = WebViewer(CONFIG)
