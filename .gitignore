@@ -49,6 +49,7 @@
 !host/classes/viewer_controls.js
 !host/classes/viewer_metrics.js
 !host/common/*.py
+!host/filters/*.py
 !host/stages/*.py
 
 !tests/run_tests.sh

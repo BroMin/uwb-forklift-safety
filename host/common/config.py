@@ -23,6 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
+    "filters": ["passthrough.py"],
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
         "mode_check": "host.stages.defaults:StatModeCheck",
@@ -64,6 +65,7 @@ class RunConfig:
     imu_sample_rate_hz: int = 400
     tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
     save_performance_logs: bool = False
+    filters: list[str] = field(default_factory=list)
 
 
 def finite_number(value):
@@ -158,6 +160,14 @@ def parse_run_config(config: dict) -> RunConfig:
     rate = config.get('imu_sample_rate_hz', 400)
     delays = config.get('tag_delays_us', {"2": 2000})
     schedule_command(1, period, rate, delays)
+    filters = config.get("filters", DEFAULT_RUN_CONFIG["filters"])
+    if not isinstance(filters, list) or any(
+        not isinstance(name, str) or not name.endswith(".py") or not name[:-3].isidentifier()
+        or name.startswith("_") for name in filters
+    ):
+        raise ValueError("filters에는 host/filters 안의 .py 파일명을 목록으로 지정하세요.")
+    if len(set(filters)) != len(filters):
+        raise ValueError("filters에 같은 파일을 두 번 지정할 수 없습니다.")
     stages = config.get("stages", {})
     if not isinstance(stages, dict) or any(not isinstance(name, str) or not isinstance(path, str)
                                           for name, path in stages.items()):
@@ -188,4 +198,4 @@ def parse_run_config(config: dict) -> RunConfig:
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
-                     save_performance_logs=save_performance_logs)
+                     save_performance_logs=save_performance_logs, filters=filters.copy())
