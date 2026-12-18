@@ -225,6 +225,27 @@ b{font-weight:500;color:var(--strong)}
 .device-options :is(button,select,input:not([type=checkbox])){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
+#filter-state{color:var(--accent);font-size:12px;margin-left:4px}
+#filter-dialog{width:min(440px,90vw);padding:0;color:inherit;background:var(--page);border:1px solid var(--outline);border-radius:12px}
+#filter-dialog::backdrop{background:#0008}
+#filter-form{padding:20px;max-width:580px;margin:auto;overflow-wrap:anywhere}
+#filter-form header,#filter-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#filter-form h2{margin:0 auto 0 0;font-size:18px}
+#filter-form p,#filter-form small{color:var(--muted);font-size:13px;line-height:1.6;word-break:keep-all}
+#filter-list label{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;
+  gap:12px;margin-bottom:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--panel);cursor:pointer}
+#filter-list label:has(:checked){background:var(--selected);border-color:var(--accent)}
+#filter-list small{display:block;font:12px monospace;margin-top:5px}
+#filter-list output{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+#filter-list input{margin:0;width:18px;height:18px;accent-color:var(--accent)}
+#filter-form button,#filter-code{font:inherit;color:inherit;background:var(--control);
+  padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
+#filter-form button{cursor:pointer}
+#filter-form button:disabled{opacity:.55}
+#filter-form button[type=submit]{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
+#filter-actions{margin-top:18px}
+#filter-message,#filter-error,#filter-alert{display:block;color:var(--message);margin-top:6px}
+#filter-message:empty,#filter-error:empty,#filter-alert:empty{display:none}
 </style>
 </head>
 <body>
@@ -276,12 +297,15 @@ b{font-weight:500;color:var(--strong)}
   <section id=position aria-labelledby=position-title>
     <header class=graph-caption>
       <h2 id=position-title>위치</h2>
+      <button type=button id=open-filters aria-label="필터 설정 새 창 열기">필터 설정 <span id=filter-state></span> ↗</button>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
-      <span class=swatch><label><input id=show-predicted type=checkbox checked>예측 적용</label>
-        <input type=color id=predicted-color value="#85b7eb" aria-label="선택 태그 예측 적용 색상" title="선택 태그 예측 적용 색상"></span>
-      <span class=swatch><label><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
-        <input type=color id=unpredicted-color value="#efbd6c" aria-label="선택 태그 예측 미적용 색상" title="선택 태그 예측 미적용 색상"></span>
+      <span class=swatch title="직전 Sync에서 측정한 시계 오프셋 사용"><label><input id=show-unpredicted type=checkbox checked>드리프트 보정 미적용</label>
+        <input type=color id=unpredicted-color value="#efbd6c" aria-label="선택 태그 드리프트 보정 미적용 색상"></span>
+      <span class=swatch title="최근 Sync 표본으로 Blink 시점의 시계 오프셋 예측"><label><input id=show-predicted type=checkbox checked>드리프트 보정 적용</label>
+        <input type=color id=predicted-color value="#85b7eb" aria-label="선택 태그 드리프트 보정 적용 색상"></span>
+      <span class=swatch title="드리프트 보정 후 켜진 필터를 순서대로 적용"><label><input id=show-filtered type=checkbox checked>필터 적용</label>
+        <input type=color id=filtered-color value="#55d69e" aria-label="선택 태그 필터 적용 색상"></span>
       <label><input id=show-tag-ids type=checkbox checked>태그 ID</label>
       <span class=swatch><label><input id=show-anchor-area type=checkbox checked>앵커 영역</label>
         <button type=button id=area-swatch popovertarget=area-editor title="앵커 영역 색상 · RGBA" aria-label="앵커 영역 색상과 불투명도"></button></span>
@@ -312,6 +336,7 @@ b{font-weight:500;color:var(--strong)}
       <span aria-hidden=true>개</span>
     </div>
     <output id=comparison-status role=status></output>
+    <output id=filter-alert role=status></output>
     <output id=postprocessing-status role=status></output>
     <figure id=twr-panel class=graph-panel>
       <figcaption class=graph-caption>
@@ -407,6 +432,22 @@ b{font-weight:500;color:var(--strong)}
     </section>
   </aside>
 </div>
+<dialog id=filter-dialog aria-label="측위 필터 설정">
+  <form id=filter-form>
+    <header><h2>측위 필터</h2><button type=button id=filter-close>닫기</button></header>
+    <p id=filter-help></p>
+    <div id=filter-list></div>
+    <p>체크한 필터는 위에서 아래 순서로 실행됩니다. 모두 끄면 드리프트 보정 적용 좌표가 그대로 표시됩니다.</p>
+    <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
+    <div id=filter-actions>
+      <button type=submit>설정 적용</button>
+      <button type=button id=filter-reset>모두 해제</button>
+      <button type=button id=filter-recorded hidden>기록 결과 보기</button>
+    </div>
+    <output id=filter-message role=status></output>
+    <output id=filter-error role=status></output>
+  </form>
+</dialog>
 <script>
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
@@ -451,7 +492,7 @@ for(const id of ['map-mode','map-origin','speed']){
   if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
   select.addEventListener('change',()=>saveOption(id,select.value));
 }
-for(const id of ['show-axes','show-predicted','show-unpredicted','imu-sync','cir-sync']){
+for(const id of ['show-axes','show-predicted','show-unpredicted','show-filtered','imu-sync','cir-sync']){
   const checkbox=document.getElementById(id);
   if(typeof viewOptions[id]==='boolean')checkbox.checked=viewOptions[id];
   checkbox.addEventListener('change',()=>saveOption(id,checkbox.checked));
@@ -489,8 +530,9 @@ const mapView=new CanvasView(map,drawPositions,{
   }
 });
 const twrView=new CanvasView(ts,drawPositions,{horizontalOnly:true});
-const predicted={toggle:document.getElementById('show-predicted'),label:'예측 적용',comparison:false};
-const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'예측 미적용',comparison:true};
+const predicted={toggle:document.getElementById('show-predicted'),label:'드리프트 보정 적용',index:0};
+const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'드리프트 보정 미적용',index:1,comparison:true};
+const filtered={toggle:document.getElementById('show-filtered'),label:'필터 적용',index:2};
 const tagNames=TAG_NAMES_JSON;
 const tagSelect=document.getElementById('tag-select'), detailTag=document.getElementById('detail-tag');
 const showIds=document.getElementById('show-tag-ids'), showArea=document.getElementById('show-anchor-area');
@@ -498,20 +540,20 @@ const areaColor=document.getElementById('anchor-color');
 const areaSwatch=document.getElementById('area-swatch');
 const areaEditor=document.getElementById('area-editor');
 const channels=Array.from(areaEditor.querySelectorAll('input[type=number]'));
-const pointColors=['predicted-color','unpredicted-color'].map(id=>document.getElementById(id));
+const pointColors=['predicted-color','unpredicted-color','filtered-color'].map(id=>document.getElementById(id));
 const themeSelect=document.getElementById('viewer-theme');
 themeSelect.value=document.documentElement.dataset.theme==='white'?'white':'dark';
 const graphThemes={
   dark:{
     key:'uwb.map-style.v1',
-    palette:[['#85b7eb','#efbd6c'],['#5dcaa5','#ff91b3'],['#c7a2ff','#e7e276'],
-             ['#63d9ee','#ff906a'],['#c2df7d','#e794ec']],
+    palette:[['#85b7eb','#efbd6c','#55d69e'],['#5dcaa5','#ff91b3','#aabaff'],['#c7a2ff','#e7e276','#61cdd4'],
+             ['#63d9ee','#ff906a','#e6a3ff'],['#c2df7d','#e794ec','#f7ce85']],
     grid:'#35352c',ticks:'#aba89d',origin:'#6b6b5e',anchor:'#ef9f27',reference:'#e24b4a',marker:'#cf9bef'
   },
   white:{
     key:'uwb.map-style.white.v1',
-    palette:[['#1266ba','#af5600'],['#007c65','#c22965'],['#7641b5','#786300'],
-             ['#00758d','#b73024'],['#477600','#9f308c']],
+    palette:[['#1266ba','#af5600','#008454'],['#007c65','#c22965','#404dbb'],['#7641b5','#786300','#008393'],
+             ['#00758d','#b73024','#9c419a'],['#477600','#9f308c','#a56916']],
     grid:'#dfe6ef',ticks:'#516276',origin:'#8394aa',anchor:'#ba6200',reference:'#c52737',marker:'#793bb3'
   }
 };
@@ -783,14 +825,18 @@ cirSync.onchange=()=>{
 };
 
 function positionSeries(frame,mac=frame.tag_mac??2){
+  const bypass=frame.filtered===undefined;
   return [
+    {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0},
     {...predicted,mac,color:tagColor(mac,0),points:frame.pts,twr:frame.twr??[],rows:frame.rows??0,bad:frame.bad??0},
-    {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
+    {...filtered,mac,color:tagColor(mac,2),points:bypass?frame.pts:frame.filtered,
+     twr:(bypass?frame.twr:frame.filtered_twr)??[],rows:(bypass?frame.rows:frame.filtered_rows)??0,
+     bad:(bypass?frame.bad:frame.filtered_bad)??0}
   ].filter(series=>series.toggle.checked);
 }
 
 function firstPositionSeries(visible){
-  return visible.find(series=>series.points.length)??visible[0];
+  return visible.find(series=>series.index===0 && series.points.length)??visible.find(series=>series.points.length)??visible[0];
 }
 
 function coordinateOrigin(){return mapOrigin.value==='centroid'?centroid:[0,0];}
@@ -859,6 +905,7 @@ function drawMap(visible){
       const f=rec.length>1?i/(rec.length-1):1;
       mc.globalAlpha=0.15+0.75*f;
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
+      else if(series.index===2){mc.beginPath();mc.arc(x,y,4,0,7);mc.strokeStyle=series.color;mc.stroke();}
       else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
   }
@@ -883,10 +930,11 @@ function drawMap(visible){
     if(!last)continue;
     const [x,y]=P(last[1],last[2]);
     if(mapOffscreen(x,y))continue;
-    if(showIds.checked)labels.push({x,y,text:tagName(series.mac),color:series.color});
+    if(showIds.checked && !labels.some(p=>p.text===tagName(series.mac) && Math.hypot(x-p.x,y-p.y)<3))
+      labels.push({x,y,text:tagName(series.mac),color:series.color});
     mc.strokeStyle=series.color;mc.lineWidth=2;
     if(series.comparison)mc.strokeRect(x-7,y-7,14,14);
-    else{mc.beginPath();mc.arc(x,y,7,0,7);mc.stroke();}
+    else{mc.beginPath();mc.arc(x,y,series.index===2?10:7,0,7);mc.stroke();}
   }
   if(sensorFrame.view?.marker){
     const [x,y,z]=sensorFrame.view.marker;
@@ -907,7 +955,7 @@ function drawTs(series){
   twrSeries.textContent=series?.label??'';
   twrColor.disabled=!series;
   if(!series){resetTwr.hidden=true;return;}
-  syncLineColor(twrColor,'twr-'+series.mac+'-'+Number(series.comparison),series.color);
+  syncLineColor(twrColor,'twr-'+series.mac+'-'+series.index,series.color);
   resetTwr.hidden=!validColor(mapStyle.lines[twrColor.name]);
   const rec=series.twr, end=sensorFrame.server_time;
   const so=rec.map(p=>p[1]).sort((a,b)=>a-b);
@@ -952,10 +1000,9 @@ function stats(series){
     const ds=series.twr.map(p=>p[1]);
     const spread=rec.map(p=>Math.hypot(p[1]-mx,p[2]-my)).sort((a,b)=>a-b);
     const last=rec.at(-1);
-    rows.push([series.label,positionText(last[1],last[2])+'m']);
-    if(!series.comparison && unpredicted.toggle.checked){
-      const other=latestFrame.comparison?.at(-1);
-      rows.push(['예측 미적용',other?.[0]===last[0]?positionText(other[1],other[2])+'m':'—']);
+    for(const item of positionSeries(latestFrame)){
+      const other=item.points.at(-1);
+      rows.push([item.label,other?.[0]===last[0]?positionText(other[1],other[2])+'m':'—']);
     }
     let outside=series.off;
     if(outside===undefined && mapProjection){
@@ -1011,10 +1058,10 @@ function drawPositions(){
   let message='';
   const excluded=sensorFrame.comparison_bad??0;
   if(unpredicted.toggle.checked && excluded){
-    message='예측 미적용 · 좌표 한계(±'+POSITION_LIMIT+' m) 안 '+
+    message='드리프트 보정 미적용 · 좌표 한계(±'+POSITION_LIMIT+' m) 안 '+
       (sensorFrame.comparison_rows??0).toLocaleString()+'개 · 범위 밖 '+excluded.toLocaleString()+'개 제외';
   }else if(unpredicted.toggle.checked && !sensorFrame.comparison?.length){
-    message='이 시점에 계산된 예측 미적용 좌표가 없습니다.';
+    message='이 시점에 계산된 드리프트 보정 미적용 좌표가 없습니다.';
   }
   if(comparisonStatus.textContent!==message)comparisonStatus.textContent=message;
 }
@@ -1156,6 +1203,136 @@ const deviceControls=document.getElementById('device-controls');
 const controlsMessage=document.getElementById('control-message');
 const controlCode=document.getElementById('control-code');
 const controlCodeRow=document.getElementById('control-code-row');
+const filterForm=document.getElementById('filter-form');
+const filterState=document.getElementById('filter-state');
+const filterMessage=document.getElementById('filter-message');
+const filterError=document.getElementById('filter-error');
+const recordedButton=document.getElementById('filter-recorded');
+const filterModules=FILTER_CATALOG_JSON;
+const filterDialog=document.getElementById('filter-dialog');
+const filterList=document.getElementById('filter-list');
+const filterAlert=document.getElementById('filter-alert');
+const filterCode=document.getElementById('filter-code');
+const filterCodeRow=document.getElementById('filter-code-row');
+let filterWindow=null, replayFilters=[], filterDirty=false, filterPending=false, filterKey=null, showFilterChange=false;
+recordedButton.hidden=duration===null;
+document.getElementById('filter-help').textContent=duration===null
+  ?'실시간 · 모든 태그에 적용됩니다. 조합을 바꾸면 필터 이력이 새로 시작됩니다.'
+  :'로그 재생 · 현재 시각까지 다시 계산합니다. 원본 로그는 유지됩니다.';
+for(const [index,item] of filterModules.entries()){
+  const row=document.createElement('label');
+  item.check=document.createElement('input');
+  item.check.type='checkbox';
+  item.check.value=item.key;
+  item.check.setAttribute('aria-label',item.title);
+  const name=document.createElement('span');
+  const file=document.createElement('small');
+  file.textContent=item.key;
+  name.append((index+1)+' · '+item.title,file);
+  item.time=document.createElement('output');
+  item.time.title='평균 처리 시간';
+  row.append(item.check,name,item.time);
+  filterList.append(row);
+}
+if(!filterModules.length){
+  filterList.textContent='run.config의 filters 목록이 비어 있습니다.';
+  filterForm.querySelector('[type=submit]').hidden=true;
+  document.getElementById('filter-reset').hidden=true;
+}
+function updateFilterPanel(frame){
+  const current=frame.filters;
+  const selection=current?.selection??[];
+  const key=JSON.stringify([frame.filter_revision,current?.recorded,selection]);
+  if(key!==filterKey){
+    filterKey=key;
+    filterState.textContent=current?.recorded?'기록 결과':selection.length+'/'+filterModules.length;
+    if(!filterDirty){
+      for(const item of filterModules)item.check.checked=selection.includes(item.key);
+    }
+  }
+  if(filterWindow || filterDialog.open){
+    for(const item of filterModules){
+      const us=current?.mean_us?.[item.key];
+      const text=us===undefined?'':us.toFixed(2)+' µs';
+      if(item.time.value!==text)item.time.value=text;
+    }
+  }
+  const error=current?.error?'모듈 오류 · '+current.error:
+    current?.recorded && !frame.filtered_rows?'이 시점까지 기록된 필터 결과가 없습니다.':
+    frame.filtered_bad?'필터 적용 제외 '+frame.filtered_bad.toLocaleString()+'건':'';
+  if(filterError.textContent!==error)filterError.textContent=error;
+  if(filterAlert.textContent!==error)filterAlert.textContent=error;
+}
+function syncFilterTheme(){
+  if(filterWindow && !filterWindow.closed)filterWindow.document.documentElement.dataset.theme=themeSelect.value;
+}
+document.getElementById('open-filters').onclick=()=>{
+  if(filterWindow && !filterWindow.closed){filterWindow.focus();return;}
+  filterDirty=false;
+  filterKey=null;
+  filterMessage.textContent='';
+  filterCode.value=controlCode.value;
+  filterWindow=window.open('','_blank','popup,width=460,height=520,resizable=yes,scrollbars=yes');
+  if(filterWindow){
+    const child=filterWindow.document;
+    child.title='측위 필터 · UWB';
+    child.documentElement.lang='ko';
+    child.head.append(document.querySelector('style').cloneNode(true));
+    syncFilterTheme();
+    child.body.append(filterForm);
+    filterWindow.addEventListener('pagehide',()=>{
+      filterWindow=null;
+      filterDialog.append(filterForm);
+      filterCode.value='';
+    },{once:true});
+  }else filterDialog.showModal();
+  updateFilterPanel(latestFrame);
+};
+document.getElementById('filter-close').onclick=()=>{
+  if(filterWindow)filterWindow.close();
+  else filterDialog.close();
+};
+window.addEventListener('pagehide',()=>filterWindow?.close());
+themeSelect.addEventListener('change',syncFilterTheme);
+filterForm.onchange=event=>{
+  if(event.target.type!=='checkbox')return;
+  filterDirty=true;
+  filterMessage.textContent='변경 사항을 적용하세요.';
+};
+async function applyFilters(selection){
+  if(filterPending)return;
+  filterPending=true;
+  const controls=filterForm.querySelectorAll('button:not(#filter-close),input');
+  for(const element of controls)element.disabled=true;
+  filterMessage.textContent='설정 적용 중';
+  try{
+    if(duration===null){
+      const response=await fetch('/filters',{method:'POST',
+        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
+        body:JSON.stringify(selection),signal:AbortSignal.timeout(5000)});
+      if(response.status===404)throw new Error('실시간 측위 서버에서만 설정할 수 있습니다.');
+      if(response.status===403)filterCodeRow.hidden=false;
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error??'필터 설정 실패');
+    }else replayFilters=selection;
+    filterDirty=false;
+    filterKey=null;
+    showFilterChange=true;
+    graphRevision=-1;
+    refresh();
+  }catch(error){
+    filterMessage.textContent=error.message;
+  }finally{
+    filterPending=false;
+    for(const element of controls)element.disabled=false;
+  }
+}
+filterForm.onsubmit=event=>{
+  event.preventDefault();
+  applyFilters(filterModules.filter(item=>item.check.checked).map(item=>item.key));
+};
+document.getElementById('filter-reset').onclick=()=>applyFilters([]);
+recordedButton.onclick=()=>applyFilters('recorded');
 const windowForm=document.getElementById('cir-window');
 const cirBefore=document.getElementById('cir-before');
 const cirAfter=document.getElementById('cir-after');
@@ -1225,6 +1402,7 @@ async function refreshDeviceSettings(){
     if(poll!==controlPoll)return;
     deviceState=state.ports;
     controlCodeRow.hidden=!state.code_required;
+    filterCodeRow.hidden=!state.code_required;
     deviceControls.hidden=false;
     showDeviceSettings();
   }catch(error){
@@ -1529,6 +1707,7 @@ const chartResize=new ResizeObserver(entries=>{
 });
 for(const canvas of chartViews.keys())chartResize.observe(canvas);
 predicted.toggle.onchange=drawPositions;
+filtered.toggle.onchange=drawPositions;
 unpredicted.toggle.onchange=()=>{
   drawPositions();
   if(unpredicted.toggle.checked){
@@ -1614,14 +1793,14 @@ function mergeImu(frame,previous,since){
 }
 
 function mergePositions(frame,previous){
-  for(const name of ['pts','comparison']){
+  for(const name of ['pts','comparison','filtered']){
     if(frame[name])frame[name]=(previous[name]??[]).concat(frame[name]).slice(-frame.point_limit);
     for(const [mac,trail] of Object.entries(frame.other_trails??{})){
       if(trail[name])trail[name]=(previous.other_trails?.[mac]?.[name]??[]).concat(trail[name]).slice(-frame.point_limit);
     }
   }
   const cutoff=frame.server_time-GRAPH_WINDOW;
-  for(const name of ['twr','comparison_twr']){
+  for(const name of ['twr','comparison_twr','filtered_twr']){
     if(frame[name])frame[name]=(previous[name]??[]).filter(row=>row[0]>=cutoff).concat(frame[name]);
   }
 }
@@ -1638,7 +1817,8 @@ function advanceTime(clock){
     anchor_imu[name]={...series,samples:samples(series.samples)};
   }
   latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu),
-               twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent)};
+               twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent),
+               filtered_twr:latestFrame.filtered_twr?.filter(recent)};
   frameClock=clock;
   if(graphsPaused)drawPositionSummary();
   else drawLatestGraphs();
@@ -1697,6 +1877,7 @@ async function tick(){
     if(fetchMetrics)url.searchParams.set('performance','1');
     if(replay){
       if(selectedId!==null)url.searchParams.set('log',selectedId);
+      if(replayFilters.length)url.searchParams.set('filters',JSON.stringify(replayFilters));
       url.searchParams.set('t',t);
       url.searchParams.set('next_update','1');
     }else{
@@ -1730,10 +1911,13 @@ async function tick(){
       receivedWall=j.server_time;
       frameClock=replay?t:performance.now()/1000;
       latestFrame=j;
+      updateFilterPanel(j);
+      if(showFilterChange && !filterDirty)filterMessage.textContent='설정을 적용했습니다.';
       // 일시정지 중에도 사용자가 바꾼 태그는 한 번 그린 뒤 다시 멈춘다.
-      if(graphsPaused && !tagChangePending)drawPositionSummary();
+      if(graphsPaused && !tagChangePending && !showFilterChange)drawPositionSummary();
       else drawLatestGraphs();
       tagChangePending=false;
+      showFilterChange=false;
     }else if(!replay)advanceTime(performance.now()/1000);
     if(replay?fetchMetrics:j.performance_revision!==undefined){
       if(replay)nextReplayPerformance=j.next_performance??Infinity;
