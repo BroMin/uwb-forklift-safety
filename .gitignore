@@ -50,6 +50,8 @@
 !host/classes/viewer_metrics.js
 !host/common/*.py
 !host/filters/*.py
+!host/filters/solver/*.py
+!host/filters/position/*.py
 !host/stages/*.py
 
 !tests/run_tests.sh

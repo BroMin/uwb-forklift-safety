@@ -12,13 +12,13 @@ from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.imu_motion import motion_mg, TagMotion
-from host.filters.base import Frame
-from host.filters.imu_kalman import Filter as Adaptive
-from host.filters.kalman import Filter as Baseline
+from host.filters.position import PositionFrame
+from host.filters.position.imu_kalman import Filter as Adaptive
+from host.filters.position.kalman import Filter as Baseline
 
 
 def frame(i, x, motion):
-    return Frame(2, i/50, i, (), (), (), (), (x, 0.), .5, dict(motion_mg=motion))
+    return PositionFrame(2, i/50, i, (x, 0.), .5, dict(motion_mg=motion))
 
 
 def sample(i, hz=50, xyz=(0, 0, 1000)):

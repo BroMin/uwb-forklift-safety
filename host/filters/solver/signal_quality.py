@@ -6,8 +6,8 @@ from dataclasses import replace
 from itertools import combinations
 from math import dist, isfinite
 
-from ..common.constants import CNT_M, WRAP
-from .base import Frame
+from ...common.constants import CNT_M, WRAP
+from . import SolverFilter, SolverFrame
 from .cir_wls import confidence
 
 MIN_SCORE = .15
@@ -22,8 +22,7 @@ def power_score(dbm, floor):
     return min(1., max(0., (dbm-floor)/20))
 
 
-class Filter:
-    solver_input = True
+class Filter(SolverFilter):
     check_signals = True
     needs_cir = True
     status = None
@@ -31,7 +30,7 @@ class Filter:
     def __init__(self):
         self.last = None
 
-    def process(self, frame: Frame) -> Frame | None:
+    def process(self, frame: SolverFrame) -> SolverFrame | None:
         """거리차·시각·신호 품질이 일치하는 마스터 포함 최대 앵커 집합을 선택한다."""
         anchors, pos, ranges = frame.anchors, frame.positions_m, frame.original_ranges_m
         if not ranges:

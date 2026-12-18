@@ -10,12 +10,13 @@ from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
-from host.filters.base import Frame
-from host.filters.kalman import ACCEL_PSD, INITIAL_SPEED_STD_MPS, MEASUREMENT_STD_M, Filter
+from host.filters.position import PositionFrame
+from host.filters._kalman import ACCEL_PSD, INITIAL_SPEED_STD_MPS, MEASUREMENT_STD_M
+from host.filters.position.kalman import Filter
 
 
 def sample(t, x=0., y=0.):
-    return Frame(2, t, 5, (), (), (), (), (x, y), .35)
+    return PositionFrame(2, t, 5, (x, y), .35)
 
 
 class KalmanTests(unittest.TestCase):

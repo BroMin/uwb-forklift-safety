@@ -4,6 +4,7 @@ from dataclasses import replace
 from importlib import import_module
 from inspect import signature
 from math import isfinite
+from pathlib import Path
 from time import perf_counter_ns
 
 import numpy as np
@@ -11,20 +12,30 @@ import numpy as np
 from ..common.constants import CNT_M
 from ..common.positioning import make_xy_solver
 from ..stages.defaults import LeastSquaresSolver
-from .base import Frame
+from .position import PositionFilter, PositionFrame
+from .solver import SolverFilter, SolverFrame
 
 
 def load_filters(files):
     """검증된 로컬 설정의 파일명 목록으로 표시 이름과 태그별 생성자를 준비한다."""
     modules = {}
+    root = Path(__file__).parent
+    folders = {'solver': SolverFilter, 'position': PositionFilter}
     for name in files:
         try:
-            module = import_module(f'.{name[:-3]}', __name__)
+            # 기존 run.config와 기록된 필터 조합은 파일명만 저장한다.
+            matches = [d for d in (*folders, '') if (root / d / name).is_file()]
+            if len(matches) > 1:
+                raise ValueError('여러 필터 폴더에서 같은 파일명을 사용할 수 없습니다.')
+            folder = matches[0] if matches else ''
+            module = import_module(f'.{name[:-3]}', f'{__name__}.{folder}' if folder else __name__)
             title, factory = module.FILTER_NAME, module.Filter
             if not isinstance(title, str) or not title.strip():
                 raise ValueError('FILTER_NAME에 표시 이름을 지정하세요.')
             if not isinstance(factory, type) or not callable(getattr(factory, 'process', None)):
                 raise TypeError('Filter 클래스에 process(frame)이 필요합니다.')
+            if folder and not issubclass(factory, folders[folder]):
+                raise TypeError(f'{folder} 폴더의 Filter는 {folders[folder].__name__}를 상속해야 합니다.')
             signature(factory).bind()
             modules[name] = (title.strip(), factory)
         except Exception as error:
@@ -32,38 +43,43 @@ def load_filters(files):
     return modules
 
 
-def layer_order(modules):
-    """Solver 입력을 먼저 실행하고 각 레이어 안에서는 설정 파일 순서를 유지한다."""
-    def order(key):
-        cls = modules[key][1]
-        if getattr(cls, 'check_signals', False):
-            return 0
-        if getattr(cls, 'solver_input', False):
-            return 1
-        if getattr(cls, 'range_solver', False):
-            return 2
-        return 3
-    return sorted(modules, key=order)
-
-
-def validate(selection, modules):
-    """허용된 파일의 켜짐 여부만 받아 시작 시 확정한 실행 순서를 유지한다."""
+def filter_groups(selection, modules):
+    """실시간·로그 재생·설정 창에서 동일한 두 필터 목록을 사용한다."""
     if (not isinstance(selection, list) or any(not isinstance(k, str) or k not in modules for k in selection)
             or len(set(selection)) != len(selection)):
         raise ValueError('시작할 때 불러온 필터만 한 번씩 선택할 수 있습니다.')
     enabled = set(selection)
-    return [key for key in layer_order(modules) if key in enabled]
+    solver, position = [], []
+    for key, (_, cls) in modules.items():
+        if key not in enabled:
+            continue
+        if issubclass(cls, SolverFilter) or getattr(cls, 'solver_input', False):
+            solver.append(key)
+        else:
+            position.append(key)
+    # 신호 검증은 거리 갱신 전, 초기 좌표가 필요한 EKF는 거리 갱신 후 실행한다.
+    solver.sort(key=lambda k: (getattr(modules[k][1], 'needs_solution', False),
+                               not getattr(modules[k][1], 'check_signals', False)))
+    return solver, position
+
+
+def validate(selection, modules):
+    """기록 및 전송에는 기존 파일명 목록을 유지한다."""
+    solver, position = filter_groups(selection, modules)
+    return solver + position
 
 
 class FilterChain:
     """한 설정의 태그별 모듈과 호출 통계를 관리한다. 기본 측위 결과는 변경하지 않는다."""
 
     def __init__(self, selection, config, modules, *, solver=None):
-        self.selection = validate(selection, modules)
+        self.solver_keys, self.position_keys = filter_groups(selection, modules)
+        self.selection = self.solver_keys + self.position_keys
         self.modules = modules
         self.anchors = (config.master, *getattr(config, 'slaves', ()))
         self.positions = tuple(tuple(config.anchor_positions_m[k]) for k in self.anchors)
         self.factories = {k: modules[k][1] for k in self.selection}
+        self.legacy_keys = {k for k in self.position_keys if not issubclass(self.factories[k], PositionFilter)}
         self.needs_sensors = any(getattr(cls, 'sensors', False) for cls in self.factories.values())
         self.needs_motion = any(getattr(cls, 'needs_motion', False) for cls in self.factories.values())
         self.needs_cir = any(getattr(cls, 'needs_cir', False) for cls in self.factories.values())
@@ -71,8 +87,9 @@ class FilterChain:
         self.previous = {}
         self.times = {k: [0, 0] for k in self.selection}
         self.errors = {}
-        self.input_keys = [k for k, cls in self.factories.items() if getattr(cls, 'solver_input', False)]
-        self.solve = (solver or LeastSquaresSolver()).build_filtered(config) if self.input_keys else None
+        self.solve_after = next((k for k in reversed(self.solver_keys)
+                                 if not getattr(self.factories[k], 'needs_solution', False)), None)
+        self.solve = (solver or LeastSquaresSolver()).build_filtered(config) if self.solve_after else None
         self.legacy_solver = None
 
     def status(self, mac):
@@ -84,6 +101,42 @@ class FilterChain:
                     ekf=getattr(layers.get('range_ekf.py'), 'status', None),
                     mean_us={k: round(total / count / 1000, 2) for k, (total, count) in self.times.items() if count})
 
+    def _process(self, stage, frame):
+        """한 필터의 입력·출력 형식과 관측 식별자를 확인하고 처리 시간을 기록한다."""
+        modules = self.instances[frame.tag_mac]
+        started = perf_counter_ns()
+        try:
+            result = modules[stage].process(frame)
+            if result is None:
+                return None
+            if type(result) is not type(frame) or (result.tag_mac, result.wall_s, result.blink_seq) != (
+                    frame.tag_mac, frame.wall_s, frame.blink_seq):
+                raise ValueError('입력 식별자 또는 반환 형식 오류')
+            if isinstance(frame, PositionFrame):
+                if result.master_distance_m != frame.master_distance_m:
+                    raise ValueError('측위 결과 필터는 좌표만 변경할 수 있습니다.')
+                return result
+            if result.ranges_m != frame.ranges_m and (
+                    len(result.ranges_m) != len(self.anchors) or not all(map(isfinite, result.ranges_m))):
+                raise ValueError('앵커별 거리 오류')
+            if stage in self.solver_keys:
+                if result.original_ranges_m != frame.original_ranges_m:
+                    raise ValueError('원본 거리 변경 오류')
+                if getattr(modules[stage], 'needs_solution', False):
+                    if result.ranges_m != frame.ranges_m:
+                        raise ValueError('좌표 계산 이후 거리 변경 오류')
+                elif result.xy_m != frame.xy_m:
+                    raise ValueError('거리 처리 중 좌표 변경 오류')
+                if stage == self.solve_after:
+                    result, reason = self.solve(result)
+                    wls = modules.get('cir_wls.py')
+                    if reason and wls and wls.status:
+                        wls.status = dict(wls.status, fallback=reason)
+            return result
+        finally:
+            self.times[stage][0] += perf_counter_ns() - started
+            self.times[stage][1] += 1
+
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None, *,
             timing=None, tag_k=None, comparison=None):
         """보정된 관측 한 건을 순서대로 처리해 (x, y, 마스터 거리)[m] 또는 None을 반환한다."""
@@ -91,39 +144,37 @@ class FilterChain:
         try:
             if mac not in self.instances:
                 self.instances[mac] = {key: factory() for key, factory in self.factories.items()}
-            ranges = () if dts is None else (d1, *(d1 + dt * CNT_M + delta for dt in dts))
-            frame = Frame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), (x, y), d1, sensors,
-                          original_ranges_m=ranges, tdoa_counts=tuple(dts) if dts is not None else (),
-                          timing=timing, tag_k_m=tag_k, ant_delay_m=delta if dts is not None else None,
-                          comparison=comparison)
             self.errors.pop(mac, None)
-            for key in ('cir_wls.py', 'range_ekf.py'):
-                if key in self.instances[mac]:
-                    self.instances[mac][key].status = None
-            for stage, module in self.instances[mac].items():
-                previous = frame
-                started = perf_counter_ns()
-                try:
-                    frame = module.process(frame)
+
+            #[1]: Solver 필터링. 선택된 거리 필터를 반영한 해를 거리 EKF의 초기 좌표로 쓴다.
+            if self.solver_keys or self.legacy_keys:
+                ranges = () if dts is None else (d1, *(d1 + dt * CNT_M + delta for dt in dts))
+                frame = SolverFrame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), (x, y),
+                                    d1, sensors, original_ranges_m=ranges, tdoa_counts=tuple(dts) if dts is not None else (),
+                                    timing=timing, tag_k_m=tag_k, ant_delay_m=delta if dts is not None else None,
+                                    comparison=comparison)
+                for key in ('cir_wls.py', 'range_ekf.py'):
+                    if key in self.instances[mac]:
+                        self.instances[mac][key].status = None
+                for stage in self.solver_keys:
+                    frame = self._process(stage, frame)
                     if frame is None:
                         return None
-                    if not isinstance(frame, Frame) or (frame.tag_mac, frame.wall_s, frame.blink_seq) != (mac, wall, seq):
-                        raise ValueError('입력 식별자 또는 반환 형식 오류')
-                    if frame.ranges_m != previous.ranges_m and (
-                            len(frame.ranges_m) != len(self.anchors) or not all(map(isfinite, frame.ranges_m))):
-                        raise ValueError('앵커별 거리 오류')
-                    if stage in self.input_keys:
-                        if frame.xy_m != previous.xy_m or frame.original_ranges_m != ranges:
-                            raise ValueError('Solver 입력 필터는 원본 거리나 좌표를 바꿀 수 없습니다.')
-                        if stage == self.input_keys[-1]:
-                            frame, reason = self.solve(frame)
-                            wls = self.instances[mac].get('cir_wls.py')
-                            if reason and wls and wls.status:
-                                wls.status = dict(wls.status, fallback=reason)
-                        continue
-                finally:
-                    self.times[stage][0] += perf_counter_ns() - started
-                    self.times[stage][1] += 1
+                (x, y), d1, sensors = frame.xy_m, frame.master_distance_m, frame.sensors
+
+            #[2]: 측위 결과 필터링. 새 좌표 모듈에는 앵커별 관측을 넘기지 않는다.
+            point = PositionFrame(mac, wall, seq, (x, y), d1, sensors)
+            for stage in self.position_keys:
+                if stage not in self.legacy_keys:
+                    point = self._process(stage, point)
+                    if point is None:
+                        return None
+                    continue
+                # 이전 형식의 사용자 모듈은 전체 Frame을 받는다.
+                previous = replace(frame, xy_m=point.xy_m)
+                frame = self._process(stage, previous)
+                if frame is None:
+                    return None
                 if frame.ranges_m != previous.ranges_m:
                     # 기존 사용자 모듈에서 좌표 단계에 거리만 바꾸던 동작을 유지한다.
                     if frame.xy_m == previous.xy_m:
@@ -131,8 +182,9 @@ class FilterChain:
                             self.legacy_solver = make_xy_solver(self.positions)
                         frame = replace(frame, xy_m=tuple(self.legacy_solver(np.asarray(frame.ranges_m, dtype=float))))
                     frame = replace(frame, master_distance_m=frame.ranges_m[0])
-            x, y = map(float, frame.xy_m)
-            distance = None if frame.master_distance_m is None else float(frame.master_distance_m)
+                point = PositionFrame(mac, wall, seq, frame.xy_m, frame.master_distance_m, frame.sensors)
+            x, y = map(float, point.xy_m)
+            distance = None if point.master_distance_m is None else float(point.master_distance_m)
             if not isfinite(x) or not isfinite(y) or (distance is not None and not isfinite(distance)):
                 raise ValueError('유한하지 않은 측위 결과')
             return x, y, distance

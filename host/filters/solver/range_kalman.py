@@ -5,18 +5,17 @@ FILTER_NAME = '거리 칼만 필터'
 from dataclasses import replace
 from math import isfinite
 
-from .base import Frame
-from .kalman import Filter as Kalman
+from . import SolverFilter, SolverFrame
+from .._kalman import Kalman
 
 
-class Filter:
-    solver_input = True
+class Filter(SolverFilter):
     estimator = Kalman
 
     def __init__(self):
         self.states = []
 
-    def process(self, frame: Frame) -> Frame | None:
+    def process(self, frame: SolverFrame) -> SolverFrame | None:
         """거리 [m]가 없는 CSV는 그대로 통과시킨다. 누락된 앵커를 과거 값으로 채우지 않는다."""
         if not frame.ranges_m:
             return frame

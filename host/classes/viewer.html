@@ -1406,7 +1406,7 @@ validityText.hidden=ekfText.hidden=true;
 let layerIndex=0;
 let lastLayer='';
 for(const item of filterModules){
-  const layer=item.raw?'Solver 입력 · 시각과 거리':item.ekf?'Solver · 거리 기반 측위':'Solver 출력 · 위치 좌표';
+  const layer=item.group==='solver'?'Solver 필터링':'측위 결과에 대한 필터링';
   if(layer!==lastLayer){
     const heading=document.createElement('h3');
     heading.textContent=layer;
@@ -1429,7 +1429,7 @@ for(const item of filterModules){
   filterList.append(row);
   if(item.key==='cir_wls.py')filterList.append(cirConfidence);
   if(item.key==='signal_quality.py')filterList.append(validityText);
-  if(item.ekf)filterList.append(ekfText);
+  if(item.key==='range_ekf.py')filterList.append(ekfText);
 }
 if(!filterModules.length){
   filterList.textContent='run.config의 filters 목록이 비어 있습니다.';

@@ -2,7 +2,7 @@
 
 FILTER_NAME = 'IMU 적응형 거리 칼만 필터'
 
-from .imu_kalman import Filter as AdaptiveKalman
+from .._kalman import AdaptiveKalman
 from .range_kalman import Filter as RangeKalman
 
 

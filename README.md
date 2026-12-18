@@ -535,7 +535,7 @@ CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표�
 #### 측위 필터
 
 `run.config`의 `filters`에 `host/filters/` 아래의 파일명을 실행 순서대로 적는다.
-웹 뷰어는 **Solver 입력 → 거리 기반 측위 → Solver 출력** 순서로 실행한다. 필터를 모두 끄면 드리프트 보정 좌표를 그대로 표시한다.
+실시간 측위와 로그 재생 모두 **Solver 필터링 → 측위 결과에 대한 필터링** 순서로 실행한다. 필터를 모두 끄면 드리프트 보정 좌표를 그대로 표시한다.
 이전 `stages.positioning` 설정에서 두 칼만 또는 두 칼만과 CIR을 등록했다면 최초 실행 시 새 목록으로 확장한다.
 빈 목록이나 별도 모듈이 있는 목록은 유지한다.
 
@@ -548,7 +548,7 @@ CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표�
 
 - 모듈을 추가·제거하거나 순서를 바꾸면 `realtime.py` 또는 `view_log.py`를 다시 시작한다. 빈 목록 `[]`도 허용한다.
 - 지도 위 **필터 설정 ↗**을 누르면 별도 창이 열린다. 팝업이 차단되면 뷰어 안에서 열린다.
-- 사용할 모듈을 체크하고 **설정 적용**을 누른다. 유효성 검사는 항상 먼저 실행한다. 그 외에는 같은 단계 안에서 설정 파일의 순서를 따른다. **모두 해제**는 즉시 모든 필터를 끈다.
+- 사용할 모듈을 체크하고 **설정 적용**을 누른다. Solver에서 신호 유효성 검사를 맨 먼저, 거리 EKF를 맨 마지막에 실행한다. 나머지는 각 그룹 안에서 설정 파일의 순서를 따른다. **모두 해제**는 즉시 모든 필터를 끈다.
 - 실시간 설정은 호스트의 모든 태그와 접속 중인 화면에 적용된다. 원격 제어에는 장치 설정과 같은 제어 코드를 사용한다.
 - 조합을 변경하면 필터 상태와 필터 궤적만 초기화된다. 모듈별 평균 호출 시간이 µs 단위로 표시된다.
 - 지도에서 궤적을 숨겨도 모듈은 계속 실행된다. 호스트를 재시작하면 모든 모듈이 꺼진 상태로 시작한다.
@@ -572,7 +572,7 @@ CSV는 저장된 유효 좌표만 제공하며 앵커별 거리와 Blink 번호�
 4. **거리 EKF**는 태그마다 XY 위치·속도를 예측하고 비선형 거리 관측으로 갱신한다.
    신뢰도가 낮은 관측의 분산을 키우고 마스터 시각에서 공유되는 오차를 공분산에 근사 반영한다.
    LS 또는 WLS 좌표는 초기화와 0.5초 이상 공백 후 재시작에 사용한다. 이후 갱신에는 거리 자체를 쓴다.
-5. **Solver 출력**의 기존 일반·IMU 적응형 칼만은 최종 좌표에 적용한다. 여러 번 평활화하면 추종 지연이 커질 수 있다.
+5. **측위 결과에 대한 필터링**에서 일반·IMU 적응형 칼만은 최종 좌표에 적용한다. 여러 번 평활화하면 추종 지연이 커질 수 있다.
 
 점수와 임계값은 실험용 초기값이다. 실제 오차나 안전 확률로 해석하지 않는다.
 새 BINLOG의 좌표 레코드에는 TX·RX·시계 보정값·Sync ID·FSL이 포함된다. 구버전 뷰어는 확장 레코드를 읽지 못하므로 함께 업데이트한다.
@@ -591,7 +591,7 @@ CSV는 저장된 유효 좌표만 제공하며 앵커별 거리와 Blink 번호�
   XY만 바꾸며 시계 동기화, TWR 거리, 원본 좌표는 유지한다.
 - 마스터 시각은 여러 거리 계산에 함께 쓰인다. 마스터 점수가 0.25 미만이거나 한 앵커라도 CIR이 부족하면 입력 좌표를 유지한다.
   거리 누락·이상, 동일 가중치, 불안정한 해, 15 cm를 넘는 보정도 건너뛴다. 15 cm는 한 좌표의 보정량 제한이며 연속 좌표 사이의 이동 제한과는 무관하다.
-  CIR 점수 설정은 `host/filters/cir_wls.py`, 보정량 상한은 `host/stages/base.py`의 `Solver.max_correction_m`에 있다.
+  CIR 점수 설정은 `host/filters/solver/cir_wls.py`, 보정량 상한은 `host/stages/base.py`의 `Solver.max_correction_m`에 있다.
 
 **칼만 필터 사용**
 
@@ -599,7 +599,7 @@ CSV는 저장된 유효 좌표만 제공하며 앵커별 거리와 Blink 번호�
 드리프트 보정 좌표와 호스트 기록 시각의 간격으로 태그별 위치와 속도를 추정한다.
 필터 적용 궤적의 X·Y만 바뀐다. TWR 거리는 유지하며 IMU와 CIR은 사용하지 않는다.
 
-- 기본값은 축별 측정 표준편차 9 cm, 가속도 잡음 세기 2 m²/s³이다. 현장에 맞게 조정할 상수는 `host/filters/kalman.py` 상단에 있다.
+- 기본값은 축별 측정 표준편차 9 cm, 가속도 잡음 세기 2 m²/s³이다. 현장에 맞게 조정할 상수는 `host/filters/_kalman.py` 상단에 있다.
 - 예측에서 크게 벗어난 점은 필터 궤적에서 제외한다. 새 위치 부근에서 세 번 연속 관측되거나 마지막 유효 관측 이후 0.5초 이상 지나면 현재 좌표부터 다시 추적한다.
 
 **IMU 적응형 칼만 필터**
@@ -612,23 +612,27 @@ CSV는 저장된 유효 좌표만 제공하며 앵커별 거리와 Blink 번호�
 
 **모듈 추가**
 
-아래 예시처럼 `host/filters/example.py`를 만들고 파일 상단에 표시 이름을 지정한다.
+앵커별 관측을 쓰는 필터는 `host/filters/solver/`, 산출한 좌표를 다듬는 필터는 `host/filters/position/`에 둔다.
+`filters`에는 폴더 없이 파일명만 적으므로 두 폴더 사이에서도 파일명을 중복하지 않는다.
+예를 들어 `host/filters/position/example.py`를 만들고 파일 상단에 표시 이름을 지정한다.
 `"filters": ["kalman.py", "example.py"]`로 두 모듈을 등록할 수 있다.
 
 ```python
 FILTER_NAME = '새 필터'
 
-from .base import Frame
+from . import PositionFilter, PositionFrame
 
-class Filter:
-    def process(self, frame: Frame) -> Frame | None:
+class Filter(PositionFilter):
+    def process(self, frame: PositionFrame) -> PositionFrame | None:
         return frame
 ```
 
 각 모듈은 태그별로 독립적인 인스턴스를 사용한다. 생성자에는 인자를 전달하지 않는다.
-`process`는 `Frame`을 반환한다. `None`은 해당 관측을 필터 경로에서만 제외한다.
+`process`는 입력과 같은 형식의 객체를 반환한다. `None`은 해당 관측을 필터 경로에서만 제외한다.
 `dataclasses.replace(frame, xy_m=(x, y))`로 필요한 필드만 교체하고 `tag_mac`, `wall_s`(호스트 시각, 초), `blink_seq`는 유지한다.
-Solver 앞에 넣을 때는 `Filter`에 `solver_input = True`를 선언한다. `ranges_m`과 `weights`를 교체할 수 있다.
+좌표 필터는 `PositionFrame`에서 좌표, 마스터 거리, 센서 정보를 읽고 좌표만 갱신한다.
+Solver 필터는 `SolverFilter`를 상속하고 `SolverFrame`의 `ranges_m`과 `weights`를 교체할 수 있다.
+거리 EKF처럼 거리와 초기 좌표로 위치를 추정할 때는 `needs_solution = True`를 선언하고 좌표를 갱신한다.
 `original_ranges_m`은 마스터, 슬레이브 순 원본 거리다. `tdoa_counts`, `rsl_dbm`, `tag_k_m`, `ant_delay_m`, `comparison`도 제공한다.
 `timing`이 있으면 `tx`, `rx`, `offsets`(태그·슬레이브 순), `sync_id`, `fsl_dbm`을 읽을 수 있다. 시각과 오프셋은 장치 카운트 단위다.
 

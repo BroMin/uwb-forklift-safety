@@ -1,4 +1,4 @@
-"""Solver 입력 계층, 시각 검증, 거리 EKF 및 신구 BINLOG 왕복 검증."""
+"""두 필터 그룹, 시각 검증, 거리 EKF 및 신구 BINLOG 왕복 검증."""
 
 from contextlib import closing
 from dataclasses import replace
@@ -17,6 +17,8 @@ from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.constants import CNT_M, WRAP
 from host.common.positioning import BlinkTiming
 from host.filters import FilterChain, load_filters
+from host.filters.position import PositionFilter, PositionFrame
+from host.filters.solver import SolverFilter, SolverFrame
 
 
 CFG = parse_run_config(DEFAULT_RUN_CONFIG)
@@ -84,6 +86,34 @@ class SolverFilters(unittest.TestCase):
         np.testing.assert_allclose(seen[1].original_ranges_m, RANGES)
         np.testing.assert_allclose(out[:2], (-.1, -.15))
         self.assertAlmostEqual(out[2], dist(POS[0], (-.1, -.15)))
+
+    def test_two_groups_and_distinct_frames(self):
+        modules = load_filters(CFG.filters)
+        chain = FilterChain(CFG.filters[::-1], CFG, modules)
+        self.assertEqual(chain.solver_keys, ['signal_quality.py', 'range_kalman.py',
+                                             'range_imu_kalman.py', 'cir_wls.py', 'range_ekf.py'])
+        self.assertEqual(chain.position_keys, ['kalman.py', 'imu_kalman.py'])
+        seen = []
+
+        class Ranges(SolverFilter):
+            def process(self, frame):
+                seen.append(frame)
+                return replace(frame, ranges_m=tuple(dist(p, (-.1, -.15)) for p in POS))
+
+        class Coordinates(PositionFilter):
+            def process(self, frame):
+                seen.append(frame)
+                return replace(frame, xy_m=(.2, .3))
+
+        modules = {'out': ('좌표', Coordinates), 'range_ekf.py': modules['range_ekf.py'], 'in': ('거리', Ranges)}
+        self.pipe = FilterChain(list(modules), CFG, modules)
+        self.assertEqual(self.pipe.selection, ['in', 'range_ekf.py', 'out'])
+        self.assertEqual(self.send(1, observation(1))[:2], (.2, .3))
+        self.assertIsInstance(seen[0], SolverFrame)
+        self.assertIsInstance(seen[1], PositionFrame)
+        self.assertFalse(hasattr(seen[1], 'ranges_m'))
+        np.testing.assert_allclose(seen[1].xy_m, (-.1, -.15))
+        self.assertEqual(self.pipe.status(2)['ekf'], '초기화')
 
     def test_all_modules_and_replay(self):
         viewer = WebViewer(CFG)

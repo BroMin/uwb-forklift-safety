@@ -1,12 +1,6 @@
-"""드리프트 보정 좌표에서 태그의 상대 위치와 속도를 추정한다."""
+"""거리와 좌표의 등속 추정에 공통으로 쓰는 칼만 상태와 잡음 모델."""
 
-FILTER_NAME = '칼만 필터 · 2D 등속 모델'
-
-from dataclasses import replace
-from math import isfinite
-
-from ..common.constants import POSITION_LIMIT_M
-from .base import Frame
+from math import exp, hypot, isfinite
 
 
 MEASUREMENT_STD_M = 0.09       # 축별 위치 측정 표준편차 [m]
@@ -16,7 +10,7 @@ RESET_GAP_S = 0.5              # 마지막 유효 관측 이후 초기화 간격
 GATE_SQUARED = 16.0            # 두 축을 합친 정규화 잔차 제곱 상한
 
 
-class Filter:
+class Kalman:
     """X, Y축에 같은 잡음 모델을 적용해 두 축이 2×2 공분산 하나를 공유한다."""
 
     def __init__(self):
@@ -35,15 +29,6 @@ class Filter:
     def _accel_psd(self, frame):
         """등속 모델의 가속도 잡음 세기 [m²/s³]."""
         return ACCEL_PSD
-
-    def process(self, frame: Frame) -> Frame | None:
-        """호스트 시각 [s]과 좌표 [m]로 갱신한다. 제외한 관측은 지도에 점을 추가하지 않는다."""
-        x, y = frame.xy_m
-        if not (abs(x) < POSITION_LIMIT_M and abs(y) < POSITION_LIMIT_M):
-            self.candidate = None
-            return None
-        point = self.update(frame, x, y)
-        return replace(frame, xy_m=point) if point is not None else None
 
     def update(self, frame, x, y=0.):
         """독립 축의 등속 상태를 갱신한다. 단일 거리 [m]에는 두 번째 축의 잔차가 항상 0이다."""
@@ -91,3 +76,40 @@ class Filter:
         self.last = t
         self.candidate = None
         return self.x, self.y
+
+
+QUIET_PSD = .03        # 상대 위치가 안정된 구간 [m²/s³]
+ACTIVE_PSD = 4.        # 가속·감속 구간 [m²/s³]
+CHANGE_MG = 25.        # 약 100 ms 동안의 3축 변화량 [mg]
+
+
+class AdaptiveKalman(Kalman):
+    """가속도는 운동의 단서로만 쓰고 이동 방향은 UWB에서 추정한다."""
+
+    def _start(self, t, x, y):
+        super()._start(t, x, y)
+        self.center = x, y
+        self.center_time = t
+        self.active_until = self.moving_until = t
+
+    def _accel_psd(self, frame):
+        """IMU 급변 직후에는 빨리 추종하고 등속 이동 중에는 일반 칼만 설정을 유지한다."""
+        tag, board = (frame.sensors or {}).get('motion_mg', (None, None))
+        t = frame.wall_s
+        # 직전까지 채택된 좌표만 사용해 단발성 UWB 이상치에 반응하지 않는다.
+        cx, cy = self.center
+        alpha = 1 - exp(-(self.last-self.center_time)/.18)
+        self.center = cx+alpha*(self.x-cx), cy+alpha*(self.y-cy)
+        self.center_time = self.last
+        if hypot(self.x-cx, self.y-cy) > .10:
+            self.moving_until = t + .25
+        if tag is None or board is None:
+            return ACCEL_PSD
+        if max(tag, board) >= CHANGE_MG:
+            if t >= self.active_until:
+                # 장시간 정지 후 출발할 때 작은 속도 분산 때문에 추종이 늦어지는 것을 막는다.
+                self.vv = max(self.vv, .64)
+            self.active_until = t + .16
+        if t < self.active_until:
+            return ACTIVE_PSD
+        return ACCEL_PSD if t < self.moving_until else QUIET_PSD

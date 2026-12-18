@@ -6,21 +6,21 @@ from dataclasses import replace
 
 import numpy as np
 
-from ..common.constants import POSITION_LIMIT_M
-from ..common.positioning import solve_xy
-from .base import Frame
-from .kalman import ACCEL_PSD, INITIAL_SPEED_STD_MPS, MEASUREMENT_STD_M, RESET_GAP_S
+from ...common.constants import POSITION_LIMIT_M
+from ...common.positioning import solve_xy
+from . import SolverFilter, SolverFrame
+from .._kalman import ACCEL_PSD, INITIAL_SPEED_STD_MPS, MEASUREMENT_STD_M, RESET_GAP_S
 
 
-class Filter:
-    range_solver = True
+class Filter(SolverFilter):
+    needs_solution = True
     status = None
 
     def __init__(self):
         self.last = None
         self.identity = np.eye(4)
 
-    def process(self, frame: Frame) -> Frame | None:
+    def process(self, frame: SolverFrame) -> SolverFrame | None:
         """상태는 x, y [m], vx, vy [m/s]다. 첫 유효 관측과 긴 공백 이후에 다시 초기화한다."""
         if not frame.ranges_m:
             self.status = '거리 정보 없음'

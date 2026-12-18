@@ -6,8 +6,8 @@ from math import isfinite
 
 import numpy as np
 
-from ..common.constants import WRAP
-from .base import Frame
+from ...common.constants import WRAP
+from . import SolverFilter, SolverFrame
 
 FILTER_NAME = 'CIR 신뢰도 · 가중 최소제곱 (WLS)'
 WINDOW = 32
@@ -44,13 +44,12 @@ def confidence(row):
     return early / (1 + (max(0, peak-3)/4)**2 + (gap_db/6)**2)
 
 
-class Filter:
+class Filter(SolverFilter):
     """태그별 CIR 점수와 직전 적용 상태를 유지한다. TWR과 원래 거리 관측은 보존한다."""
-    solver_input = True
     needs_cir = True
     status = None
 
-    def process(self, frame: Frame) -> Frame:
+    def process(self, frame: SolverFrame) -> SolverFrame:
         """마스터를 공유하는 TWR·TDoA 관측에서 기준 경로가 약하면 재계산을 보류한다."""
         rows = (frame.sensors or {}).get('blink_cir', {})
         scores = dict(zip(frame.anchors, frame.quality))

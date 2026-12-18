@@ -15,7 +15,7 @@ from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.constants import CNT_M
 from host.common.positioning import make_xy_solver, weighted_xy
 from host.filters.base import match_cir
-from host.filters.cir_wls import confidence
+from host.filters.solver.cir_wls import confidence
 
 
 CONFIG = parse_run_config(DEFAULT_RUN_CONFIG)
