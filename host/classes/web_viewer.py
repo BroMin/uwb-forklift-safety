@@ -1012,6 +1012,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
+            # Windows에서 요청 본문이 남은 채 연결을 닫으면 거절 응답이 유실될 수 있다.
+            # 크기를 제한해 수신하고, 출처·제어 코드를 확인한 뒤에만 JSON을 해석한다.
+            length = int(self.headers.get('Content-Length', '0'))
+            limit = 16384 if self.path in ('/filters', '/imu-filters', '/networks') else 512
+            if not 0 < length <= limit:
+                raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
+            self.connection.settimeout(3)
+            payload = self.rfile.read(length)
             host = self.headers.get('Host', '')
             origin = self.headers.get('Origin')
             if origin not in (f'http://{host}', f'https://{host}'):
@@ -1021,11 +1029,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             if self.control_code_required() and not hmac.compare_digest(code, controls.access_code.encode('ascii')):
                 self.send_control_result({'error': '실행 터미널의 장치 제어 코드를 입력하세요.'}, 403)
                 return
-            length = int(self.headers.get('Content-Length', '0'))
-            limit = 16384 if self.path in ('/filters', '/imu-filters', '/networks') else 512
-            if not 0 < length <= limit or self.headers.get_content_type() != 'application/json':
+            if len(payload) != length or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
-            body = json.loads(self.rfile.read(length))
+            body = json.loads(payload)
             if self.path == '/imu-zero':
                 result = viewer.zero_imu(body)
             elif self.path == '/imu-filters':
