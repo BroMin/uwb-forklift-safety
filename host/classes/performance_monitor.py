@@ -127,13 +127,10 @@ class MonitorCommand:
 class PerformanceMonitor:
     """포트별 원본, Pi 처리 시간, 1초 통계와 누락 카운터를 한 실행 단위로 관리한다."""
 
-    def __init__(self, root, config, metadata):
-        self.path = Path(root) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        self.path.mkdir(parents=True)
+    def __init__(self, root=None, config=None, metadata=None):
+        """저장 경로가 없으면 콘솔과 웹에 제공할 통계만 집계한다."""
+        self.path = None
         self.lock = Lock()
-        self.metadata = dict(metadata, config=config, started_wall_s=time.time(), protocol='PM2',
-                             firmware_fields=FIELDS, firmware_header=HEADER.format, flags=FLAGS,
-                             firmware_sample=SAMPLE.format, missing_u32=NA, host_format=HOST.format)
         self.stats = defaultdict(Counter)
         self.window = defaultdict(list)
         self.module_summary = {}
@@ -144,6 +141,13 @@ class PerformanceMonitor:
         self.last_cpu = time.process_time()
         self.ports = {}
         self.failed = False
+        if root is None:
+            return
+        self.path = Path(root) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        self.path.mkdir(parents=True)
+        self.metadata = dict(metadata or {}, config=config, started_wall_s=time.time(), protocol='PM2',
+                             firmware_fields=FIELDS, firmware_header=HEADER.format, flags=FLAGS,
+                             firmware_sample=SAMPLE.format, missing_u32=NA, host_format=HOST.format)
         self.files = ExitStack()
         with self.files as files:
             self.fw = files.enter_context((self.path / 'firmware_metrics.bin').open('xb', buffering=262144))
@@ -158,6 +162,8 @@ class PerformanceMonitor:
 
     def device_info(self, role, info):
         """STAT 버전과 최근 LSTAT 카운터를 계측 로그에도 보관한다."""
+        if self.path is None:
+            return
         with self.lock:
             self.metadata.setdefault('device_status', {}).setdefault(role, {}).update(info)
 
@@ -171,10 +177,13 @@ class PerformanceMonitor:
                 print(f'계측 기록 중단 ({error})', file=sys.stderr)
 
     def value(self, metric, value, role='PI', seq=-1):
-        row = HOST.pack(time.monotonic_ns(), role.encode(), metric.encode(), seq, value)
+        live = metric in ('solve_us', 'cpu_pct')
+        if self.path is None and not live:
+            return
         with self.lock:
-            self.write(self.host, row)
-            if metric in ('solve_us', 'cpu_pct'):
+            if self.path is not None:
+                self.write(self.host, HOST.pack(time.monotonic_ns(), role.encode(), metric.encode(), seq, value))
+            if live:
                 self.window[role, metric].append(value)
 
     def elapsed(self, metric, started, role='PI', seq=-1):
@@ -188,7 +197,7 @@ class PerformanceMonitor:
 
     def batch(self, role, line):
         """호스트 도착 시각 [ns]과 포트 이름을 각 MCU 레코드 앞에 붙인다."""
-        prefix = HEADER.pack(time.monotonic_ns(), role.encode())
+        prefix = HEADER.pack(time.monotonic_ns(), role.encode()) if self.path is not None else None
         try:
             body = decode_batch(line)
         except ValueError:
@@ -199,7 +208,8 @@ class PerformanceMonitor:
             counts = self.stats[role]
             counts['metrics_bytes'] += len(line) + 2
             for index, values in enumerate(SAMPLE.iter_unpack(body)):
-                self.write(self.fw, prefix + body[index*SAMPLE.size:(index+1)*SAMPLE.size])
+                if prefix is not None:
+                    self.write(self.fw, prefix + body[index*SAMPLE.size:(index+1)*SAMPLE.size])
                 row = dict(zip(FIELDS, values))
                 counts['records'] += 1
                 previous = self.last_id.get(role, 0)
@@ -247,7 +257,7 @@ class PerformanceMonitor:
         with self.lock:
             window, self.window = self.window, defaultdict(list)
             totals = {role: counts.copy() for role, counts in self.stats.items()}
-            if not self.failed:
+            if self.path is not None and not self.failed:
                 try:
                     self.fw.flush()
                     self.host.flush()
@@ -292,6 +302,8 @@ class PerformanceMonitor:
 
     def close(self):
         """수신 스레드가 종료한 뒤 통계 파일을 생성한다."""
+        if self.path is None:
+            return
         self.files.close()
         self.save_config()
         export_metrics(self.path)

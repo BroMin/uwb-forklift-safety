@@ -16,6 +16,7 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "save_logs": True,
+    "save_performance_logs": False,
     "host_performance_monitor": True,
     "uwb_performance_monitor": False,
     "sync_period_ms": 20,
@@ -62,6 +63,7 @@ class RunConfig:
     sync_period_ms: int = 20
     imu_sample_rate_hz: int = 400
     tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
+    save_performance_logs: bool = False
 
 
 def finite_number(value):
@@ -142,6 +144,9 @@ def parse_run_config(config: dict) -> RunConfig:
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
+    save_performance_logs = config.get("save_performance_logs", False)
+    if type(save_performance_logs) is not bool:
+        raise ValueError("save_performance_logs에는 true 또는 false를 지정하세요.")
     # 이전 run.config와 BINLOG의 이름도 읽는다. 두 이름이 함께 있으면 새 설정을 우선한다.
     host_performance_monitor = config.get("host_performance_monitor", config.get("analyze_performance", True))
     uwb_performance_monitor = config.get("uwb_performance_monitor", config.get("performance_monitor", False))
@@ -182,4 +187,5 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy())
+                     stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
+                     save_performance_logs=save_performance_logs)

@@ -68,13 +68,14 @@ class Port:
 class PerformanceTests(unittest.TestCase):
     def test_monitor_flags_and_legacy_binlog(self):
         old = DEFAULT_RUN_CONFIG.copy()
-        del old['host_performance_monitor'], old['uwb_performance_monitor']
+        del old['host_performance_monitor'], old['uwb_performance_monitor'], old['save_performance_logs']
         self.assertEqual(parse_run_config(old), parse_run_config(DEFAULT_RUN_CONFIG))
         old.update(analyze_performance=False, performance_monitor=True)
         raw = json.dumps(old).encode()
         cfg = read_header(io.BytesIO(BINLOG_MAGIC + SIZE.pack(len(raw)) + raw))
         self.assertFalse(cfg.host_performance_monitor)
         self.assertTrue(cfg.uwb_performance_monitor)
+        self.assertFalse(cfg.save_performance_logs)
         stream = io.BytesIO()
         write_header(stream, cfg)
         self.assertIn(b'"host_performance_monitor": false', stream.getvalue())
@@ -87,7 +88,8 @@ class PerformanceTests(unittest.TestCase):
                 current = parse_run_config(config)
                 self.assertIs(current.host_performance_monitor, host)
                 self.assertIs(current.uwb_performance_monitor, uwb)
-        for key in ('host_performance_monitor', 'uwb_performance_monitor', 'analyze_performance', 'performance_monitor'):
+        for key in ('host_performance_monitor', 'uwb_performance_monitor', 'analyze_performance',
+                    'performance_monitor', 'save_performance_logs'):
             for invalid in (1, 'false', None):
                 with self.assertRaises(ValueError):
                     parse_run_config({**old, key: invalid})
@@ -198,11 +200,17 @@ class PerformanceTests(unittest.TestCase):
         args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
         session = runtime.RealtimeSession(args, cfg, SimpleNamespace(lock=Lock(), stat={}))
         session.sensors = SensorLog()
-        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), closing(PerformanceMonitor(tmp, {}, {})) as sink:
+        with closing(PerformanceMonitor()) as sink:
             session.metrics = sink
+            sink.device_info('RX1', {'Build': 'test'})
+            sink.value('solve_us', 123)
+            sink.received('RX1', 64, 0)
             sink.batch('RX1', encode(record(cir_us=321), record(id=2, queue_fail=1, queued_us=1, done_us=2)))
             sink.batch('TAG', encode(record(flags=16 | 256 | 512)))
-            sink.tick(emit=False)
+            summary = sink.tick(emit=False)
+            self.assertIn('[PERF]', summary)
+            self.assertIn('queued 740/740', summary)
+            self.assertEqual(sink.stats['RX1']['usb_bytes'], 64)
             session.logger = Mock()
             session.save_counters()
             logged = session.logger.record_counters.call_args.args[0]['performance']
@@ -223,8 +231,13 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(logged['modules']['RX1']['queued_us'], [740, 740])
 
     def test_realtime_session_monitor_with_web_and_logging_disabled(self):
-        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), save_logs=False, uwb_performance_monitor=True,
-                      host_performance_monitor=False)
+        for monitor, save in ((True, False), (True, True), (False, True)):
+            with self.subTest(monitor=monitor, save=save):
+                self.check_session_files(monitor, save)
+
+    def check_session_files(self, monitor, save):
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, save_logs=False, uwb_performance_monitor=monitor,
+                                    save_performance_logs=save, host_performance_monitor=False))
         tracker = Mock(master='RX1', roles=('RX1',), slaves=(), tag_k=cfg.tag_k_m, delta=cfg.ant_delay_m)
         tracker.drain.return_value = []
         args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
@@ -240,5 +253,14 @@ class PerformanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '수신 중인 J20'):
                 session.run(devices)
             self.assertFalse((Path(tmp)/'logs').exists())
-            self.assertTrue((session.metrics.path/'report.md').is_file())
-            self.assertEqual(session.metrics.stats['RX1']['records'], 1)
+            self.assertEqual((Path(tmp)/'performance').exists(), monitor and save)
+            if monitor:
+                self.assertEqual(session.metrics.stats['RX1']['records'], 1)
+                self.assertIn(b'PERF 1\r', port.commands)
+                if save:
+                    self.assertTrue((session.metrics.path/'report.md').is_file())
+                else:
+                    self.assertIsNone(session.metrics.path)
+            else:
+                self.assertIsNone(session.metrics)
+                self.assertNotIn(b'PERF 1\r', port.commands)

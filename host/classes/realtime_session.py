@@ -330,7 +330,8 @@ class RealtimeSession:
         self.comparison_estimator = comparison_estimator
         self.recording = recording if recording is not None else BinaryRecording()
         self.modes = modes or {}
-        self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs or config.uwb_performance_monitor else {}
+        self.save_metrics = config.uwb_performance_monitor and config.save_performance_logs
+        self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs or self.save_metrics else {}
         self.logger  = None
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
@@ -613,12 +614,15 @@ class RealtimeSession:
             except OSError as error:
                 raise RuntimeError(f'웹 서버 시작 실패 (포트 {self.viewer.port}): {error}') from error
             resources.callback(self.viewer.close)
-            if self.config.save_logs or self.config.uwb_performance_monitor:
+            if self.config.save_logs or self.save_metrics:
                 metadata = self.recording_metadata(ports, registered, tag_port)
             if self.config.uwb_performance_monitor:
-                config = replace(self.config, device_group=self.group, tag_k_m=self.tracker.tag_k,
-                                 ant_delay_m=self.tracker.delta)
-                self.metrics = PerformanceMonitor(LOG_DIR.parent / 'performance', asdict(config), metadata)
+                if self.save_metrics:
+                    config = replace(self.config, device_group=self.group, tag_k_m=self.tracker.tag_k,
+                                     ant_delay_m=self.tracker.delta)
+                    self.metrics = PerformanceMonitor(LOG_DIR.parent / 'performance', asdict(config), metadata)
+                else:
+                    self.metrics = PerformanceMonitor()
                 self.tracker.metrics = self.metrics
                 resources.callback(self.metrics.close)
             if self.config.save_logs:
