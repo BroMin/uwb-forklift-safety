@@ -51,6 +51,9 @@
 !host/common/*.py
 !host/networks/*.py
 !host/networks/dummy_mlp.npz
+!host/networks/cnn_nlos.npz
+!host/networks/cae_nlos.npz
+!host/networks/LICENSE-uwb-nlos-cae.txt
 !host/filters/*.py
 !host/filters/solver/*.py
 !host/filters/position/*.py

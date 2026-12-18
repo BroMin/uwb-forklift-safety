@@ -23,7 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
-    "neural_networks": ["dummy_mlp.py"],
+    "neural_networks": ["cnn_nlos.py", "cae_nlos.py"],
     "filters": ["signal_quality.py", "range_kalman.py", "range_imu_kalman.py", "cir_wls.py",
                 "range_ekf.py", "kalman.py", "imu_kalman.py"],
     "stages": {

@@ -39,7 +39,7 @@ class Generator:
 
 class TestNetworks(unittest.TestCase):
     def test_fixed_weights_and_declaration(self):
-        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['dummy_mlp.py']))
         net = Networks(config.neural_networks)
         model = net.runners['dummy_mlp'].model
         self.assertEqual(model.parameter_bytes, 10_004_256)
@@ -124,7 +124,7 @@ class TestNetworks(unittest.TestCase):
         class After(Probe, PositionFilter):
             pass
 
-        viewer = WebViewer(parse_run_config(DEFAULT_RUN_CONFIG),
+        viewer = WebViewer(parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['dummy_mlp.py'])),
                            filter_modules={'pre': ('pre', Before), 'post': ('post', After)})
         try:
             viewer.set_filters(['pre', 'post'])
@@ -158,7 +158,7 @@ class TestNetworks(unittest.TestCase):
                 seen.append(frame.inference['dummy_mlp']['RX1'].source)
                 return frame
 
-        cfg = parse_run_config(DEFAULT_RUN_CONFIG)
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['dummy_mlp.py']))
         with TemporaryDirectory() as directory:
             other = replace(cfg, neural_networks=['not_installed.py'])
             with closing(Logger(directory, other)) as log:
@@ -171,7 +171,7 @@ class TestNetworks(unittest.TestCase):
             self.assertEqual(seen, [Observation.from_row(3, 'RX1', row)])
 
     def test_runtime_tables_receive_disjoint_stages(self):
-        cfg = parse_run_config(DEFAULT_RUN_CONFIG)
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['dummy_mlp.py']))
         perf = ReportLatency()
         with closing(WebViewer(cfg, performance=perf)) as v:
             v.set_filters(['range_kalman.py', 'kalman.py'])
