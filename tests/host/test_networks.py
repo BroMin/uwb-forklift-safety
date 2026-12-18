@@ -1,0 +1,97 @@
+"""분류·생성 모델의 공통 인터페이스와 실시간 격리를 검증한다."""
+
+from base64 import b64encode
+from threading import Event
+import unittest
+
+import numpy as np
+
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
+from host.networks import CirInput, Observation, Output
+from host.networks.dummy_mlp import Model
+from host.networks.runtime import Networks, Runner
+from host.stages.defaults import ReportLatency
+
+
+def sample(seq=7):
+    return dict(wall_s=100., blink_seq=seq, rx_ts40=98, sample_start=2, fp_index_q6=34*64,
+                iq48_base64=b64encode(bytes.fromhex('ffff03000002')*128).decode(), rsl_cdbm=-6200, fsl_cdbm=-6300)
+
+
+class Generator:
+    layers = ()
+    outputs = {'wave': Output('cir_iq', (None, 2)), 'score': Output('probability', ())}
+
+    def predict(self, frame):
+        return {'wave': -frame.iq, 'score': .8}
+
+
+class TestNetworks(unittest.TestCase):
+    def test_fixed_weights_and_declaration(self):
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        net = Networks(config.neural_networks)
+        model = net.runners['dummy_mlp'].model
+        self.assertEqual(model.parameter_bytes, 10_004_256)
+        self.assertIs(model.params, Model().params)
+        np.testing.assert_allclose(model.predict(np.ones(256, np.float32))['embedding'][:3],
+                                   [.6142398, .32703447, .04412985], atol=1e-5)
+        with self.assertRaises(ValueError):
+            parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['../foo.py']))
+        self.assertFalse(Networks([]).status())
+
+    def test_multiple_outputs_and_exact_identity(self):
+        row = sample()
+        net = Networks(['dummy_mlp.py'])
+        net.runners['gen'] = Runner('gen', Generator())
+        results = net.match(3, {'RX2': row}, replay=True)
+        self.assertEqual(results['dummy_mlp']['RX2'].values['embedding'].shape, (8,))
+        wave = results['gen']['RX2'].values['wave']
+        np.testing.assert_array_equal(wave[0], [1, 131072])
+        with self.assertRaises(ValueError):
+            wave[0] = 0
+        self.assertEqual(CirInput.decode(results['gen']['RX2'].source, row).iq[0, 0], -1)
+        for mac, anchor, modified in [(2, 'RX2', row), (3, 'RX1', row),
+                                       (3, 'RX2', dict(row, rx_ts40=99)), (3, 'RX2', dict(row, wall_s=101))]:
+            self.assertFalse(net.match(mac, {anchor: modified})['gen'])
+
+    def test_slow_model_does_not_block_others(self):
+        entered, release, fast = Event(), Event(), Event()
+
+        class Slow(Generator):
+            def predict(self, frame):
+                entered.set()
+                release.wait(3)
+                return super().predict(frame)
+
+        class Fast(Generator):
+            def predict(self, frame):
+                fast.set()
+                return super().predict(frame)
+
+        net = Networks([])
+        perf = ReportLatency()
+        net.runners = {'slow': Runner('slow', Slow(), perf), 'fast': Runner('fast', Fast(), perf)}
+        try:
+            net.submit(3, 'RX1', sample())
+            self.assertTrue(entered.wait(2) and fast.wait(2))
+            for i in range(8, 18):
+                net.submit(3, 'RX1', sample(i))
+            self.assertEqual(net.status()['slow']['dropped'], 9)
+            self.assertFalse(net.match(3, {'RX1': sample()})['slow'])
+        finally:
+            release.set()
+            net.close()
+        self.assertIn('network.fast.predict', perf.snapshot()['durations'])
+        self.assertTrue(all(not runner.thread.is_alive() for runner in net.runners.values()))
+
+    def test_invalid_output_is_isolated(self):
+        row = sample()
+        key = Observation.from_row(3, 'RX1', row)
+        instance = Generator()
+        runner = Runner('bad', instance)
+        instance.predict = lambda frame: {'score': np.nan, 'wave': frame.iq}
+        self.assertIsNone(runner.run(key, row))
+        self.assertEqual(runner.status()['failed'], 1)
+        self.assertIsNone(runner.lookup(key))
+        with self.assertRaises(ValueError):
+            Output('cir_iq', (None,)).validate([1, 2, 3])

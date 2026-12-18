@@ -23,6 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
+    "neural_networks": ["dummy_mlp.py"],
     "filters": ["signal_quality.py", "range_kalman.py", "range_imu_kalman.py", "cir_wls.py",
                 "range_ekf.py", "kalman.py", "imu_kalman.py"],
     "stages": {
@@ -67,6 +68,7 @@ class RunConfig:
     tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
     save_performance_logs: bool = False
     filters: list[str] = field(default_factory=list)
+    neural_networks: list[str] = field(default_factory=list)
 
 
 def finite_number(value):
@@ -162,14 +164,16 @@ def parse_run_config(config: dict) -> RunConfig:
     rate = config.get('imu_sample_rate_hz', 400)
     delays = config.get('tag_delays_us', {"2": 2000})
     schedule_command(1, period, rate, delays)
+    networks = config.get('neural_networks', DEFAULT_RUN_CONFIG['neural_networks'])
     filters = config.get("filters", DEFAULT_RUN_CONFIG["filters"])
-    if not isinstance(filters, list) or any(
-        not isinstance(name, str) or not name.endswith(".py") or not name[:-3].isidentifier()
-        or name.startswith("_") for name in filters
-    ):
-        raise ValueError("filters에는 host/filters 안의 .py 파일명을 목록으로 지정하세요.")
-    if len(set(filters)) != len(filters):
-        raise ValueError("filters에 같은 파일을 두 번 지정할 수 없습니다.")
+    for key, files in [('filters', filters), ('neural_networks', networks)]:
+        if not isinstance(files, list) or any(
+            not isinstance(name, str) or not name.endswith(".py") or not name[:-3].isidentifier()
+            or name.startswith("_") for name in files
+        ):
+            raise ValueError(f"{key}에는 로컬 .py 파일명을 목록으로 지정하세요.")
+        if len(set(files)) != len(files):
+            raise ValueError(f"{key}에 같은 파일을 두 번 지정할 수 없습니다.")
     # 이전 버전의 연결 확인용 모듈은 제외하고 사용자 지정 순서를 유지한다.
     filters = [name for name in filters if name != "passthrough.py"]
     stages = config.get("stages", {})
@@ -216,4 +220,4 @@ def parse_run_config(config: dict) -> RunConfig:
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
-                     save_performance_logs=save_performance_logs, filters=filters)
+                     save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks))
