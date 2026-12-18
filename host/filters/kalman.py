@@ -32,6 +32,10 @@ class Filter:
         self.vv = INITIAL_SPEED_STD_MPS ** 2
         self.candidate = None
 
+    def _accel_psd(self, frame):
+        """등속 모델의 가속도 잡음 세기 [m²/s³]."""
+        return ACCEL_PSD
+
     def process(self, frame: Frame) -> Frame | None:
         """호스트 시각 [s]과 좌표 [m]로 갱신한다. 제외한 관측은 지도에 점을 추가하지 않는다."""
         t = frame.wall_s
@@ -47,11 +51,12 @@ class Filter:
             return None
 
         #[1]: 직전 유효 시각에서 현재까지의 등속 예측과 가속도 잡음 적분
+        q = self._accel_psd(frame)
         px = self.x + dt * self.vx
         py = self.y + dt * self.vy
-        pp = self.pp + 2 * dt * self.pv + dt * dt * self.vv + ACCEL_PSD * dt**3 / 3
-        pv = self.pv + dt * self.vv + ACCEL_PSD * dt**2 / 2
-        vv = self.vv + ACCEL_PSD * dt
+        pp = self.pp + 2 * dt * self.pv + dt * dt * self.vv + q * dt**3 / 3
+        pv = self.pv + dt * self.vv + q * dt**2 / 2
+        vv = self.vv + q * dt
         r = MEASUREMENT_STD_M ** 2
         s = pp + r
         dx, dy = x - px, y - py

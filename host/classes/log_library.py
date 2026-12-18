@@ -14,7 +14,7 @@ from threading import Lock
 
 from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
-from ..common.imu_motion import ImuMotion, board_motion, board_window
+from ..common.imu_motion import ImuMotion, board_motion, board_window, motion_mg
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
@@ -119,7 +119,8 @@ class LogPlayback:
         streams = dict(self.anchor_imu)
         for mac, tag in self.tags.items():
             master = self.config.master if self.config else next((k for k, v in tag.imu.items() if v), 'RX1')
-            streams[mac] = tag.tag_imu or tag.imu[master]
+            tag.motion_rows = tag.tag_imu or tag.imu[master]
+            streams[mac] = tag.motion_rows
         for name, rows in streams.items():
             motion = ImuMotion()
             events = iter(sorted(self.imu_zeros.get(name, ()), key=itemgetter(0)))
@@ -299,6 +300,10 @@ class LogPlayback:
                 previous = chain.previous.get(mac)
                 state = self._snapshot(wall - self.start_time, point_limit=1, imu_since=previous)
                 sensors = filter_sensors(wall, previous, state['imu'], self.anchor_imu, state['cir'])
+            if chain.needs_motion:
+                if sensors is None:
+                    sensors = {}
+                sensors['motion_mg'] = motion_mg(wall, self.motion_rows, self.anchor_imu)
             value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
             history.append_filtered(wall, value)
 

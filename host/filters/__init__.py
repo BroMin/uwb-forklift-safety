@@ -50,6 +50,7 @@ class FilterChain:
         self.positions = tuple(tuple(config.anchor_positions_m[k]) for k in self.anchors)
         self.factories = {k: modules[k][1] for k in self.selection}
         self.needs_sensors = any(getattr(cls, 'sensors', False) for cls in self.factories.values())
+        self.needs_motion = any(getattr(cls, 'needs_motion', False) for cls in self.factories.values())
         self.instances = {}
         self.previous = {}
         self.times = {k: [0, 0] for k in self.selection}

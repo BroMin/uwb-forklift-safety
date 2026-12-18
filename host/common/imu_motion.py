@@ -128,6 +128,28 @@ class ImuMotion:
         return round(speed, 3)
 
 
+def motion_mg(wall, tag_rows, anchors):
+    """관측 시각 [s]까지 약 100 ms 동안 변한 필터 가속도의 크기 [mg]를 구한다."""
+    def change(rows):
+        key = itemgetter('wall_s')
+        end = bisect_right(rows, wall, key=key)
+        if not end:
+            return None
+        latest = rows[end-1]
+        if wall-latest['wall_s'] > .15:
+            return None
+        before = bisect_right(rows, latest['wall_s']-.1, hi=end, key=key)
+        if not before or latest['wall_s']-rows[before-1]['wall_s'] > .24:
+            return None
+        x, y, z = latest['xyz_filtered_mg']
+        a, b, c = rows[before-1]['xyz_filtered_mg']
+        return hypot(x-a, y-b, z-c)
+
+    # 앵커 하나의 진동만으로는 보드 전체가 움직였다고 보지 않는다.
+    changes = sorted(d for rows in anchors.values() if (d := change(rows)) is not None)
+    return change(tag_rows), changes[1] if len(changes) >= 3 else None
+
+
 def board_motion(anchors, wall):
     """속력 중앙값 [m/s]과 유효한 앵커가 3대 미만으로 줄어드는 호스트 시각 [s]을 구한다."""
     speeds = []

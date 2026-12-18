@@ -1392,6 +1392,9 @@ recordedButton.hidden=duration===null;
 document.getElementById('filter-help').textContent=duration===null
   ?'실시간 · 모든 태그에 적용됩니다. 조합을 바꾸면 필터 이력이 새로 시작됩니다.'
   :'로그 재생 · 현재 시각까지 다시 계산합니다. 원본 로그는 유지됩니다.';
+if(['kalman.py','imu_kalman.py'].every(key=>filterModules.some(item=>item.key===key))){
+  document.getElementById('filter-help').textContent+=' 두 칼만 필터를 비교할 때는 한 번에 하나만 선택하세요.';
+}
 for(const [index,item] of filterModules.entries()){
   const row=document.createElement('label');
   item.check=document.createElement('input');

@@ -23,7 +23,7 @@ from .communication import communication_record
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
-from ..common.imu_motion import ImuMotion, board_motion, board_speed, board_window, recent_zero
+from ..common.imu_motion import ImuMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, load_filters
@@ -378,10 +378,14 @@ class WebViewer:
         chain = self.filters
         if chain and math.isfinite(wall):
             sensors = None
-            if chain.needs_sensors:
+            if chain.needs_sensors or chain.needs_motion:
                 with self._updates:
                     tag = self._history(tag_mac)
-                    sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
+                    sensors = {}
+                    if chain.needs_sensors:
+                        sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
+                    if chain.needs_motion:
+                        sensors['motion_mg'] = motion_mg(wall, tag._tag_imu, self._anchor_imu)
             result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors)
         with self._updates:
             tag = self._history(tag_mac)
