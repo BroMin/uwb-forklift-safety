@@ -17,7 +17,7 @@ from host.classes.logger import Logger
 from host.classes.realtime_session import RealtimeSession
 from host.classes.tracker import Tracker
 from host.classes.web_viewer import WebViewer
-from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, load_startup_config, parse_run_config
 from host.common.constants import CNT_M
 from host.filters import load_filters
 
@@ -46,6 +46,18 @@ class ViewerFilterTests(unittest.TestCase):
         return self.viewer.publish_fix(wall, 1, 2, 3, [-70]*4, seq=12, dts=[1, 2, 3],
                                        delta=.2, tag_mac=mac, comparison=(4, 5, 6))
 
+    def test_upgrade_removes_only_retired_filter(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'run.config'
+            for remaining in ([], ['kalman.py'], ['custom.py', 'kalman.py']):
+                old = dict(DEFAULT_RUN_CONFIG, filters=['passthrough.py', *remaining])
+                path.write_text(json.dumps(old), encoding='utf-8')
+                self.assertEqual(load_startup_config(path).filters, remaining)
+                self.assertEqual(json.loads(path.read_text(encoding='utf-8')), old)
+                with patch('builtins.print'):
+                    self.assertEqual(load_startup_config(path, update_missing=True).filters, remaining)
+                self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(old, filters=remaining))
+
     def test_startup_list_and_no_runtime_imports(self):
         for files in ('a.py', ['../a.py'], ['a:b'], ['a.py', 'a.py'], [1], ['_private.py']):
             with self.assertRaises(ValueError):
@@ -64,7 +76,7 @@ class ViewerFilterTests(unittest.TestCase):
             viewer.set_filters([])
             viewer.set_filters(['z.py'])
             with self.assertRaises(ValueError):
-                viewer.set_filters(['passthrough.py'])
+                viewer.set_filters(['kalman.py'])
             self.assertEqual(loader.call_count, 2)
 
     def test_log_config_never_loads_modules(self):
@@ -99,7 +111,7 @@ class ViewerFilterTests(unittest.TestCase):
         self.assertEqual(update['pts'][0][1:3], (1, 2))
         self.assertEqual(update['comparison'][0][1:3], (4, 5))
         self.assertEqual(self.viewer.set_filters(['counter.py'])['revision'], 1)
-        self.viewer.set_filters(['counter.py', 'passthrough.py'])
+        self.viewer.set_filters(['counter.py', 'kalman.py'])
         self.publish()
         reset = self.viewer.snapshot(query=query)
         self.assertFalse(reset['points_delta'])
@@ -231,7 +243,7 @@ class ViewerFilterTests(unittest.TestCase):
                 session.logger = log
                 for i in range(5):
                     if i in (0, 2, 4):
-                        session.viewer.set_filters({0: ['counter.py'], 2: ['counter.py', 'passthrough.py'], 4: []}[i])
+                        session.viewer.set_filters({0: ['counter.py'], 2: ['counter.py', 'kalman.py'], 4: []}[i])
                     tracker.fixes.append(((100.+i, i, 1., 2., 3., [0.]*3, [-70.]*4), None))
                     session.publish_fixes(show=False)
             viewer = WebViewer(CONFIG, filter_modules=self.modules, playback=LogPlayback(log.path))
@@ -242,6 +254,6 @@ class ViewerFilterTests(unittest.TestCase):
             self.assertEqual(read(4, 'recorded'), [])
             for t in (3, 1, 1, 4):
                 self.assertEqual([p[1] for p in read(t, ['counter.py'])], list(range(2, 3+t)))
-            self.assertEqual([p[1] for p in read(4, ['passthrough.py'])], [1]*5)
+            self.assertEqual([p[1] for p in read(4, ['kalman.py'])], [1]*5)
             self.assertNotIn('filtered', viewer.snapshot(4))
             self.assertNotIn('view', viewer.snapshot(4))

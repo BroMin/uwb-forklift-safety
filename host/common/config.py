@@ -23,7 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
-    "filters": ["kalman.py", "passthrough.py"],
+    "filters": ["kalman.py"],
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
         "mode_check": "host.stages.defaults:StatModeCheck",
@@ -112,6 +112,7 @@ def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfi
     updated = DEFAULT_RUN_CONFIG | raw
     updated["host_performance_monitor"] = config.host_performance_monitor
     updated["uwb_performance_monitor"] = config.uwb_performance_monitor
+    updated["filters"] = config.filters
     # stages는 단계별로 보충한다. tag_delays_us는 사용자가 지정한 태그 목록을 유지한다.
     updated["stages"] = DEFAULT_RUN_CONFIG["stages"] | config.stages
     if updated == raw:
@@ -130,9 +131,9 @@ def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfi
                 raise ValueError("실행 중 설정 파일이 변경됐습니다. 다시 실행하세요.")
             temporary.replace(target)
     except OSError as error:
-        print(f"누락된 설정을 이번 실행에만 적용합니다. 저장 실패 ({path}) {error}", file=sys.stderr)
+        print(f"설정 변경을 이번 실행에만 적용합니다. 저장 실패 ({path}) {error}", file=sys.stderr)
     else:
-        print(f"누락된 실행 설정을 추가했습니다 ({path}).")
+        print(f"실행 설정을 갱신했습니다 ({path}).")
     return config
 
 
@@ -168,6 +169,8 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("filters에는 host/filters 안의 .py 파일명을 목록으로 지정하세요.")
     if len(set(filters)) != len(filters):
         raise ValueError("filters에 같은 파일을 두 번 지정할 수 없습니다.")
+    # 이전 버전의 연결 확인용 모듈은 제외하고 사용자 지정 순서를 유지한다.
+    filters = [name for name in filters if name != "passthrough.py"]
     stages = config.get("stages", {})
     if not isinstance(stages, dict) or any(not isinstance(name, str) or not isinstance(path, str)
                                           for name, path in stages.items()):
@@ -198,4 +201,4 @@ def parse_run_config(config: dict) -> RunConfig:
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
-                     save_performance_logs=save_performance_logs, filters=filters.copy())
+                     save_performance_logs=save_performance_logs, filters=filters)

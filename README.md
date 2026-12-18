@@ -534,10 +534,10 @@ CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표�
 #### 측위 필터
 
 `run.config`의 `filters`에 `host/filters/` 아래의 파일명을 실행 순서대로 적는다.
-기본 목록에는 2D 칼만 필터와 좌표를 바꾸지 않는 연결 확인용 모듈이 있다. 기존 목록을 유지하는 경우 사용할 파일명만 추가한다.
+기본 목록에는 2D 칼만 필터가 있다. 필터를 모두 끄면 드리프트 보정 좌표를 그대로 표시한다.
 
 ```json
-"filters": ["kalman.py", "passthrough.py"]
+"filters": ["kalman.py"]
 ```
 
 - 모듈을 추가·제거하거나 순서를 바꾸면 `realtime.py` 또는 `view_log.py`를 다시 시작한다. 빈 목록 `[]`도 허용한다.
@@ -562,8 +562,8 @@ CSV는 저장된 유효 좌표만 제공하며 앵커별 거리와 Blink 번호�
 
 **모듈 추가**
 
-`host/filters/passthrough.py`를 새 파일로 복사하고, 파일 상단에 표시 이름을 지정한다.
-예를 들어 `host/filters/example.py`를 만들면 `"filters": ["passthrough.py", "example.py"]`로 두 모듈을 등록할 수 있다.
+아래 예시처럼 `host/filters/example.py`를 만들고 파일 상단에 표시 이름을 지정한다.
+`"filters": ["kalman.py", "example.py"]`로 두 모듈을 등록할 수 있다.
 
 ```python
 FILTER_NAME = '새 필터'
