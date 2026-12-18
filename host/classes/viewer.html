@@ -502,6 +502,7 @@ b{font-weight:500;color:var(--strong)}
         <summary>필터 상태</summary>
         <p id=signal-validity></p>
         <p id=cir-confidence></p>
+        <p id=nlos-confidence></p>
         <p id=range-ekf></p>
       </details>
     </form>
@@ -1614,6 +1615,7 @@ const controlCode=document.getElementById('control-code');
 const controlCodeRow=document.getElementById('control-code-row');
 const filterForm=document.getElementById('filter-form');
 const cirConfidence=document.getElementById('cir-confidence');
+const nlosConfidence=document.getElementById('nlos-confidence');
 const filterState=document.getElementById('filter-state');
 const filterMessage=document.getElementById('filter-message');
 const filterError=document.getElementById('filter-error');
@@ -1757,8 +1759,13 @@ function updateFilterPanel(frame){
       validityText.textContent=v?'TX · '+v.tx+' · '+(v.used.length?v.used.length+'개 사용':'관측 보류')+
         '\n'+scores.join(' · ')+(v.missing?.length?'\nCIR 없음 · '+v.missing.join(', '):''):'TX/RX 유효성 · —';
       cirConfidence.textContent=wls?'CIR · Blink '+(wls.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+
-        ' · '+(wls.fallback?'입력 좌표 유지 · '+wls.fallback:'WLS 적용')+'\n'+
+        ' · '+(wls.fallback?'CIR 가중치 미적용 · '+wls.fallback:'WLS 적용')+'\n'+
         Object.entries(wls.scores).map(([k,q])=>k+' '+(q==null?'—':q.toFixed(2))).join(' · '):'CIR WLS · —';
+      const nn=current?.nlos_wls;
+      nlosConfidence.textContent=nn?'CNN + CAE · Blink '+(nn.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+
+        ' · '+(nn.fallback?'가중치 유지 · '+nn.fallback:'WLS 적용')+'\n신뢰도 → 가중치\n'+
+        Object.entries(nn.scores).map(([k,q])=>k+'  '+(q==null?'—':q.toFixed(2))+
+          (nn.excluded.includes(k)?'  제외':nn.fallback||q==null?'':' → '+nn.weights[k].toFixed(2))).join('\n'):'';
       ekfText.textContent='거리 EKF · '+(current?.ekf??'—');
     }
   }
