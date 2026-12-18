@@ -54,7 +54,9 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
   #wrap #position{min-width:420px}
   #wrap #imu{min-width:195px}
   #wrap #cir{min-width:200px}
-  #sidebar{min-width:235px;overflow-y:auto}
+  /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
+  #sidebar{min-width:235px;overflow-y:auto;scrollbar-gutter:stable;
+    background:var(--page);contain:layout paint;will-change:scroll-position}
   .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
     background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
   .splitter::after{content:"";width:4px;height:36px;border-radius:4px;background:var(--handle)}
