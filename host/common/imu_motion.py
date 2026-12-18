@@ -2,13 +2,13 @@
 
 from bisect import bisect_left, bisect_right
 from collections import deque
-from math import ceil, exp, hypot, pi
+from math import ceil, hypot
 from operator import itemgetter
 from statistics import median
 from time import monotonic_ns
 
+from ..filters.imu import ImuFilters
 
-CUTOFF_HZ = 5.
 ZERO_SECONDS = .8
 MAX_GAP_S = .25
 MAX_MOTION_S = 3.
@@ -44,21 +44,15 @@ def recent_zero(rows, now):
     return None
 
 
-def low_pass(previous, raw, dt):
-    """센서별 원본 가속도 [mg]를 실제 표본 간격 [s]으로 평활화한다."""
-    if previous is None:
-        return tuple(raw)
-    gain = 1 - exp(-2*pi*CUTOFF_HZ*dt)
-    return tuple(p + gain*(v-p) for p, v in zip(previous, raw))
-
-
 class ImuMotion:
     """센서 하나의 상태. 영점에서 정지하고 짧은 이동 중 자세가 유지된다고 가정한다."""
 
     require_position_after_tilt = False
 
-    def __init__(self, performance=None):
+    def __init__(self, performance=None, filters=None):
         self.performance = performance
+        self.filters = filters if filters is not None else ImuFilters()
+        self.layers = self.filters.layers()
         self.source = "tag" if self.require_position_after_tilt else "anchor"
         self.wall = self.stamp = self.filtered = self.zero = None
         self.calibration = []
@@ -68,6 +62,7 @@ class ImuMotion:
     def set_zero(self, xyz):
         """정지 평균 [mg]을 중력·바이어스 기준으로 삼고 적분 상태를 초기화한다."""
         self.zero = self.filtered = tuple(xyz)
+        self.layers = self.filters.layers(self.zero)
         self.velocity = self.previous = (0., 0., 0.)
         self.moving = self.tilt = self.quiet = 0.
         self.expired = False
@@ -80,13 +75,13 @@ class ImuMotion:
         if self.stamp is not None and type(stamp) is int and 0 <= dt <= MAX_GAP_S:
             dt = ((stamp - self.stamp) & 0xffffffff) / 1e6
         if self.wall is not None and not 0 <= dt <= MAX_GAP_S:
-            self.__init__(self.performance)
+            self.__init__(self.performance, self.filters)
             dt = 0.
         self.wall, self.stamp = wall, stamp if type(stamp) is int else None
 
         if self.performance is not None:
             started = monotonic_ns()
-        self.filtered = low_pass(self.filtered, raw, dt)
+        self.filtered = self.filters.process(self.layers, raw, dt, self.source, self.performance)
         row['xyz_filtered_mg'] = tuple(round(v, 1) for v in self.filtered)
         if self.performance is not None:
             filtered = monotonic_ns()
@@ -151,8 +146,8 @@ class TagMotion(ImuMotion):
 
     require_position_after_tilt = True
 
-    def __init__(self, performance=None):
-        super().__init__(performance)
+    def __init__(self, performance=None, filters=None):
+        super().__init__(performance, filters)
         self.recent = deque()
         self.next_check = 0.
 

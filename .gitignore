@@ -55,6 +55,7 @@
 !host/networks/cae_nlos.npz
 !host/networks/LICENSE-uwb-nlos-cae.txt
 !host/filters/*.py
+!host/filters/imu/*.py
 !host/filters/solver/*.py
 !host/filters/position/*.py
 !host/stages/*.py

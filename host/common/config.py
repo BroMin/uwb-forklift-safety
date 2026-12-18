@@ -23,6 +23,7 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
+    "imu_filters": ["low_pass.py", "median.py", "moving_average.py"],
     "neural_networks": ["cnn_nlos.py", "cae_nlos.py"],
     "filters": ["signal_quality.py", "range_kalman.py", "range_imu_kalman.py", "cir_wls.py",
                 "nlos_wls.py", "range_ekf.py", "kalman.py", "imu_kalman.py"],
@@ -68,6 +69,7 @@ class RunConfig:
     tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
     save_performance_logs: bool = False
     filters: list[str] = field(default_factory=list)
+    imu_filters: list[str] = field(default_factory=lambda: DEFAULT_RUN_CONFIG["imu_filters"].copy())
     neural_networks: list[str] = field(default_factory=list)
 
 
@@ -166,7 +168,8 @@ def parse_run_config(config: dict) -> RunConfig:
     schedule_command(1, period, rate, delays)
     networks = config.get('neural_networks', DEFAULT_RUN_CONFIG['neural_networks'])
     filters = config.get("filters", DEFAULT_RUN_CONFIG["filters"])
-    for key, files in [('filters', filters), ('neural_networks', networks)]:
+    imu_filters = config.get('imu_filters', DEFAULT_RUN_CONFIG['imu_filters'])
+    for key, files in [('filters', filters), ('neural_networks', networks), ('imu_filters', imu_filters)]:
         if not isinstance(files, list) or any(
             not isinstance(name, str) or not name.endswith(".py") or not name[:-3].isidentifier()
             or name.startswith("_") for name in files
@@ -220,4 +223,5 @@ def parse_run_config(config: dict) -> RunConfig:
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
-                     save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks))
+                     save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks),
+                     imu_filters=list(imu_filters))

@@ -3,7 +3,8 @@
 from collections import deque
 from math import exp, hypot, isfinite
 
-from ..common.imu_motion import MAX_GAP_S, low_pass, motion_mg
+from ..common.imu_motion import MAX_GAP_S, motion_mg
+from .imu.low_pass import low_pass
 
 
 MEASUREMENT_STD_M = 0.09       # 축별 위치 측정 표준편차 [m]
