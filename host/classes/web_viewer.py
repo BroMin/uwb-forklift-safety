@@ -21,8 +21,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
 from .system_status import SystemStatus
+from .zone import zone_state
 from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M
-from ..common.imu_motion import ImuMotion, board_speed, board_window, recent_zero
+from ..common.imu_motion import ImuMotion, board_motion, board_speed, board_window, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, load_filters
@@ -655,6 +656,7 @@ class WebViewer:
                     imu = imu_window(tag._tag_imu, now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
+                    state['zones'] = zone_state(*board_motion(self._anchor_imu, now))
                     state['board_speed'] = board_window(self._anchor_imu, now, since, GRAPH_WINDOW_S)
                     state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()
                                            if samples}

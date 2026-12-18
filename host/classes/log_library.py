@@ -14,10 +14,11 @@ from threading import Lock
 
 from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
-from ..common.imu_motion import ImuMotion, board_window
+from ..common.imu_motion import ImuMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
+from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
                          imu_window, normalize_view, sensor_log_record, twr_window)
 
@@ -490,6 +491,7 @@ class LogPlayback:
             primary = imu_window(samples, wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
+            state['zones'] = zone_state(*board_motion(self.anchor_imu, wall))
             state['board_speed'] = board_window(self.anchor_imu, wall, imu_since, GRAPH_WINDOW_S)
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:

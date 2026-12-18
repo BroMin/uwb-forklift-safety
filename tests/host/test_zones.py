@@ -1,11 +1,19 @@
 """속력에 따른 구역 크기와 실시간·재생 데이터 경로 검증."""
 
+from contextlib import closing
 from math import cos, pi, sin
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from host.classes.log_library import LogPlayback
+from host.classes.logger import Logger
+from host.classes.web_viewer import WebViewer
 from host.classes.zone import ZONES, zone_state
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 
 
+CONFIG = parse_run_config(DEFAULT_RUN_CONFIG)
 REST = [(6., 6.), (4.5, 4.5), (3., 3.)]
 LIMIT = [(10., 7.), (8.5, 5.5), (7., 4.)]
 
@@ -29,3 +37,34 @@ class ZoneTests(unittest.TestCase):
                 distances = [((cos(theta)/a)**2+(sin(theta)/b)**2)**-.5 for a, b in axes]
                 self.assertGreater(distances[0], distances[1])
                 self.assertGreater(distances[1], distances[2])
+
+    def test_live_zones_are_shared_across_tags_and_expire(self):
+        viewer = WebViewer(CONFIG)
+        for i, rows in enumerate(viewer._anchor_imu.values()):
+            rows.append(dict(wall_s=100+i*.01, speed_mps=1. if i else 5.))
+        with patch('host.classes.web_viewer.time.time', return_value=100.1):
+            for mac in ('2', '3'):
+                state = viewer.snapshot(query={'imu': ['local'], 'tag': [mac]})['zones']
+                self.assertEqual(state['speed_mps'], 1.)
+                self.assertAlmostEqual(state['valid_until'], 100.26)
+        with patch('host.classes.web_viewer.time.time', return_value=100.27):
+            state = viewer.snapshot(query={'imu': ['local']})['zones']
+            self.assertIsNone(state['speed_mps'])
+            self.assertEqual(state['axes_m'], REST)
+
+    def test_replay_seeks_to_same_axes_as_live(self):
+        viewer = WebViewer(CONFIG)
+        rows = [dict(wall_s=100+i/50, xyz_mg=[100 if i >= 50 else 0, 0, 1000], blink_seq=i,
+                     sample_us=i*20000, sample_seq=i, sample_hz=50, dropped=0) for i in range(76)]
+        with TemporaryDirectory() as folder:
+            with closing(Logger(folder, CONFIG)) as log:
+                for name in CONFIG.anchor_positions_m:
+                    log.save_anchor_batch(name, 10, rows)
+                    viewer.publish_anchor_batch(name, rows)
+            replay = LogPlayback(log.path)
+            with patch('host.classes.web_viewer.time.time', return_value=101.5):
+                live = viewer.snapshot(query={'imu': ['local']})['zones']
+            self.assertGreater(live['axes_m'][2][0], 3.)
+            for t in (1.5, .9, 1.5):
+                state = replay.snapshot(t, include_local_imu=True)['zones']
+                self.assertEqual(state['axes_m'], REST if t == .9 else live['axes_m'])

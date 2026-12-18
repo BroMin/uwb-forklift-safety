@@ -128,16 +128,25 @@ class ImuMotion:
         return round(speed, 3)
 
 
-def board_speed(anchors, wall):
-    """같은 판에 고정된 앵커 중 최근 유효한 3대 이상에서 속력 중앙값 [m/s]을 구한다."""
+def board_motion(anchors, wall):
+    """속력 중앙값 [m/s]과 유효한 앵커가 3대 미만으로 줄어드는 호스트 시각 [s]을 구한다."""
     speeds = []
+    times = []
     for rows in anchors.values():
         end = bisect_right(rows, wall, key=itemgetter('wall_s'))
         if end:
             row = rows[end-1]
             if wall-row['wall_s'] <= MAX_GAP_S and row.get('speed_mps') is not None:
                 speeds.append(row['speed_mps'])
-    return round(median(speeds), 3) if len(speeds) >= 3 else None
+                times.append(row['wall_s'])
+    if len(speeds) < 3:
+        return None, None
+    return round(median(speeds), 3), sorted(times)[-3] + MAX_GAP_S
+
+
+def board_speed(anchors, wall):
+    """같은 판에 고정된 앵커 중 최근 유효한 3대 이상에서 속력 중앙값 [m/s]을 구한다."""
+    return board_motion(anchors, wall)[0]
 
 
 def board_window(anchors, wall, since, span):
