@@ -250,6 +250,7 @@ b{font-weight:500;color:var(--strong)}
 #filter-form header,#filter-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #filter-form h2{margin:0 auto 0 0;font-size:18px}
 #filter-form p,#filter-form small{color:var(--muted);font-size:13px;line-height:1.6;word-break:keep-all}
+#cir-confidence{white-space:pre-line;font-variant-numeric:tabular-nums}
 #filter-list label{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;
   gap:12px;margin-bottom:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--panel);cursor:pointer}
 #filter-list label:has(:checked){background:var(--selected);border-color:var(--accent)}
@@ -472,6 +473,7 @@ b{font-weight:500;color:var(--strong)}
     <header><h2>측위 필터</h2><button type=button id=filter-close>닫기</button></header>
     <p id=filter-help></p>
     <div id=filter-list></div>
+    <p id=cir-confidence hidden></p>
     <p>체크한 필터는 위에서 아래 순서로 실행됩니다. 모두 끄면 드리프트 보정 적용 좌표가 그대로 표시됩니다.</p>
     <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
     <div id=filter-actions>
@@ -1357,6 +1359,7 @@ const controlsMessage=document.getElementById('control-message');
 const controlCode=document.getElementById('control-code');
 const controlCodeRow=document.getElementById('control-code-row');
 const filterForm=document.getElementById('filter-form');
+const cirConfidence=document.getElementById('cir-confidence');
 const filterState=document.getElementById('filter-state');
 const filterMessage=document.getElementById('filter-message');
 const filterError=document.getElementById('filter-error');
@@ -1430,6 +1433,14 @@ function updateFilterPanel(frame){
     }
   }
   if(filterWindow || filterDialog.open){
+    const wls=current?.cir_wls;
+    cirConfidence.hidden=!wls;
+    if(wls){
+      const scores=Object.entries(wls.scores).map(([k,v])=>k+' '+(v==null?'—':v.toFixed(2)));
+      const mode=wls.fallback?'입력 좌표 유지 · '+wls.fallback:'WLS 적용';
+      const label='CIR 신뢰도 · Blink '+(wls.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+' · '+mode+'\n'+scores.join(' · ');
+      if(cirConfidence.textContent!==label)cirConfidence.textContent=label;
+    }
     for(const item of filterModules){
       const us=current?.mean_us?.[item.key];
       const text=us===undefined?'':us.toFixed(2)+' µs';
