@@ -377,20 +377,22 @@ class RealtimeSession:
     def publish_fixes(self, show: bool):
         """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 다음 터미널 출력에 쓸 좌표를 갱신한다."""
         tr = self.tracker
-        results = tr.drain_tagged() if isinstance(tr, Tracker) else (
+        results = tr.drain_tagged(include_timing=True) if isinstance(tr, Tracker) else (
             (TAG_MAC, fix, ranges) for fix, ranges in tr.drain(with_comparison=True))
         for mac, fix, comparison_ranges in results:
             tag = {} if mac == TAG_MAC else dict(tag_mac=mac)
             self.view = self.tag_views.get(mac)
-            wall, seq, x, y, d1, dts, rsls = fix
+            wall, seq, x, y, d1, dts, rsls = fix[:7]
+            timing = fix[7] if len(fix) > 7 else None
             comparison = self.estimate_comparison(comparison_ranges)
             if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
                 self.process_position(wall, seq, x, y, d1, **tag)
                 self.tag_views[mac] = self.view
             if self.logger is not None:
-                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison, **tag)
+                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta,
+                                       comparison=comparison, timing=timing, **tag)
             filtered = self.viewer.publish_fix(wall, x, y, d1, rsls, seq=seq, dts=dts, delta=tr.delta,
-                                               comparison=comparison, view=self.view, **tag)
+                                               comparison=comparison, timing=timing, tag_k=tr.tag_k, view=self.view, **tag)
             if self.logger is not None:
                 if filtered is not None:
                     self.filtered_tags.add(mac)

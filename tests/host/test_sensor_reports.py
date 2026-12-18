@@ -348,7 +348,7 @@ class SensorReportTests(unittest.TestCase):
                     with (patch.object(realtime_session, "open_serial_port", return_value=connection),
                           redirect_stdout(io.StringIO())):
                         realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
-                    tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0)
+                    tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0, fsl=-76.0)
                     self.assertEqual(connection.commands, [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"STAT\r", b"CIR 0\r"])
                     self.assertTrue(connection.closed)
                 counts, accel, latest = log.status()

@@ -59,10 +59,10 @@ def process_position_report(name, line, tracker, *, received_ns=None, metrics=No
     report = wire.parse_rx(line) if isinstance(line, bytes) else parse_listener_report(line)
     if report is None:
         return None
-    ts, frame, rsl, _ = report
+    ts, frame, rsl, fsl = report
     if metrics is not None:
         metrics.elapsed("parse_us", started, name, frame[I_SEQ])
-    observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl)
+    observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl, fsl=fsl)
     if received_ns is not None:
         observation['received_ns'] = received_ns
     tracker.on_lstn(**observation)

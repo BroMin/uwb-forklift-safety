@@ -367,7 +367,7 @@ class WebViewer:
             return dict(selection=chain.selection, revision=self.filter_revision)
 
     def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, seq=None, dts=None, delta=0.,
-                    comparison: tuple[float, float, float] | None = None,
+                    comparison: tuple[float, float, float] | None = None, timing=None, tag_k=None,
                     view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
