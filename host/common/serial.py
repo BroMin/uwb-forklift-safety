@@ -61,6 +61,13 @@ def unique_json_keys(pairs: list[tuple[str, object]]):
     return result
 
 
+def tag_address(value: object) -> int | None:
+    """등록표의 10진수 MAC을 태그 주소 범위로 검증한다."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}", value):
+        value = int(value)
+    return value if type(value) is int and 2 <= value <= 65534 else None
+
+
 def tag_display_names(group: str, path: Path = SERIAL_MAP) -> dict[int, str]:
     """지정한 장치 그룹에서 Blink MAC이 유일한 태그의 등록 ID를 읽는다."""
     try:
@@ -76,18 +83,17 @@ def tag_display_names(group: str, path: Path = SERIAL_MAP) -> dict[int, str]:
             continue
         if not role.upper().startswith("TAG") and entry.get("MODE") != "SIMPLETX":
             continue
-        mac = entry.get("MAC", 2 if role == "TAG" else None)
-        if isinstance(mac, str) and re.fullmatch(r"[0-9]{1,5}", mac):
-            mac = int(mac)
-        if type(mac) is int and 2 <= mac <= 65534:
+        mac = tag_address(entry.get("MAC", 2 if role == "TAG" else None))
+        if mac is not None:
             names[mac].append(role)
     return {mac: roles[0] for mac, roles in names.items() if len(roles) == 1}
 
 
-def load_serial_map(path: Path, warnings: list[str]):
+def load_serial_map(path: Path, warnings: list[str], *, tag_macs: dict | None = None):
     """
     일련번호표에서 그룹·역할별 J9/J20 번호와 등록 MODE를 읽음
     path: 등록표 경로, warnings: 읽기·검증 경고를 추가할 목록
+    tag_macs: 스캔 시 그룹·역할별로 명시된 MAC을 받을 선택적 사전
     반환: {(그룹, 역할): (J9 번호, J20 번호)}, {(그룹, 역할): MODE}
     """
     #[1]: 등록표를 열고 JSON 객체인지 확인함
@@ -126,6 +132,8 @@ def load_serial_map(path: Path, warnings: list[str]):
                 numbers.append(number)
             #---[2-2]: 번호 쌍과 등록된 MODE를 각각 보관함
             serial_map[group, role] = tuple(numbers)
+            if tag_macs is not None and "MAC" in entry:
+                tag_macs[group, role] = tag_address(entry["MAC"])
             if entry.get("MODE") not in (None, "", "-"):
                 mode_values[group, role] = entry["MODE"]
         # 같은 그룹 안에서 동일한 포트 종류와 번호를 둘 이상의 역할에 등록했는지 확인함

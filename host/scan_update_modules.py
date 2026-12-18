@@ -20,13 +20,13 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.common import telemetry as wire
-from host.common.constants import BAUD
+from host.common.constants import BAUD, TAG_MAC
+from host.common.protocol import frame_sync_id
 from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
 
 #[1]: 장치 모드와 시리얼 응답 형식
-TAG_MAC = 0x0002
 IDLE_APPS = ("NONE", "IDLE")
 MODE_CHOICES = {
     "1": ("LISTENER", False),
@@ -42,6 +42,7 @@ REGISTERED_MODES = {
 }
 STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"(?:Info|RX Events)":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
+TAGID = re.compile(rb'(?:^|\r)TAGID:\s*([0-9]{1,5})\r?$')
 TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}(?: ID=[0-9a-fA-F]{8})?|(TIMEOUT))\r?$')
 LSTN = re.compile(
     rb'JS(?P<length>[0-9a-fA-F]{4})(?P<payload>\{"LSTN":\['
@@ -61,6 +62,7 @@ class Traffic:
     malformed: int = 0
     imu_samples: int = 0
     tag_sequences: set[tuple[int, int]] = field(default_factory=set)
+    blinks: Counter = field(default_factory=Counter)
 
     @property
     def tag_observed(self):
@@ -73,6 +75,8 @@ class Traffic:
         self.rx[source] += 1
         if source is not None and TAG_MAC <= source < 65535 and len(frame) >= 21:
             self.tag_sequences.add((source, frame[2]))
+            if frame_sync_id(frame) is not None:
+                self.blinks[source] += 1
 
 
 class SerialReader:
@@ -87,6 +91,7 @@ class SerialReader:
         self.info = None
         self.lstat = None
         self.sync_master = None
+        self.tag_mac = None
         self.traffic = Traffic()
 
     @property
@@ -144,6 +149,11 @@ class SerialReader:
             return
         if match := SYNCM.search(line):
             self.sync_master = match[1] == b"1"
+            return
+        if match := TAGID.search(line):
+            mac = int(match[1])
+            if TAG_MAC <= mac < 65535:
+                self.tag_mac = mac
             return
         if b'"LSTN":' in line or b'"TS40":' in line or b"TXTS:" in line:
             self.traffic.malformed += 1
@@ -209,6 +219,7 @@ class Result:
     problem: str = ""
     lstat_start: dict | None = None
     lstat_end: dict | None = None
+    tag_mac: int | None = None
 
 
 def query_with_retry(reader, command, response, timeout):
@@ -240,6 +251,8 @@ def probe(serial, result, args):
                     result.problem = f"다른 장치의 STAT 응답 ({result.device})"
                     return result
                 result.app = reader.app
+                if result.app == "SIMPLETX":
+                    query_with_retry(reader, b"TAGID", "tag_mac", args.timeout)
                 if result.app == "LISTENER":
                     state = reader.info.get("Sync Master")
                     if isinstance(state, bool):
@@ -255,6 +268,8 @@ def probe(serial, result, args):
 
             while monotonic() < observation_end:
                 reader.read()
+            if result.app == "SIMPLETX":
+                result.tag_mac = reader.tag_mac
             if result.lstat_start is not None and reader.query(b"LSTAT", "lstat", min(args.timeout, 0.5)):
                 result.lstat_end = reader.lstat
             if result.app == "LISTENER" and result.sync_master is None:
@@ -286,12 +301,16 @@ def is_operating(result, tag_observed):
     return result.app == "SIMPLETX" and tag_observed
 
 
-def result_fields(index, result, tag_observed, use_color, *, codes=()):
+def result_fields(index, result, tag_observed, use_color, *, codes=(), mac_label="", warning=""):
     mode = mode_label(result.app, result.sync_master) if result.app else "모드 미확인"
+    if mac_label:
+        mode += " " + mac_label
     if not result.app or result.problem:
         status, color = "통신 미확인", 31
     elif result.app in IDLE_APPS:
         status, color = "통신 정상", 32
+    elif warning:
+        status, color = warning, 33
     elif is_operating(result, tag_observed):
         status, color = "정상 작동 중", 32
     else:
@@ -539,6 +558,7 @@ class Scan:
     confirmed: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
     serial_map: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     registered_modes: dict[str, tuple[str, bool | None]] = field(default_factory=dict)
+    tag_macs: dict[tuple[str, str], int | None] = field(default_factory=dict)
 
 
 def registered_port_codes(serial_map, port_index):
@@ -626,12 +646,13 @@ def probe_rows(serial, rows, args):
 
 def scan_ports(serial, j9_ports, rows, args):
     warnings = []
-    serial_map, mode_values = load_serial_map(SERIAL_MAP, warnings)
+    tag_macs = {}
+    serial_map, mode_values = load_serial_map(SERIAL_MAP, warnings, tag_macs=tag_macs)
     j20_ports = {row.port: row.serial_number for row in rows if row.port}
     matches = confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
     registered_modes = resolve_registered_modes(serial_map, mode_values, warnings)
     return Scan(results=probe_rows(serial, rows, args), warnings=warnings, j9_ports=j9_ports,
-                confirmed=matches, serial_map=serial_map, registered_modes=registered_modes)
+                confirmed=matches, serial_map=serial_map, registered_modes=registered_modes, tag_macs=tag_macs)
 
 
 def detect_ports(list_ports, selected=None):
@@ -666,7 +687,7 @@ def refresh_serial_status(serial, list_ports, scan, args):
     rows = []
     for previous in scan.results:
         row = replace(previous, app="", device="", sync_master=None, traffic=Traffic(), problem="",
-                      lstat_start=None, lstat_end=None)
+                      lstat_start=None, lstat_end=None, tag_mac=None)
         if row.serial_number:
             candidates = j20_by_serial[row.serial_number]
         else:
@@ -738,6 +759,33 @@ def diagnostic_lines(result):
     return lines
 
 
+def tag_diagnosis(result, scan, connected, registered):
+    """태그의 J20 조회값과 등록값을 비교하고 주소만으로 구분할 수 없는 이유를 표시한다."""
+    mac = result.tag_mac
+    number = j20_serial_number(result.serial_number)
+    entries = [key for key, (_, sn) in scan.serial_map.items() if number and sn == number]
+    expected = {scan.tag_macs[key] for key in entries if key in scan.tag_macs}
+    labels = [str(value) for value in sorted(expected - {None})]
+    if None in expected:
+        labels.append("오류")
+    label = f"MAC {mac or '?'} (등록 {', '.join(labels) or '없음'})"
+
+    warnings = []
+    if mac is None:
+        warnings.append("TAGID 조회 실패 · UWB 미확인")
+    elif connected[mac] > 1:
+        warnings.append("실제 MAC 중복 · 송신원 구분 불가")
+    if None in expected:
+        warnings.append("등록 MAC 오류")
+    if len(expected) > 1:
+        warnings.append("J20 등록 MAC 충돌")
+    elif mac is not None and expected and None not in expected and mac not in expected:
+        warnings.append("등록 MAC 불일치")
+    if any(registered[group, scan.tag_macs.get((group, role))] > 1 for group, role in entries):
+        warnings.append("등록 MAC 중복")
+    return label, " · ".join(warnings)
+
+
 def print_scan(scan):
     use_color = sys.stdout.isatty()
     j9_codes = registered_port_codes(scan.serial_map, 0)
@@ -749,16 +797,31 @@ def print_scan(scan):
                 for index, (port, serial) in enumerate(scan.j9_ports.items(), 1)])
 
     results = scan.results
-    # Multiple connected tags need an explicit MAC to USB serial number mapping.
-    tag_observed = sum(result.app == "SIMPLETX" for result in results) == 1 and any(
-        result.app == "LISTENER" and not result.problem and result.traffic.tag_observed for result in results
-    )
-    print("\n<J20>")
-    print_rows([result_fields(index, result, tag_observed, use_color,
-                              codes=j20_codes.get(j20_serial_number(result.serial_number), ()))
-                for index, result in enumerate(results, 1)])
-
     listeners = [row for row in results if row.app == "LISTENER" and not row.problem]
+    connected = Counter(row.tag_mac for row in results if row.app == "SIMPLETX" and row.tag_mac is not None)
+    registered = Counter((group, mac) for (group, _), mac in scan.tag_macs.items() if mac is not None)
+    observed = {mac for row in listeners for mac in row.traffic.blinks}
+    print("\n<J20>")
+    rows = []
+    for index, result in enumerate(results, 1):
+        codes = j20_codes.get(j20_serial_number(result.serial_number), ())
+        label = warning = ""
+        if result.app == "SIMPLETX":
+            label, warning = tag_diagnosis(result, scan, connected, registered)
+        rows.append(result_fields(index, result, result.tag_mac in observed, use_color,
+                                  codes=codes, mac_label=label, warning=warning))
+    print_rows(rows)
+
+    if listeners and (connected or observed):
+        print("\n<MAC별 Blink 수신 · 앵커별 관측 건수>")
+        for mac in sorted(connected.keys() | observed):
+            counts = []
+            for row in listeners:
+                codes = j20_codes.get(j20_serial_number(row.serial_number))
+                name = format_module_codes(codes, use_color) if codes else row.port
+                counts.append(f"{name} {row.traffic.blinks[mac]}건")
+            print(f"  MAC {mac}  " + "  ".join(counts))
+
     if listeners:
         print("\n<앵커 진단 · 관측 구간 증가량 · 상태는 종료 시점 · ?는 미확인>")
         for row in listeners:

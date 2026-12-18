@@ -184,6 +184,11 @@ class MultiTagTests(unittest.TestCase):
         reader.process_line(uw1(wire.TX, bytes(9)))
         reader.process_line(uw1(wire.RX, body)[:-1])
         self.assertEqual(reader.traffic.rx[300], 1)
+        self.assertEqual(reader.traffic.blinks, {300: 1})
+        reader.traffic.receive(header(7, 300) + bytes(34))
+        reader.traffic.receive(blink(2, 7, 1, 10, 3))
+        reader.traffic.receive(blink(2, 7, 1, 10, 4))
+        self.assertEqual(reader.traffic.blinks, {300: 1, 2: 2})
         self.assertTrue(reader.traffic.tag_observed)
         self.assertEqual((reader.traffic.tx, reader.traffic.malformed), (1, 1))
 

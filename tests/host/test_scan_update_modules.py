@@ -62,6 +62,8 @@ class MockBoard:
         elif command == "STOP":
             if not self.ignore_stop:
                 self.pending = "NONE"
+        elif command == "TAGID" and self.app == "SIMPLETX":
+            self.output += b"TAGID\rTAGID: 300\r\n"
         elif command in self.apps:
             if self.app != "NONE":
                 raise AssertionError("App start sent before confirming idle")
@@ -214,7 +216,9 @@ class ModeChangeTests(unittest.TestCase):
         master = diagnose.Result("COM5", app="LISTENER", sync_master=True)
         master.traffic.tx = 125
         master.traffic.rx[2] = 31
-        results = {"COM3": self.module, "COM4": diagnose.Result("COM4", app="NONE"), "COM5": master}
+        master.traffic.blinks[2] = 31
+        tag = diagnose.Result("COM3", app="SIMPLETX", tag_mac=2)
+        results = {"COM3": tag, "COM4": diagnose.Result("COM4", app="NONE"), "COM5": master}
         argv = ["scan_update_modules.py", "--port", "COM3", "--port", "COM4", "--port", "COM5", "--scan-only"]
         with (patch.dict(sys.modules, modules),
               patch.object(sys, "argv", argv),
@@ -226,7 +230,7 @@ class ModeChangeTests(unittest.TestCase):
         fields = [" | ".join(field.strip() for field in line.split(" | "))
                   for line in output.getvalue().splitlines() if line.startswith("[")]
         self.assertEqual(fields, [
-            "[1]: N/A | S/N: N/A | COM3 | SIMPLETX (태그) | 정상 작동 중",
+            "[1]: N/A | S/N: N/A | COM3 | SIMPLETX (태그) MAC 2 (등록 없음) | 정상 작동 중",
             "[2]: N/A | S/N: N/A | COM4 | NONE (대기) | 통신 정상",
             "[3]: N/A | S/N: N/A | COM5 | LISTENER (앵커, 동기 마스터 켜짐) | 정상 작동 중",
         ])
@@ -342,6 +346,73 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1]))
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
         self.assertEqual(separator_positions(confirmed_rows[0]), separator_positions(confirmed_rows[1]))
+
+
+class TagDiagnosticsTests(unittest.TestCase):
+    def test_probe_reads_tagid_without_writing_an_address(self):
+        board = MockBoard()
+        serial = SimpleNamespace(Serial=lambda **options: board, SerialException=OSError)
+        args = SimpleNamespace(baud=230400, timeout=0.5, seconds=0)
+        tag = diagnose.probe(serial, diagnose.Result("COM7"), args)
+        self.assertEqual(board.commands, ["STAT", "TAGID"])
+        self.assertEqual(tag.tag_mac, 300)
+        reader = diagnose.SerialReader(None)
+        for line in (b"TAGID: 1", b"TAGID: 65535", b"TAGID: 2 3", b"TAGID 2"):
+            reader.process_line(line)
+            self.assertIsNone(reader.tag_mac)
+        reader.process_line(b"TAGID: 65534\r")
+        self.assertEqual(reader.tag_mac, 65534)
+
+    def setUp(self):
+        self.tags = [diagnose.Result("COM7", "C3C960C24C28", app="SIMPLETX", tag_mac=2),
+                     diagnose.Result("COM8", "C3460AB0BB49", app="SIMPLETX", tag_mac=300)]
+        self.rx = [diagnose.Result(port, app="LISTENER", sync_master=False) for port in ("COM1", "COM2")]
+        self.registry = {"PI4": {"TAG1": {"J20": self.tags[0].serial_number.lower(), "MAC": "2"},
+                                 "TAG2": {"J20": self.tags[1].serial_number, "MAC": 300}}}
+        self.rx[0].traffic.blinks[2] = 12
+        self.rx[1].traffic.blinks[2] = 13
+
+    def render(self):
+        source = SimpleNamespace(read_text=lambda **kw: json.dumps(self.registry))
+        with (patch.object(diagnose, "SERIAL_MAP", source),
+              patch.object(diagnose, "probe_rows", side_effect=lambda serial, rows, args: rows),
+              redirect_stdout(io.StringIO()) as output):
+            scan = diagnose.scan_ports(None, {}, self.tags + self.rx, None)
+            diagnose.print_scan(scan)
+        return output.getvalue()
+
+    def test_each_tag_requires_its_own_blink_and_keeps_anchor_counts_separate(self):
+        self.rx[0].traffic.blinks[5] = 4
+        text = self.render()
+        self.assertRegex(text, r"PI4-TAG1 .*MAC 2 \(등록 2\).*정상 작동 중")
+        self.assertRegex(text, r"PI4-TAG2 .*MAC 300 \(등록 300\).*UWB 미확인")
+        self.assertIn("MAC 2  COM1 12건  COM2 13건", text)
+        self.assertIn("MAC 300  COM1 0건  COM2 0건", text)
+        self.assertIn("MAC 5  COM1 4건  COM2 0건", text)
+        self.rx[1].traffic.blinks[300] = 6
+        self.assertRegex(self.render(), r"PI4-TAG2 .*정상 작동 중")
+        self.rx[1].problem = "시리얼 오류"
+        self.assertRegex(self.render(), r"PI4-TAG2 .*UWB 미확인")
+
+    def test_duplicate_and_mismatched_addresses_do_not_confirm_a_tag(self):
+        self.tags[1].tag_mac = 2
+        text = self.render()
+        self.assertEqual(text.count("실제 MAC 중복"), 2)
+        self.assertRegex(text, r"PI4-TAG2 .*등록 MAC 불일치")
+        self.assertNotIn("정상 작동 중", text)
+        self.tags[1].tag_mac = 300
+        self.rx[1].traffic.blinks[300] = 1
+        self.registry["PI4"]["TAG2"]["MAC"] = 2
+        self.assertEqual(self.render().count("등록 MAC 중복"), 2)
+        self.registry["PI4"]["TAG2"]["MAC"] = True
+        self.assertRegex(self.render(), r"PI4-TAG2 .*등록 MAC 오류")
+
+    def test_missing_tagid_never_uses_registry_or_another_blink_as_proof(self):
+        self.tags = self.tags[:1]
+        self.tags[0].tag_mac = None
+        text = self.render()
+        self.assertIn("TAGID 조회 실패 · UWB 미확인", text)
+        self.assertNotIn("정상 작동 중", text)
 
 
 class ListenerDiagnosticsTests(unittest.TestCase):
