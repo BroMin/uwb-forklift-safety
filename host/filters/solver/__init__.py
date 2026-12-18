@@ -42,3 +42,5 @@ class SolverFrame:
     tag_k_m: float | None = None
     ant_delay_m: float | None = None
     comparison: tuple[float, float, float] | None = None
+    # needs_inference=True인 레이어에만 모델 ID → 앵커 → Result를 전달한다.
+    inference: dict | None = None

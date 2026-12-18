@@ -336,7 +336,7 @@ class RealtimeSession:
         self.logger  = None
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
-                                 controls=self.controls, filter_modules=filter_modules)
+                                 controls=self.controls, filter_modules=filter_modules, performance=performance)
         self.stop    = threading.Event()
         self.readers = []
         self.tag_thread = None

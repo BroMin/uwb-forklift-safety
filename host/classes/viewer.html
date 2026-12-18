@@ -281,14 +281,17 @@ b{font-weight:500;color:var(--strong)}
 #filter-diagnostics summary{cursor:pointer}
 #filter-diagnostics p{white-space:pre-line;font-variant-numeric:tabular-nums}
 #filter-diagnostics p:empty{display:none}
-#filter-list label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;
+:is(#filter-list,#network-list) label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;
   gap:3px 8px;margin-bottom:6px;padding:8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);cursor:pointer}
-#filter-list label:has(:checked){background:var(--selected);border-color:var(--accent)}
-#filter-list h3{font-size:13px;margin:14px 0 6px;color:var(--secondary)}
-#filter-list label span{word-break:keep-all}
-#filter-list output{grid-column:2;line-height:16px;color:var(--muted);font-size:12px;
+:is(#filter-list,#network-list) label:has(:checked){background:var(--selected);border-color:var(--accent)}
+:is(#filter-list,#network-list) h3{font-size:13px;margin:14px 0 6px;color:var(--secondary)}
+:is(#filter-list,#network-list) label span{word-break:keep-all}
+:is(#filter-list,#network-list) output{grid-column:2;line-height:16px;color:var(--muted);font-size:12px;
   font-variant-numeric:tabular-nums;white-space:nowrap}
-#filter-list input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+:is(#filter-list,#network-list) input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+#network-panel{margin-top:16px;border-top:1px solid var(--border)}
+#network-panel h3{margin:12px 0 6px;font-size:13px}
+#network-message{display:block;color:var(--message);margin-top:6px}
 #filter-code{box-sizing:border-box;width:100%;margin-top:5px}
 #filter-form button,#filter-code{font:inherit;color:inherit;background:var(--control);
   padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
@@ -478,6 +481,13 @@ b{font-weight:500;color:var(--strong)}
       </div>
       <output id=filter-message role=status></output>
       <output id=filter-error role=status></output>
+      <section id=network-panel hidden>
+        <h3>CIR 신경망</h3>
+        <p>선택한 모델은 각각 독립적으로 실행됩니다. 측위는 추론을 기다리지 않습니다.</p>
+        <div id=network-list></div>
+        <button type=button id=network-apply>신경망 적용</button>
+        <output id=network-message role=status></output>
+      </section>
       <details id=filter-diagnostics>
         <summary>필터 상태</summary>
         <p id=signal-validity></p>
@@ -1554,6 +1564,7 @@ const filterMessage=document.getElementById('filter-message');
 const filterError=document.getElementById('filter-error');
 const recordedButton=document.getElementById('filter-recorded');
 const filterModules=FILTER_CATALOG_JSON;
+const networkModules=NETWORK_CATALOG_JSON;
 const filterColumn=document.getElementById('filters');
 const diagnostics=document.getElementById('filter-diagnostics');
 const validityText=document.getElementById('signal-validity'),ekfText=document.getElementById('range-ekf');
@@ -1618,7 +1629,54 @@ if(!filterModules.length){
   filterForm.querySelector('[type=submit]').hidden=true;
   document.getElementById('filter-reset').hidden=true;
 }
+let networkDirty=false;
+if(networkModules.length && duration===null){
+  const panel=document.getElementById('network-panel');
+  const message=document.getElementById('network-message');
+  const button=document.getElementById('network-apply');
+  panel.hidden=false;
+  for(const item of networkModules){
+    const row=document.createElement('label');
+    const input=document.createElement('input');
+    input.type='checkbox';
+    input.checked=true;
+    input.onchange=event=>{
+      event.stopPropagation();
+      networkDirty=true;
+      message.textContent='신경망 적용을 눌러 변경하세요.';
+    };
+    item.check=input;
+    row.title=item.key+'.py';
+    row.append(input,document.createTextNode(item.title));
+    document.getElementById('network-list').append(row);
+  }
+  button.onclick=async()=>{
+    button.disabled=true;
+    for(const item of networkModules)item.check.disabled=true;
+    try{
+      const response=await fetch('/networks',{method:'POST',
+        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
+        body:JSON.stringify(networkModules.filter(m=>m.check.checked).map(m=>m.key)),
+        signal:AbortSignal.timeout(5000)});
+      if(response.status===403)filterCodeRow.hidden=false;
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error??'신경망 설정 실패');
+      networkDirty=false;
+      message.textContent='실행 중인 모델 '+result.selection.length+'개';
+      graphRevision=-1;
+      refresh();
+    }catch(error){
+      message.textContent=error.message;
+    }finally{
+      button.disabled=false;
+      for(const item of networkModules)item.check.disabled=false;
+    }
+  };
+}
 function updateFilterPanel(frame){
+  if(!networkDirty && frame.active_networks){
+    for(const item of networkModules)if(item.check)item.check.checked=frame.active_networks.includes(item.key);
+  }
   const current=frame.filters;
   const selection=current?.selection??[];
   const key=JSON.stringify([frame.filter_revision,current?.recorded,selection]);

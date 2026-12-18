@@ -82,8 +82,10 @@ class FilterChain:
         self.factories = {k: modules[k][1] for k in self.selection}
         self.legacy_keys = {k for k in self.position_keys if not issubclass(self.factories[k], PositionFilter)}
         self.needs_motion = any(getattr(cls, 'needs_motion', False) for cls in self.factories.values())
-        self.needs_sensors = self.needs_motion or any(getattr(cls, 'sensors', False) for cls in self.factories.values())
-        self.needs_cir = any(getattr(cls, 'needs_cir', False) for cls in self.factories.values())
+        full = any(getattr(cls, 'sensors', False) for cls in self.factories.values())
+        self.needs_sensors = self.needs_motion or full
+        self.needs_inference = any(getattr(cls, 'needs_inference', False) for cls in self.factories.values())
+        self.needs_cir = self.needs_inference or full or any(getattr(cls, 'needs_cir', False) for cls in self.factories.values())
         self.instances = {}
         self.previous = {}
         self.times = {k: [0, 0] for k in self.selection}
@@ -119,13 +121,16 @@ class FilterChain:
                 inputs = {'blink_cir': deepcopy(sensors.get('blink_cir', {}))}
             else:
                 inputs = None
-            result = layer.process(replace(frame, sensors=inputs))
+            inference = None
+            if getattr(layer, 'needs_inference', False):
+                inference = {key: rows.copy() for key, rows in (frame.inference or {}).items()}
+            result = layer.process(replace(frame, sensors=inputs, inference=inference))
             if result is None:
                 return None
             if type(result) is not type(frame) or (result.tag_mac, result.wall_s, result.blink_seq) != (
                     frame.tag_mac, frame.wall_s, frame.blink_seq):
                 raise ValueError('입력 식별자 또는 반환 형식 오류')
-            result = replace(result, sensors=sensors)
+            result = replace(result, sensors=sensors, inference=frame.inference)
             if isinstance(frame, PositionFrame):
                 if result.master_distance_m != frame.master_distance_m:
                     raise ValueError('측위 결과 필터는 좌표만 변경할 수 있습니다.')
@@ -152,7 +157,7 @@ class FilterChain:
             self.times[stage][1] += 1
 
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None, *,
-            timing=None, tag_k=None, comparison=None):
+            timing=None, tag_k=None, comparison=None, inference=None):
         """보정된 관측 한 건을 순서대로 처리해 (x, y, 마스터 거리)[m] 또는 None을 반환한다."""
         stage = '입력'
         self.solver_ranges.pop(mac, None)
@@ -167,7 +172,7 @@ class FilterChain:
                 frame = SolverFrame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), (x, y),
                                     d1, sensors, original_ranges_m=ranges, tdoa_counts=tuple(dts) if dts is not None else (),
                                     timing=timing, tag_k_m=tag_k, ant_delay_m=delta if dts is not None else None,
-                                    comparison=comparison)
+                                    comparison=comparison, inference=inference)
                 for key in ('cir_wls.py', 'range_ekf.py'):
                     if key in self.instances[mac]:
                         self.instances[mac][key].status = None
@@ -182,7 +187,7 @@ class FilterChain:
                                                     for d, ok in zip(frame.ranges_m, used))
 
             #[2]: 측위 결과 필터링. 새 좌표 모듈에는 앵커별 관측을 넘기지 않는다.
-            point = PositionFrame(mac, wall, seq, (x, y), d1, sensors)
+            point = PositionFrame(mac, wall, seq, (x, y), d1, sensors, inference)
             for stage in self.position_keys:
                 if stage not in self.legacy_keys:
                     point = self._process(stage, point)
@@ -201,7 +206,7 @@ class FilterChain:
                             self.legacy_solver = make_xy_solver(self.positions)
                         frame = replace(frame, xy_m=tuple(self.legacy_solver(np.asarray(frame.ranges_m, dtype=float))))
                     frame = replace(frame, master_distance_m=frame.ranges_m[0])
-                point = PositionFrame(mac, wall, seq, frame.xy_m, frame.master_distance_m, frame.sensors)
+                point = PositionFrame(mac, wall, seq, frame.xy_m, frame.master_distance_m, frame.sensors, inference)
             x, y = map(float, point.xy_m)
             distance = None if point.master_distance_m is None else float(point.master_distance_m)
             if not isfinite(x) or not isfinite(y) or (distance is not None and not isfinite(distance)):

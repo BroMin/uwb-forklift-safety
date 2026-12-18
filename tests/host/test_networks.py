@@ -2,7 +2,13 @@
 
 from base64 import b64encode
 from threading import Event
+import time
 import unittest
+
+from host.classes.web_viewer import WebViewer
+from host.common.positioning import BlinkTiming
+from host.filters.position import PositionFilter
+from host.filters.solver import SolverFilter
 
 import numpy as np
 
@@ -95,3 +101,44 @@ class TestNetworks(unittest.TestCase):
         self.assertIsNone(runner.lookup(key))
         with self.assertRaises(ValueError):
             Output('cir_iq', (None,)).validate([1, 2, 3])
+
+    def test_live_inference_is_shared_only_for_matching_sample(self):
+        seen = []
+
+        class Probe:
+            needs_inference = True
+            sensors = True
+
+            def process(self, frame):
+                seen.append(frame.inference['dummy_mlp'].pop('RX1', None))
+                return frame
+
+        class Before(Probe, SolverFilter):
+            pass
+
+        class After(Probe, PositionFilter):
+            pass
+
+        viewer = WebViewer(parse_run_config(DEFAULT_RUN_CONFIG),
+                           filter_modules={'pre': ('pre', Before), 'post': ('post', After)})
+        try:
+            viewer.set_filters(['pre', 'post'])
+            viewer.publish_binary_cir(2, 'RX1', sample())
+            end = time.monotonic()+3
+            while not viewer.networks.status()['dummy_mlp']['completed'] and time.monotonic() < end:
+                time.sleep(.005)
+            for stamp in (98, 99):
+                timing = BlinkTiming(42, (stamp, 2, 3, 4), (0, 0, 0, 0))
+                viewer.publish_fix(100.03, 1, 1, 1, [-62]*4, seq=7, dts=[1, 2, 3], timing=timing)
+            self.assertIsNotNone(seen[0])
+            self.assertIs(seen[0], seen[1])
+            self.assertEqual(seen[2:], [None, None])
+            with self.assertRaises(ValueError):
+                viewer.set_networks(['unknown'])
+            viewer.set_networks([])
+            self.assertEqual(viewer.snapshot()['active_networks'], [])
+            self.assertFalse(viewer.networks.match(2, {'RX1': sample()})['dummy_mlp'])
+            viewer.set_networks(['dummy_mlp'])
+            self.assertFalse(viewer.networks.match(2, {'RX1': sample()})['dummy_mlp'])
+        finally:
+            viewer.close()

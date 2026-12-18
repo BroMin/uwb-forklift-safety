@@ -18,6 +18,7 @@ from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
+from ..networks.runtime import Networks
 from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
 from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
@@ -281,6 +282,9 @@ class LogPlayback:
                 if (cached is None or cached[0] != selection or end < cached[1]
                         or (not recorded and cached[2].modules is not modules)):
                     chain = None if recorded else FilterChain(selection, tag.config or config, modules, solver=solver)
+                    if chain and chain.needs_inference:
+                        # 실행할 코드는 로컬 설정에서만 가져온다.
+                        chain.replay_networks = Networks(getattr(config, 'neural_networks', []))
                     history = TagHistory(limit)
                     start = 0
                 else:
@@ -324,17 +328,22 @@ class LogPlayback:
     def _recalculate(self, chain, history, mac, start, end):
         """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
         def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None):
+            inference = None
             sensors = {} if chain.needs_cir else None
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
-                state = self._snapshot(wall - self.start_time, point_limit=1, imu_since=previous)
-                sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu, state['cir'])
+                sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu)
             if chain.needs_cir:
                 sensors['blink_cir'] = {
-                    k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl)
-                    for k, rsl in zip(chain.anchors, rsls)} if self.binary else {}
+                    k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl,
+                                 timing.rx[i] if timing else None)
+                    for i, (k, rsl) in enumerate(zip(chain.anchors, rsls))} if self.binary else {}
+                if chain.needs_sensors:
+                    sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
+                if chain.needs_inference:
+                    inference = chain.replay_networks.match(mac, sensors['blink_cir'], replay=True)
             value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
-                              timing=timing, tag_k=tag_k, comparison=comparison)
+                              timing=timing, tag_k=tag_k, comparison=comparison, inference=inference)
             observed = (tag_k, delta, chain.solver_ranges.get(mac)) if chain.solver_keys and dts is not None else None
             history.append_filtered(wall, value, solver=observed)
 

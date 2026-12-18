@@ -29,6 +29,7 @@ from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payl
 from ..filters import FilterChain, filter_groups, load_filters
 from ..stages.loading import load_stage
 from ..filters.base import CIR_HISTORY, match_cir
+from ..networks.runtime import Networks
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
@@ -99,15 +100,15 @@ def imu_window(samples, wall: float, since=None) -> dict:
     return dict(samples=rows, latest=samples[end - 1] if end else None)
 
 
-def filter_sensors(wall, previous, imu, anchors, cir):
-    """관측 시각까지 새로 들어온 IMU와 가장 최근 CIR을 복사해 필터와 원본을 분리한다."""
+def filter_sensors(wall, previous, imu, anchors):
+    """관측 시각까지 새로 들어온 원본 IMU를 복사한다."""
     def batch(samples):
         rows = imu_window(samples, wall, previous)['samples']
         return [{k: v for k, v in row.items() if k not in ('xyz_filtered_mg', 'speed_mps', 'auto_zero')}
                 for row in rows if previous is None or row['wall_s'] > previous]
 
     return deepcopy(dict(imu=batch(imu), anchor_imu={k: batch(v) for k, v in anchors.items()},
-                         cir={k: row for k, row in cir.items() if row['wall_s'] <= wall}))
+                         cir={}))
 
 
 def twr_window(points, wall: float) -> list:
@@ -336,7 +337,7 @@ class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
-                 filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None):
+                 filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None, performance=None):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -361,6 +362,8 @@ class WebViewer:
         self.recording_id = recording_id
         self.live = playback is None if live is None else live
         self.controls = controls if self.live else None
+        self.performance = performance
+        self.networks = Networks(getattr(config, 'neural_networks', []) if self.live else [], performance)
         self.system_status = SystemStatus() if self.live else None
         self.config = config
         self._span    = span
@@ -386,7 +389,7 @@ class WebViewer:
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         catalog = [dict(key=k, title=self.filter_modules[k][0], group=group)
                    for group, keys in (('solver', solver_keys), ('position', position_keys)) for k in keys]
-        settings = {'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
+        settings = {'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
                                         maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
@@ -404,6 +407,14 @@ class WebViewer:
         if mac not in self._tags:
             self._tags[mac] = TagHistory(self._trail)
         return self._tags[mac]
+
+    def set_networks(self, selection):
+        """이미 로드된 모델만 활성화한다. 이전 요청의 늦은 결과는 폐기한다."""
+        with self._updates:
+            self.networks.select(selection)
+            self._graph_revision += 1
+            self._updates.notify_all()
+            return dict(selection=selection)
 
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
@@ -439,19 +450,24 @@ class WebViewer:
         k = getattr(self.config, 'tag_k_m', None) if tag_k is None else tag_k
         row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
         if chain and math.isfinite(wall):
-            sensors = None
+            sensors = inference = None
             if chain.needs_sensors or chain.needs_cir:
                 with self._updates:
                     tag = self._history(tag_mac)
                     sensors = {}
                     if chain.needs_sensors:
-                        sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu, tag._cir)
+                        sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu)
                     if chain.needs_cir:
                         sensors['blink_cir'] = {
-                            k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl)
-                            for k, rsl in zip(chain.anchors, rsls)}
+                            k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl,
+                                         timing.rx[i] if timing else None)
+                            for i, (k, rsl) in enumerate(zip(chain.anchors, rsls))}
+                        if chain.needs_sensors:
+                            sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
+                if chain.needs_inference:
+                    inference = self.networks.match(tag_mac, sensors['blink_cir'])
             result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
-                               timing=timing, tag_k=tag_k, comparison=comparison)
+                               timing=timing, tag_k=tag_k, comparison=comparison, inference=inference)
         with self._updates:
             tag = self._history(tag_mac)
             self._graph_revision += 1
@@ -550,6 +566,7 @@ class WebViewer:
             return
         with self._updates:
             self._history(mac).append_cir(anchor, record)
+            self.networks.submit(mac, anchor, record)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -564,6 +581,7 @@ class WebViewer:
                 tag = self._history(row.get('tag_mac', 2))
             if kind == 'cir':
                 tag.append_cir(anchor, record)
+                self.networks.submit(row.get('tag_mac', 2), anchor, record)
             elif kind == 'signal':
                 tag._signal[anchor] = record
             else:
@@ -751,6 +769,8 @@ class WebViewer:
                     state['filtered'], state['filtered_twr'] = series(tag._filtered, filtered)
                     state.update(filtered_rows=tag._filtered_rows, filtered_bad=tag._filtered_bad,
                                  filters=self.filters.status(mac))
+                if self.networks.runners:
+                    state['active_networks'] = [k for k, v in self.networks.runners.items() if v.enabled]
                 if self.filter_revision:
                     state['filter_revision'] = self.filter_revision
                 if compare:
@@ -795,6 +815,7 @@ class WebViewer:
 
     def close(self):
         """HTTP 요청 접수를 종료하고 포트와 서버 스레드를 정리한다."""
+        self.networks.close()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -854,7 +875,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         """같은 출처와 제어 코드를 검증한 뒤 호스트 필터와 장치 명령을 분리한다."""
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/imu-zero') or controls is None:
+        if self.path not in ('/controls', '/filters', '/networks', '/imu-zero') or controls is None:
             self.send_error(404)
             return
         try:
@@ -868,12 +889,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 self.send_control_result({'error': '실행 터미널의 장치 제어 코드를 입력하세요.'}, 403)
                 return
             length = int(self.headers.get('Content-Length', '0'))
-            limit = 16384 if self.path == '/filters' else 512
+            limit = 16384 if self.path in ('/filters', '/networks') else 512
             if not 0 < length <= limit or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
             body = json.loads(self.rfile.read(length))
             if self.path == '/imu-zero':
                 result = viewer.zero_imu(body)
+            elif self.path == '/networks':
+                result = viewer.set_networks(body)
             elif self.path == '/filters':
                 result = viewer.set_filters(body)
             else:
