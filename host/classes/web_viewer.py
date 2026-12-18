@@ -28,6 +28,7 @@ from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, filter_groups, load_filters, solver_phase
 from ..stages.loading import load_stage
+from ..filters.imu import ImuFilters, load_imu_filters
 from ..filters.base import CIR_HISTORY, match_cir
 from ..networks import Observation
 from ..networks._nlos import FIRST, LENGTH
@@ -294,7 +295,7 @@ def performance_record(snapshot: dict | None) -> dict | None:
 class TagHistory:
     """태그별 위치와 센서 이력. 앵커 자체 IMU는 모든 태그가 공유한다."""
 
-    def __init__(self, trail, performance=None):
+    def __init__(self, trail, performance=None, imu_filters=None):
         self._trail_limit = max(TRAIL_MAX, trail)
         self._points = deque()
         self._blink = None
@@ -302,7 +303,7 @@ class TagHistory:
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
-        self.motion = TagMotion(performance)
+        self.motion = TagMotion(performance, imu_filters)
         self._cir     = {}
         self._recent_cir = {anchor: deque(maxlen=CIR_HISTORY) for anchor in SENSOR_ANCHORS}
         self._signal  = {}
@@ -344,7 +345,8 @@ class WebViewer:
     """각 브라우저에 실시간 표본 또는 요청한 재생 시각의 표본을 제공한다."""
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
-                 filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None, performance=None):
+                 filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None, performance=None,
+                 imu_modules=None):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -389,7 +391,11 @@ class WebViewer:
         self._trail   = trail
         self._tags = {}
         self._anchor_imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
-        self.anchor_motion = {anchor: ImuMotion(performance) for anchor in SENSOR_ANCHORS}
+        self.imu_modules = (load_imu_filters(getattr(config, 'imu_filters', ['low_pass.py']))
+                            if imu_modules is None else imu_modules)
+        self.imu_filters = ImuFilters(self.imu_modules)
+        self.imu_revision = 0
+        self.anchor_motion = {k: ImuMotion(performance, self.imu_filters) for k in SENSOR_ANCHORS}
         self.record_zero = None
         self._performance = None
         self._updates = threading.Condition()
@@ -409,7 +415,9 @@ class WebViewer:
         catalog = [dict(key=k, title=self.filter_modules[k][0], group=group,
                         phase=solver_phase(self.filter_modules[k][1]) if group == 'solver' else 'position')
                    for group, keys in (('solver', solver_keys), ('position', position_keys)) for k in keys]
-        settings = {'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
+        imu_catalog = [dict(key=k, title=m.FILTER_NAME, group='imu', phase='imu',
+                            enabled=k in self.imu_filters.selection) for k, m in self.imu_modules.items()]
+        settings = {'IMU_CATALOG_JSON': imu_catalog, 'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
                                         maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
@@ -425,7 +433,7 @@ class WebViewer:
 
     def _history(self, mac):
         if mac not in self._tags:
-            self._tags[mac] = TagHistory(self._trail, self.performance)
+            self._tags[mac] = TagHistory(self._trail, self.performance, self.imu_filters)
         return self._tags[mac]
 
     def _preview_ready(self, source):
@@ -487,6 +495,32 @@ class WebViewer:
             self._graph_revision += 1
             self._updates.notify_all()
             return dict(selection=selection)
+
+    def set_imu_filters(self, selection):
+        """등록된 조합을 일괄 전환한다. 이전 원본은 보존하고 속력과 필터 이력만 초기화한다."""
+        if not isinstance(selection, list):
+            raise ValueError('IMU 필터 목록이 필요합니다.')
+        plan = ImuFilters(self.imu_modules, selection)
+        with self._updates:
+            if plan.selection != self.imu_filters.selection:
+                anchors = {k: ImuMotion(self.performance, plan) for k in self.anchor_motion}
+                tags = {k: TagMotion(self.performance, plan) for k in self._tags}
+                self.imu_filters, self.anchor_motion = plan, anchors
+                for mac, tag in self._tags.items():
+                    tag.motion = tags[mac]
+                # 응답 중인 이전 프레임을 건드리지 않고 원본 이력만 이어받는다.
+                def raw(series):
+                    return deque({k: v for k, v in row.items() if k not in
+                                  ('speed_mps', 'xyz_filtered_mg', 'auto_zero')} for row in series)
+
+                self._anchor_imu = {k: raw(v) for k, v in self._anchor_imu.items()}
+                for tag in self._tags.values():
+                    tag._tag_imu = raw(tag._tag_imu)
+                    tag._imu = {k: raw(v) for k, v in tag._imu.items()}
+                self.imu_revision += 1
+                self._graph_revision += 1
+                self._updates.notify_all()
+            return dict(selection=plan.selection, revision=self.imu_revision)
 
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
@@ -747,6 +781,13 @@ class WebViewer:
             options['tag_mac'] = int(query['tag'][0])
         if query.get('all') == ['1']:
             options['all_tags'] = True
+        if 'imu_filters' in query:
+            requested = json.loads(query['imu_filters'][0])
+            if not isinstance(requested, list):
+                raise ValueError('IMU 필터 목록이 필요합니다.')
+            options['imu_filters'] = ImuFilters(self.imu_modules, requested)
+        elif 'include_local_imu' in options:
+            options['imu_filters'] = ImuFilters(self.imu_modules)
         state = playback.snapshot(seconds, **options)
         if query.get('inference') == ['1'] and self.preview_models:
             with self._replay_lock:
@@ -787,7 +828,7 @@ class WebViewer:
                 # 같은 시각의 좌표와 예측별 제외 건을 구분하도록 유효한 좌표 수를 각각 추적한다.
                 compare = 'include_comparison' in options
                 others = sorted(k for k in self._tags if k != mac) if query.get('all') == ['1'] else []
-                scope = f'{self._history_id}:{self.filter_revision}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
+                scope = f'{self._history_id}:{self.imu_revision}:{self.filter_revision}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
                 history = query.get('history', [''])[0]
                 tracks = [tag] + [self._tags[k] for k in others]
                 counts = [n for h in tracks for n in (h._rows, h._comparison_rows, h._filtered_rows)]
@@ -858,6 +899,7 @@ class WebViewer:
                     state['filtered'], state['filtered_twr'] = series(tag._filtered, filtered)
                     state.update(filtered_rows=tag._filtered_rows, filtered_bad=tag._filtered_bad,
                                  filters=self.filters.status(mac))
+                state['imu_filters'] = self.imu_filters.status()
                 if self.networks.runners:
                     state['active_networks'] = [k for k, v in self.networks.runners.items() if v.enabled]
                 if self.filter_revision:
@@ -966,7 +1008,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         """같은 출처와 제어 코드를 검증한 뒤 호스트 필터와 장치 명령을 분리한다."""
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/networks', '/imu-zero') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero') or controls is None:
             self.send_error(404)
             return
         try:
@@ -980,12 +1022,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 self.send_control_result({'error': '실행 터미널의 장치 제어 코드를 입력하세요.'}, 403)
                 return
             length = int(self.headers.get('Content-Length', '0'))
-            limit = 16384 if self.path in ('/filters', '/networks') else 512
+            limit = 16384 if self.path in ('/filters', '/imu-filters', '/networks') else 512
             if not 0 < length <= limit or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
             body = json.loads(self.rfile.read(length))
             if self.path == '/imu-zero':
                 result = viewer.zero_imu(body)
+            elif self.path == '/imu-filters':
+                result = viewer.set_imu_filters(body)
             elif self.path == '/networks':
                 result = viewer.set_networks(body)
             elif self.path == '/filters':

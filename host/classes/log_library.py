@@ -18,6 +18,7 @@ from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
+from ..filters.imu import ImuFilters
 from ..networks.runtime import Networks
 from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
 from .zone import zone_state
@@ -82,6 +83,7 @@ class LogPlayback:
         self.filter_offsets = []
         self.recorded_filters = []
         self.filter_lock = Lock()
+        self.motion_lock = Lock()
         self.recalculation = None
         self.config = None
         self.tags = {TAG_MAC: self}
@@ -118,25 +120,45 @@ class LogPlayback:
         self._prepare_motion()
 
     def _prepare_motion(self):
-        """원본 표본 순서대로 한 번만 계산하여 재생·되감기에 같은 값을 사용한다."""
-        streams = dict(self.anchor_imu)
+        """기본 저역통과 결과를 준비한다. 로그에 든 파일명으로 모듈을 불러오지 않는다."""
+        self.motion_streams = dict(self.anchor_imu)
         for mac, tag in self.tags.items():
             master = self.config.master if self.config else next((k for k, v in tag.imu.items() if v), 'RX1')
             tag.motion_rows = tag.tag_imu or tag.imu[master]
-            streams[mac] = tag.motion_rows
-        for name, rows in streams.items():
+            self.motion_streams[mac] = tag.motion_rows
+        self.motion_plan = None
+        self._apply_motion(ImuFilters(), self.end_time)
+
+    def _apply_motion(self, plan, wall):
+        """조합이 바뀌면 처음부터, 전진 재생은 아직 처리하지 않은 표본까지만 계산한다."""
+        if (self.motion_plan is None or self.motion_plan.selection != plan.selection
+                or self.motion_plan.factories != plan.factories):
+            self.motion_plan = plan
+            self.motion_state = {}
+            for name in self.motion_streams:
+                motion = TagMotion(filters=plan) if name in self.tags else ImuMotion(filters=plan)
+                events = sorted(self.imu_zeros.get(name, ()), key=itemgetter(0))
+                self.motion_state[name] = (motion, events, 0, 0)
+            self.motion_until = -math.inf
+        if wall <= self.motion_until:
+            return
+        # 태그 자동 영점에서 같은 시각의 보드 속력을 사용할 수 있도록 앵커를 먼저 처리한다.
+        for name, rows in self.motion_streams.items():
             tag = self.tags.get(name)
-            motion = TagMotion() if tag else ImuMotion()
-            events = iter(sorted(self.imu_zeros.get(name, ()), key=itemgetter(0)))
-            event = next(events, None)
-            for row in rows:
-                while event and event[0] < row['wall_s']:
-                    motion.set_zero(event[1])
-                    event = next(events, None)
+            motion, events, event, start = self.motion_state[name]
+            end = bisect_right(rows, wall, key=itemgetter('wall_s'))
+            for i in range(start, end):
+                row = rows[i]
+                while event < len(events) and events[event][0] < row['wall_s']:
+                    motion.set_zero(events[event][1])
+                    event += 1
                 if tag:
+                    row.pop('auto_zero', None)
                     motion.update_tag(row, tag.points, self.anchor_imu)
                 else:
                     motion.update(row)
+            self.motion_state[name] = motion, events, event, end
+        self.motion_until = wall
 
     def _tag(self, mac):
         """파일, 앵커 IMU와 성능 지표를 공유하고 태그별 인덱스만 분리한다."""
@@ -332,7 +354,8 @@ class LogPlayback:
             sensors = {} if chain.needs_cir else None
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
-                sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu)
+                with self.motion_lock:
+                    sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu)
             if chain.needs_cir:
                 sensors['blink_cir'] = {
                     k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl,
@@ -441,11 +464,28 @@ class LogPlayback:
             return None
         return None
 
-    def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, **options):
+    def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, imu_filters=None, **options):
         """선택한 MAC의 상세 데이터와 같은 시각에 관측한 다른 태그들의 위치를 반환한다."""
         mac = tag_mac if tag_mac in self.tags else TAG_MAC
         tag = self.tags[mac]
-        state = tag._snapshot(seconds, blink_mac=mac, **options)
+        with self.motion_lock:
+            if not math.isfinite(seconds):
+                raise ValueError('재생 시각은 유한한 수여야 합니다.')
+            target = self.end_time if seconds >= self.duration else self.start_time + max(0., seconds)
+            self._apply_motion(imu_filters or ImuFilters(), target)
+            state = tag._snapshot(seconds, blink_mac=mac, **options)
+            if imu_filters is not None:
+                state['imu_filters'] = self.motion_plan.status()
+            # 다른 창이 조합을 바꾸더라도 이미 만든 응답은 바뀌지 않는다.
+            if 'imu' in state:
+                state['imu'] = [r.copy() for r in state['imu']]
+                if state['latest_imu']:
+                    state['latest_imu'] = state['latest_imu'].copy()
+            for group in ('anchor_imu', 'imu_by_anchor'):
+                for series in state.get(group, {}).values():
+                    series['samples'] = [r.copy() for r in series['samples']]
+                    if series['latest']:
+                        series['latest'] = series['latest'].copy()
         wall = state['server_time']
         latest = {}
         limit = options.get('point_limit') or self.point_limit

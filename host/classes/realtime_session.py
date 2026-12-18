@@ -314,7 +314,8 @@ class RealtimeSession:
     """한 번의 측위 실행에서 앵커 수신, 좌표 기록과 실시간 표시를 함께 시작하고 종료한다."""
 
     def __init__(self, args, config: RunConfig, tracker: Tracker, *, performance=None, recording=None,
-                 modes=None, comparison_estimator=None, postprocessor: PostProcessor | None = None, filter_modules=None):
+                 modes=None, comparison_estimator=None, postprocessor: PostProcessor | None = None, filter_modules=None,
+                 imu_modules=None):
         """args (Namespace)의 실행 옵션과 config의 앵커 배치를 tracker에 맞춰 사용한다."""
         self.config  = config
         self.tracker = tracker
@@ -336,7 +337,8 @@ class RealtimeSession:
         self.logger  = None
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
-                                 controls=self.controls, filter_modules=filter_modules, performance=performance)
+                                 controls=self.controls, filter_modules=filter_modules, performance=performance,
+                                 imu_modules=imu_modules)
         self.stop    = threading.Event()
         self.readers = []
         self.tag_thread = None
