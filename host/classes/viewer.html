@@ -45,17 +45,17 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #wrap.empty::before{
   content:"위에서 표시할 열을 선택하세요.";place-self:center;color:var(--muted)}
 #position{display:flex;flex-direction:column;min-width:0;min-height:0}
-#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
+#filters,#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
 .splitter{display:none}
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
   #wrap{flex:1 0 0;min-height:580px;gap:0;grid-template-rows:minmax(0,1fr);
-    grid-template-columns:var(--tracks,46fr 14px 16fr 14px 16fr 14px 22fr)}
-  #wrap #position{min-width:420px}
-  #wrap #imu{min-width:195px}
-  #wrap #cir{min-width:200px}
+    overflow-x:auto;grid-template-columns:var(--tracks,38fr 14px 14fr 14px 14fr 14px 15fr 14px 19fr)}
+  #wrap #position{min-width:330px}
+  #wrap #imu,#wrap #cir{min-width:175px}
+  #wrap #filters{min-width:215px}
   /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
-  #sidebar{min-width:235px;overflow-y:auto;scrollbar-gutter:stable;
+  #filters,#sidebar{min-width:220px;overflow-y:auto;scrollbar-gutter:stable;
     background:var(--page);contain:layout paint;will-change:scroll-position}
   .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
     background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
@@ -67,7 +67,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 @media(min-width:920px) and (max-width:1199px){
   #wrap{grid-template-columns:var(--charts,2fr 1fr 1fr)}
   #wrap>section{height:max(580px,100dvh - 70px)}
-  #sidebar{grid-column:1/-1}
+  #filters,#sidebar{grid-column:1/-1}
 }
 @media(max-width:919px){
   #position{height:clamp(630px,95dvh,920px)}
@@ -75,7 +75,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 }
 @media(min-width:620px) and (max-width:919px){
   #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
-  #position,#sidebar{grid-column:1/-1}
+  #position,#filters,#sidebar{grid-column:1/-1}
 }
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
@@ -244,26 +244,28 @@ b{font-weight:500;color:var(--strong)}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
-#filter-dialog{width:min(440px,90vw);padding:0;color:inherit;background:var(--page);border:1px solid var(--outline);border-radius:12px}
-#filter-dialog::backdrop{background:#0008}
-#filter-form{padding:20px;max-width:580px;margin:auto;overflow-wrap:anywhere}
-#filter-form header,#filter-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-#filter-form h2{margin:0 auto 0 0;font-size:18px}
-#filter-form p,#filter-form small{color:var(--muted);font-size:13px;line-height:1.6;word-break:keep-all}
-#cir-confidence,#signal-validity,#range-ekf{white-space:pre-line;font-variant-numeric:tabular-nums}
-#filter-list label{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;
-  gap:12px;margin-bottom:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--panel);cursor:pointer}
+#filter-form{overflow-wrap:anywhere;font-size:13px}
+#filter-form h2{margin:0;font-size:14px}
+#filter-form p{color:var(--muted);font-size:12px;line-height:1.5;word-break:keep-all;margin:6px 0}
+#filter-diagnostics{margin-top:12px;border-top:1px solid var(--border);padding-top:9px}
+#filter-diagnostics summary{cursor:pointer}
+#filter-diagnostics p{white-space:pre-line;font-variant-numeric:tabular-nums}
+#filter-diagnostics p:empty{display:none}
+#filter-list label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;
+  gap:3px 8px;margin-bottom:6px;padding:8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);cursor:pointer}
 #filter-list label:has(:checked){background:var(--selected);border-color:var(--accent)}
-#filter-list h3{font-size:14px;margin:16px 0 6px}
-#filter-list small{display:block;font:12px monospace;margin-top:5px}
-#filter-list output{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
-#filter-list input{margin:0;width:18px;height:18px;accent-color:var(--accent)}
+#filter-list h3{font-size:13px;margin:14px 0 6px;color:var(--secondary)}
+#filter-list label span{word-break:keep-all}
+#filter-list output{grid-column:2;line-height:16px;color:var(--muted);font-size:12px;
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+#filter-list input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+#filter-code{box-sizing:border-box;width:100%;margin-top:5px}
 #filter-form button,#filter-code{font:inherit;color:inherit;background:var(--control);
   padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
 #filter-form button[type=submit]{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
-#filter-actions{margin-top:18px}
+#filter-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
 #filter-message,#filter-error,#filter-alert{display:block;color:var(--message);margin-top:6px}
 #filter-message:empty,#filter-error:empty,#filter-alert:empty{display:none}
 </style>
@@ -292,6 +294,7 @@ b{font-weight:500;color:var(--strong)}
     <label><input type=checkbox checked aria-controls=position>위치·TWR</label>
     <label><input type=checkbox checked aria-controls=imu>IMU</label>
     <label><input type=checkbox checked aria-controls=cir>CIR</label>
+    <label><input type=checkbox checked id=toggle-filters aria-controls=filters>필터 설정 <span id=filter-state></span></label>
     <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
     <button type=button id=open-columns disabled>모두 열기</button>
   </div>
@@ -317,7 +320,6 @@ b{font-weight:500;color:var(--strong)}
   <section id=position aria-labelledby=position-title>
     <header class=graph-caption>
       <h2 id=position-title>위치</h2>
-      <button type=button id=open-filters aria-label="필터 설정 새 창 열기">필터 설정 <span id=filter-state></span> ↗</button>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
       <span class=swatch title="직전 Sync에서 측정한 시계 오프셋 사용"><label><input id=show-unpredicted type=checkbox checked>드리프트 보정 미적용</label>
@@ -406,7 +408,30 @@ b{font-weight:500;color:var(--strong)}
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
-       aria-label="CIR과 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+       aria-label="CIR과 필터 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <aside id=filters aria-label="필터 설정">
+    <form id=filter-form>
+      <header><h2>필터 설정</h2></header>
+      <p id=filter-help></p>
+      <div id=filter-list></div>
+      <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
+      <div id=filter-actions>
+        <button type=submit>설정 적용</button>
+        <button type=button id=filter-reset>모두 해제</button>
+        <button type=button id=filter-recorded hidden>기록 결과 보기</button>
+      </div>
+      <output id=filter-message role=status></output>
+      <output id=filter-error role=status></output>
+      <details id=filter-diagnostics>
+        <summary>필터 상태</summary>
+        <p id=signal-validity></p>
+        <p id=cir-confidence></p>
+        <p id=range-ekf></p>
+      </details>
+    </form>
+  </aside>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=filters
+       aria-label="필터와 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <aside id=sidebar aria-label="장치 및 성능">
     <details id=device-controls hidden>
       <summary>장치 설정 · J20</summary>
@@ -469,23 +494,6 @@ b{font-weight:500;color:var(--strong)}
     </section>
   </aside>
 </div>
-<dialog id=filter-dialog aria-label="측위 필터 설정">
-  <form id=filter-form>
-    <header><h2>측위 필터</h2><button type=button id=filter-close>닫기</button></header>
-    <p id=filter-help></p>
-    <div id=filter-list></div>
-    <p id=cir-confidence hidden></p>
-    <p>선택한 필터는 위에서 아래로 실행됩니다. 모두 끄면 드리프트 보정 좌표를 그대로 표시합니다.</p>
-    <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
-    <div id=filter-actions>
-      <button type=submit>설정 적용</button>
-      <button type=button id=filter-reset>모두 해제</button>
-      <button type=button id=filter-recorded hidden>기록 결과 보기</button>
-    </div>
-    <output id=filter-message role=status></output>
-    <output id=filter-error role=status></output>
-  </form>
-</dialog>
 <script>
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
@@ -1366,7 +1374,9 @@ const filterMessage=document.getElementById('filter-message');
 const filterError=document.getElementById('filter-error');
 const recordedButton=document.getElementById('filter-recorded');
 const filterModules=FILTER_CATALOG_JSON;
-const filterDialog=document.getElementById('filter-dialog');
+const filterColumn=document.getElementById('filters');
+const diagnostics=document.getElementById('filter-diagnostics');
+const validityText=document.getElementById('signal-validity'),ekfText=document.getElementById('range-ekf');
 const filterList=document.getElementById('filter-list');
 const filterAlert=document.getElementById('filter-alert');
 const filterCode=document.getElementById('filter-code');
@@ -1394,15 +1404,11 @@ if(duration===null){
     finally{for(const button of buttons.children)button.disabled=false;}
   };
 }
-let filterWindow=null, replayFilters=[], filterDirty=false, filterPending=false, filterKey=null, showFilterChange=false;
+let filterRefresh=0, replayFilters=[], filterDirty=false, filterPending=false, filterKey=null, showFilterChange=false;
 recordedButton.hidden=duration===null;
 document.getElementById('filter-help').textContent=duration===null
-  ?'실시간 · 모든 태그에 적용됩니다. 조합을 바꾸면 필터 이력이 새로 시작됩니다.'
-  :'로그 재생 · 현재 시각까지 다시 계산합니다. 원본 로그는 유지됩니다.';
-const validityText=document.createElement('p'),ekfText=document.createElement('p');
-validityText.id='signal-validity';
-ekfText.id='range-ekf';
-validityText.hidden=ekfText.hidden=true;
+  ?'모든 태그에 적용 · 변경 시 필터 이력 초기화'
+  :'현재 시각까지 재계산 · 원본 로그 유지';
 let layerIndex=0;
 let lastLayer='';
 for(const item of filterModules){
@@ -1420,16 +1426,12 @@ for(const item of filterModules){
   item.check.value=item.key;
   item.check.setAttribute('aria-label',item.title);
   const name=document.createElement('span');
-  const file=document.createElement('small');
-  file.textContent=item.key;
-  name.append((++layerIndex)+' · '+item.title,file);
+  row.title=item.key;
+  name.textContent=(++layerIndex)+' · '+item.title;
   item.time=document.createElement('output');
   item.time.title='평균 처리 시간';
   row.append(item.check,name,item.time);
   filterList.append(row);
-  if(item.key==='cir_wls.py')filterList.append(cirConfidence);
-  if(item.key==='signal_quality.py')filterList.append(validityText);
-  if(item.key==='range_ekf.py')filterList.append(ekfText);
 }
 if(!filterModules.length){
   filterList.textContent='run.config의 filters 목록이 비어 있습니다.';
@@ -1440,36 +1442,30 @@ function updateFilterPanel(frame){
   const current=frame.filters;
   const selection=current?.selection??[];
   const key=JSON.stringify([frame.filter_revision,current?.recorded,selection]);
-  if(key!==filterKey){
+  const changed=key!==filterKey;
+  if(changed){
     filterKey=key;
     filterState.textContent=current?.recorded?'기록 결과':selection.length+'/'+filterModules.length;
     if(!filterDirty){
       for(const item of filterModules)item.check.checked=selection.includes(item.key);
     }
   }
-  if(filterWindow || filterDialog.open){
-    const v=current?.validity;
-    validityText.hidden=!v;
-    if(v){
-      const scores=Object.entries(v.scores).map(([key,q])=>key+' '+q.toFixed(2)+(v.used.includes(key)?'':' 제외'));
-      const label='TX · '+v.tx+(v.seq==null?'':(' · '+(v.used.length?v.used.length+'개 사용':'관측 보류')))+
-        (scores.length?'\n'+scores.join(' · '):'')+(v.missing?.length?'\nCIR 없음 · '+v.missing.join(', '):'');
-      if(validityText.textContent!==label)validityText.textContent=label;
-    }
-    ekfText.hidden=!current?.ekf;
-    if(current?.ekf && ekfText.textContent!==current.ekf)ekfText.textContent=current.ekf;
-    const wls=current?.cir_wls;
-    cirConfidence.hidden=!wls;
-    if(wls){
-      const scores=Object.entries(wls.scores).map(([k,v])=>k+' '+(v==null?'—':v.toFixed(2)));
-      const mode=wls.fallback?'입력 좌표 유지 · '+wls.fallback:'WLS 적용';
-      const label='CIR 신뢰도 · Blink '+(wls.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+' · '+mode+'\n'+scores.join(' · ');
-      if(cirConfidence.textContent!==label)cirConfidence.textContent=label;
-    }
+  if(!filterColumn.hidden && (changed || performance.now()>=filterRefresh)){
+    filterRefresh=performance.now()+1000;
     for(const item of filterModules){
       const us=current?.mean_us?.[item.key];
-      const text=us===undefined?'':us.toFixed(2)+' µs';
+      const text=us===undefined?'—':us.toFixed(2)+' µs';
       if(item.time.value!==text)item.time.value=text;
+    }
+    if(diagnostics.open){
+      const v=current?.validity,wls=current?.cir_wls;
+      const scores=v?Object.entries(v.scores).map(([k,q])=>k+' '+q.toFixed(2)+(v.used.includes(k)?'':' 제외')):[];
+      validityText.textContent=v?'TX · '+v.tx+' · '+(v.used.length?v.used.length+'개 사용':'관측 보류')+
+        '\n'+scores.join(' · ')+(v.missing?.length?'\nCIR 없음 · '+v.missing.join(', '):''):'TX/RX 유효성 · —';
+      cirConfidence.textContent=wls?'CIR · Blink '+(wls.seq?.toString(16).toUpperCase().padStart(2,'0')??'—')+
+        ' · '+(wls.fallback?'입력 좌표 유지 · '+wls.fallback:'WLS 적용')+'\n'+
+        Object.entries(wls.scores).map(([k,q])=>k+' '+(q==null?'—':q.toFixed(2))).join(' · '):'CIR WLS · —';
+      ekfText.textContent='거리 EKF · '+(current?.ekf??'—');
     }
   }
   const error=current?.error?'모듈 오류 · '+current.error:
@@ -1478,37 +1474,12 @@ function updateFilterPanel(frame){
   if(filterError.textContent!==error)filterError.textContent=error;
   if(filterAlert.textContent!==error)filterAlert.textContent=error;
 }
-function syncFilterTheme(){
-  if(filterWindow && !filterWindow.closed)filterWindow.document.documentElement.dataset.theme=themeSelect.value;
-}
-document.getElementById('open-filters').onclick=()=>{
-  if(filterWindow && !filterWindow.closed){filterWindow.focus();return;}
-  filterDirty=false;
-  filterKey=null;
-  filterMessage.textContent='';
-  filterCode.value=controlCode.value;
-  filterWindow=window.open('','_blank','popup,width=500,height=850,resizable=yes,scrollbars=yes');
-  if(filterWindow){
-    const child=filterWindow.document;
-    child.title='측위 필터 · UWB';
-    child.documentElement.lang='ko';
-    child.head.append(document.querySelector('style').cloneNode(true));
-    syncFilterTheme();
-    child.body.append(filterForm);
-    filterWindow.addEventListener('pagehide',()=>{
-      filterWindow=null;
-      filterDialog.append(filterForm);
-      filterCode.value='';
-    },{once:true});
-  }else filterDialog.showModal();
+function refreshFilterPanel(){
+  filterRefresh=0;
   updateFilterPanel(latestFrame);
-};
-document.getElementById('filter-close').onclick=()=>{
-  if(filterWindow)filterWindow.close();
-  else filterDialog.close();
-};
-window.addEventListener('pagehide',()=>filterWindow?.close());
-themeSelect.addEventListener('change',syncFilterTheme);
+}
+filterColumn.addEventListener('columnopen',refreshFilterPanel);
+diagnostics.ontoggle=refreshFilterPanel;
 filterForm.onchange=event=>{
   if(event.target.type!=='checkbox')return;
   filterDirty=true;
@@ -1517,7 +1488,7 @@ filterForm.onchange=event=>{
 async function applyFilters(selection){
   if(filterPending)return;
   filterPending=true;
-  const controls=filterForm.querySelectorAll('button:not(#filter-close),input');
+  const controls=filterForm.querySelectorAll('button,input');
   for(const element of controls)element.disabled=true;
   filterMessage.textContent='설정 적용 중';
   try{

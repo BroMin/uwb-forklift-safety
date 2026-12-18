@@ -343,15 +343,20 @@ function setupColumns(wrap){
   const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
   const bars=[...wrap.querySelectorAll('.splitter')];
   const openAll=document.getElementById('open-columns');
-  const defaults=[.46,.16,.16,.22];
+  const defaults=[.38,.14,.14,.15,.19];
   let ratios=defaults.slice(), visible=[];
   try{
-    const saved=JSON.parse(localStorage.getItem(key));
+    let saved=JSON.parse(localStorage.getItem(key));
+    if(Array.isArray(saved) && saved.length===4){
+      const [map,imu,cir,sidebar]=saved.map(n=>n*.85);
+      saved=[map,imu,cir,.15,sidebar];
+    }
     if(Array.isArray(saved) && saved.length===columns.length &&
        saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
        Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
     const hidden=JSON.parse(localStorage.getItem(hiddenKey));
     if(Array.isArray(hidden))toggles.forEach((input,i)=>{input.checked=!hidden.includes(columns[i].id);});
+    else if(innerWidth<1200)document.getElementById('toggle-filters').checked=false;
   }catch{}
 
   function applyWidths(){
@@ -371,8 +376,8 @@ function setupColumns(wrap){
     });
     openAll.disabled=visible.length===columns.length;
     wrap.classList.toggle('empty',!visible.length);
-    const charts=visible.filter(i=>columns[i].id!=='sidebar');
-    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,2fr)':'minmax(220px,1fr)').join(' ')||'1fr');
+    const charts=visible.filter(i=>columns[i].tagName==='SECTION');
+    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,1.6fr)':'minmax(180px,1fr)').join(' ')||'1fr');
     applyWidths();
     for(const column of opened)column.dispatchEvent(new Event('columnopen'));
   }
