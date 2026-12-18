@@ -121,12 +121,12 @@ def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
-def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None, poll=None):
+def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None, poll=None, multiplex=False):
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
     # 빈 포트에서 1바이트와 나머지를 따로 읽지 않도록 운영체제별 도착 대기를 사용한다.
-    wait = packet_waiter(connection)
+    wait = None if multiplex else packet_waiter(connection)
     first = True
     while not stop.is_set():
         if ack is not None:
@@ -152,6 +152,8 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
         if metrics is not None:
             metrics.received(role, len(chunk), started)
         if not chunk:
+            if multiplex:
+                yield None
             continue
         *lines, tail = (pending + chunk).split(b"\n")
         for line in lines:
@@ -183,6 +185,8 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
             # yield로 넘긴 보고의 처리와 잠금 대기까지 포함한 청크 한 건의 소요 시간.
             monitor.observe('dispatch', read_end, time.monotonic_ns())
             monitor.assembled(len(pending))
+        if multiplex:
+            yield None
 
 
 class SensorLog:
@@ -199,6 +203,7 @@ class SensorLog:
         self.on_anchor_batch = None
         self.on_tag_batch = None
         self.on_binary_cir = None
+        self.on_blink = None
         self.lock      = RLock()
         self._closed   = False
 

@@ -101,14 +101,12 @@ class J20HostTests(unittest.TestCase):
         web_viewer.return_value.start.assert_called_once_with()
         web_viewer.return_value.close.assert_called_once_with()
         self.assertEqual(result.exception.code, 1)
-        self.assertEqual(thread.call_count, 2)
-        thread_args = thread.call_args_list[0].kwargs["args"]
-        self.assertEqual(thread_args[:3], (serial, "COM4", "RX1"))
-        self.assertEqual(thread_args[3].master, "RX3")
-        self.assertTrue(thread_args[4].is_set())
-        self.assertIs(thread.call_args_list[1].kwargs['target'], realtime_session.tag_reader)
-        self.assertEqual(thread.call_args_list[1].kwargs['args'][:2], (serial, "COM7"))
-        self.assertEqual(thread.return_value.join.call_count, 2)
+        self.assertEqual(thread.call_count, 1)
+        usb = thread.call_args.kwargs
+        self.assertEqual(usb["args"], (serial, {"RX1": "COM4"}, "COM7"))
+        self.assertEqual(usb["target"].__self__.tracker.master, "RX3")
+        self.assertTrue(usb["target"].__self__.stop.is_set())
+        self.assertEqual(thread.return_value.join.call_count, 1)
         self.assertEqual((recorded.master, recorded.slaves), ("RX3", ("RX4", "RX1", "RX2")))
         self.assertEqual(metadata["devices"]["RX1"]["j20_serial"], "C9271905EE87")
         self.assertEqual(metadata["devices"]["TAG"]["port"], "COM7")
@@ -382,7 +380,10 @@ class J20HostTests(unittest.TestCase):
             self.assertAlmostEqual(comparison[index], (201.5 + tracker.tau[role]) * CNT_M)
 
         tracker.model[tracker.slaves[0]] = [(master_rx + 1, 1)]
-        self.assertIsNone(tracker._comparison_ranges(blink, master_rx, tag_tx))
+        with patch.object(tracker, '_predict', return_value=0.):
+            tracker._fix_one(blink)
+        (_, comparison), = tracker.drain(with_comparison=True)
+        self.assertIsNone(comparison)
 
     def test_realtime_receives_reports_on_the_resolved_j20_port(self):
         listener = (b'{"LSTN":[41,88,01,26,00,FF,FF,02,00,00,00],'

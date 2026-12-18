@@ -4,8 +4,7 @@ from base64 import b64decode, b64encode
 from contextlib import closing
 from dataclasses import replace
 from tempfile import TemporaryDirectory
-from threading import Event
-import time
+from threading import get_ident
 import unittest
 
 from host.classes.logger import Logger
@@ -65,40 +64,27 @@ class TestNetworks(unittest.TestCase):
                                        (3, 'RX2', dict(row, rx_ts40=99)), (3, 'RX2', dict(row, wall_s=101))]:
             self.assertFalse(net.match(mac, {anchor: modified})['gen'])
 
-    def test_slow_model_does_not_block_others(self):
-        entered, release, fast = Event(), Event(), Event()
+    def test_models_run_on_caller_in_registration_order(self):
+        calls = []
 
-        class Slow(Generator):
-            def predict(self, frame):
-                entered.set()
-                release.wait(3)
-                return super().predict(frame)
+        class Probe(Generator):
+            def __init__(self, name):
+                self.name = name
 
-        class Fast(Generator):
             def predict(self, frame):
-                fast.set()
+                calls.append((get_ident(), frame.source.seq, self.name))
                 return super().predict(frame)
 
         net = Networks([])
         perf = ReportLatency()
-        net.runners = {'slow': Runner('slow', Slow(), perf), 'fast': Runner('fast', Fast(), perf)}
-        try:
-            net.submit(3, 'RX1', sample())
-            self.assertTrue(entered.wait(2) and fast.wait(2))
-            for i in range(8, 18):
-                net.submit(3, 'RX1', sample(i))
-            self.assertEqual(net.status()['slow']['pending'], 11)
-            self.assertEqual(net.status()['slow']['dropped'], 0)
-            self.assertFalse(net.match(3, {'RX1': sample()})['slow'])
-            release.set()
-            net.wait()
-            for runner in net.runners.values():
-                self.assertEqual([key.seq for key in runner.results], list(range(7, 18)))
-        finally:
-            release.set()
-            net.close()
-        self.assertIn('network.fast.predict', perf.snapshot()['durations'])
-        self.assertTrue(all(not runner.thread.is_alive() for runner in net.runners.values()))
+        names = ('first', 'second')
+        net.runners = {k: Runner(k, Probe(k), perf) for k in names}
+        for i in range(7, 18):
+            net.submit(3, 'RX1', sample(i))
+        self.assertEqual(calls, [(get_ident(), i, k) for i in range(7, 18) for k in names])
+        self.assertEqual(net.status()['first']['completed'], 11)
+        self.assertEqual(net.status()['second']['dropped'], 0)
+        self.assertIn('network.second.predict', perf.snapshot()['durations'])
 
     def test_invalid_output_is_isolated(self):
         row = sample()
@@ -134,9 +120,6 @@ class TestNetworks(unittest.TestCase):
         try:
             viewer.set_filters(['pre', 'post'])
             viewer.publish_binary_cir(2, 'RX1', sample())
-            end = time.monotonic()+3
-            while not viewer.networks.status()['dummy_mlp']['completed'] and time.monotonic() < end:
-                time.sleep(.005)
             for stamp in (98, 99):
                 timing = BlinkTiming(42, (stamp, 2, 3, 4), (0, 0, 0, 0))
                 viewer.publish_fix(100.03, 1, 1, 1, [-62]*4, seq=7, dts=[1, 2, 3], timing=timing)
@@ -174,6 +157,17 @@ class TestNetworks(unittest.TestCase):
             state = viewer.snapshot(.02, query={'tag': ['3'], 'filters': ['["read"]']})
             self.assertIsNone(state['filters']['error'])
             self.assertEqual(seen, [Observation.from_row(3, 'RX1', row)])
+
+    def test_late_blink_preserves_display_order_and_both_observations(self):
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[]))
+        with closing(WebViewer(cfg)) as viewer:
+            for seq in (8, 7):
+                viewer.publish_binary_cir(2, 'RX1', dict(sample(seq), wall_s=seq))
+                viewer.publish_tag_batch(2, 'RX1', [dict(wall_s=seq, xyz_mg=[0, 0, 1000])])
+            tag = viewer._history(2)
+            self.assertEqual(tag._cir['RX1']['blink_seq'], 8)
+            self.assertEqual(len(tag._recent_cir['RX1']), 2)
+            self.assertEqual([r['wall_s'] for r in tag._tag_imu], [7, 8])
 
     def test_runtime_tables_receive_disjoint_stages(self):
         cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['dummy_mlp.py']))

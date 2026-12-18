@@ -6,10 +6,17 @@ from dataclasses import replace
 from math import dist
 from tempfile import TemporaryDirectory
 import unittest
+from threading import Event, get_ident
+from types import SimpleNamespace
+import time
 
 import numpy as np
 
+from host.classes.blink_pipeline import BlinkPipeline
 from host.classes.log_library import LogPlayback
+from host.classes.realtime_session import RealtimeSession
+from host.classes.tracker import Tracker
+from host.common.sensors import SensorLog
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
@@ -127,6 +134,66 @@ class NeuralWlsTests(unittest.TestCase):
             self.assertLess(dist(result[:2], TARGET), dist(LS, TARGET))
             self.assertEqual(result[2], RANGES[0])
             self.assertIsNone(chain.status(2)['nlos_wls']['fallback'])
+
+    def test_sync_completion_order_one_worker_and_buffer_units(self):
+        args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
+        session = RealtimeSession(args, CFG, Tracker(0., 0., CFG, make_xy_solver(POS)))
+        session.sensors = SensorLog()
+        viewer = session.viewer
+        viewer.set_filters([KEY])
+        pipe = BlinkPipeline(session, capacity=2)
+        started, resume = Event(), Event()
+        events = []
+        for name, runner in viewer.networks.runners.items():
+            def predict(inputs, name=name, predict=runner.model.predict):
+                events.append((get_ident(), name))
+                started.set()
+                resume.wait(3)
+                return predict(inputs)
+            runner.model.predict = predict
+
+        def begin(mac, seq, missing=False):
+            for i, name in enumerate(NAMES):
+                pipe.begin(mac, name, seq*10+i, bytes((0, 0, seq)))
+                if not missing or i != 3:
+                    pipe.wave(mac, name, dict(sample(name), rx_ts40=seq*10+i, blink_seq=seq, wall_s=time.time()))
+            pipe.tag_imu(mac, NAMES[0], [dict(wall_s=time.time(), blink_seq=seq, xyz_mg=[0, 0, 1000])])
+
+        def complete(mac, seq):
+            timing = BlinkTiming(0, tuple(seq*10+i for i in range(4)), (0,)*4)
+            def solve(wall):
+                events.append((get_ident(), (mac, seq)))
+                return (wall, seq, *LS, RANGES[0], DTS, [-62.]*4, timing), None
+            pipe.prepared(mac, seq, timing, solve)
+            pipe.dispatch()
+
+        pipe.start()
+        try:
+            begin(2, 7)
+            begin(3, 7)
+            self.assertEqual(pipe.buffer(), (0, 2))
+            complete(3, 7)
+            self.assertTrue(started.wait(2))
+            complete(2, 7)
+            begin(3, 8)
+            complete(3, 8)
+            self.assertEqual(viewer.snapshot()['blink_buffer'], (2, 2))
+            self.assertEqual(len(events), 1)
+            resume.set()
+            begin(2, 8, missing=True)
+            complete(2, 8)
+        finally:
+            resume.set()
+            pipe.close()
+        self.assertEqual(pipe.buffer(), (0, 2))
+        self.assertEqual(pipe.rejected, 1)
+        self.assertIn('CIR 누락 · RX4', pipe.last_reason)
+        self.assertEqual({tid for tid, _ in events}, {pipe.compute.ident})
+        modules = ['cnn_nlos', 'cae_nlos']
+        self.assertEqual([name for _, name in events], modules*4+[(3, 7)]+modules*4+[(2, 7)]+
+                         modules*4+[(3, 8)]+modules*3+[(2, 8)])
+        self.assertEqual(len(viewer._tags[2]._tag_imu), 2)
+        viewer.close()
 
     def test_viewer_and_replay_use_real_models(self):
         frame = inputs()

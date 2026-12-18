@@ -3,7 +3,6 @@
 from base64 import b64decode, b64encode
 from contextlib import closing
 from tempfile import TemporaryDirectory
-import time
 from unittest.mock import patch
 import unittest
 
@@ -72,23 +71,18 @@ class NlosTests(unittest.TestCase):
                 self.assertNotIn('probability', pending['RX1']['nlos'])
                 self.assertIn('message', pending['RX2']['nlos'])
                 v.networks.match(3, {'RX1': original}, replay=True)
-                v.publish_binary_cir(3, 'RX1', dict(sample(), wall_s=10.02, rx_ts40=3))
                 pair = v.snapshot(query=query)['cir']['RX1']
                 self.assertEqual(pair['rx_ts40'], original['rx_ts40'])
                 self.assertEqual(pair['nlos']['offset'], -18)
                 self.assertEqual(len(pair['nlos']['wave']), 150)
                 self.assertIn('probability', pair['nlos'])
                 self.assertNotIn('nlos', original)
-                v.publish_binary_cir(3, 'RX1', dict(sample(), wall_s=10.2))
+                v.publish_binary_cir(3, 'RX1', dict(sample(), wall_s=10.02, rx_ts40=3))
+                self.assertEqual(v.snapshot(query=query)['cir']['RX1']['rx_ts40'], 3)
                 self.assertNotIn('wave', v.snapshot(query=query)['cir']['RX1']['nlos'])
             v.set_networks(['cae_nlos'])
-            v.publish_binary_cir(3, 'RX1', sample(5))
-            end = time.monotonic()+3
-            while time.monotonic() < end:
-                preview = v.snapshot(query=query)['cir']['RX1']['nlos']
-                if 'mae' in preview:
-                    break
-                time.sleep(.005)
+            v.publish_binary_cir(3, 'RX1', dict(sample(5), wall_s=10.03))
+            preview = v.snapshot(query=query)['cir']['RX1']['nlos']
             self.assertIn('mae', preview)
             self.assertNotIn('probability', preview)
             self.assertNotIn('nlos', v.snapshot(query=dict(tag=['3']))['cir']['RX1'])

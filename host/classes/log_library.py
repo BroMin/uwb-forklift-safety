@@ -20,7 +20,7 @@ from ..common.sensors import TAG_MAC, parse_tag_accel
 from ..filters import FilterChain, validate
 from ..filters.imu import ImuFilters
 from ..networks.runtime import Networks
-from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
+from ..filters.base import CIR_HISTORY, CIR_EXACT_AGE_S, match_cir
 from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
                          blink_measurement, imu_window, normalize_view, observation_row, observation_window,
@@ -284,7 +284,9 @@ class LogPlayback:
                 and all(v is None or type(v) in (float, int) and abs(v) < 1e12
                         for v in (*solver[:2], *(solver[2] or [])))):
             solver = None
-        self.recorded_filters.append((wall, selection, revision, result, solver))
+        reason = data.get('rejected')
+        self.recorded_filters.append((wall, selection, revision, result, solver,
+                                      reason[:200] if isinstance(reason, str) else None))
 
     def apply_filters(self, state, selection, config, modules, *, solver=None, since=None):
         """선택한 로그의 현재 재생 시각까지 태그별로 기록 결과를 복원하거나 다시 계산한다."""
@@ -315,7 +317,7 @@ class LogPlayback:
                 if end > start:
                     if recorded:
                         for i in range(start, end):
-                            stamp, active, revision, value, observed = rows[i]
+                            stamp, active, revision, value, observed, _ = rows[i]
                             if i and rows[i-1][1:3] != (active, revision):
                                 history.clear_filtered()
                             if active:
@@ -332,14 +334,14 @@ class LogPlayback:
                     state.update(filtered_rows=history._filtered_rows, filtered_bad=history._filtered_bad,
                                  filtered_twr=twr_window(history._filtered, wall),
                                  filters=chain.status(mac) if chain else dict(recorded=True,
-                                     selection=rows[end-1][1] if end else []))
+                                     selection=rows[end-1][1] if end else [], rejected=rows[end-1][5] if end else None))
 
     def _recent_cir(self, stream, mac, anchor, wall):
         """재계산에 필요한 최근 CIR만 최신순으로 검증해 읽는다."""
         rows = self.cir[anchor]
         end = bisect_right(rows, wall, key=itemgetter(0))
         for stamp, offset in reversed(rows[max(0, end-CIR_HISTORY):end]):
-            if wall - stamp > CIR_MAX_AGE_S:
+            if wall - stamp > CIR_EXACT_AGE_S:
                 break
             stream.seek(offset)
             entry = next(read_records(stream), None)
@@ -355,7 +357,16 @@ class LogPlayback:
             if chain.needs_sensors:
                 previous = chain.previous.get(mac)
                 with self.motion_lock:
-                    sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu)
+                    samples = None
+                    if timing and timing.sync_id is not None and self.motion_rows:
+                        ticks = {k: t % (1 << 40) for k, t in zip(chain.anchors, timing.rx)}
+                        end_imu = bisect_right(self.motion_rows, wall, key=itemgetter('wall_s'))
+                        start_imu = bisect_left(self.motion_rows, wall-CIR_EXACT_AGE_S, hi=end_imu, key=itemgetter('wall_s'))
+                        samples = [{k: v for k, v in row.items() if k not in
+                                    ('kind', 'tag_mac', 'rx_ts40', 'xyz_filtered_mg', 'speed_mps', 'auto_zero')}
+                                   for row in self.motion_rows[start_imu:end_imu]
+                                   if row.get('blink_seq') == seq and row.get('rx_ts40') == ticks.get(row.get('anchor'))]
+                    sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu, blink_imu=samples)
             if chain.needs_cir:
                 sensors['blink_cir'] = {
                     k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl,

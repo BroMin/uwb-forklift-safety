@@ -1,7 +1,7 @@
 """실시간 측위와 로그 재생의 좌표·센서·성능 지표 웹 뷰어."""
 
 import argparse
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort_right
 from collections import deque
 from copy import deepcopy
 import csv
@@ -84,6 +84,18 @@ def observation_window(rows, wall, since):
     return recent[::-1]
 
 
+def append_imu_history(series, rows):
+    """늦게 조합된 Blink도 표시 이력에서는 수신 시각 순으로 보관한다."""
+    if series and rows[0]['wall_s'] < series[-1]['wall_s']:
+        for row in rows:
+            insort_right(series, row, key=itemgetter('wall_s'))
+    else:
+        series.extend(rows)
+    cutoff = series[-1]['wall_s'] - GRAPH_WINDOW_S
+    while series[0]['wall_s'] < cutoff:
+        series.popleft()
+
+
 def imu_window(samples, wall: float, since=None) -> dict:
     """기준 시각까지 10초 안의 가속도와 마지막 수신값을 반환한다. since [s]부터 증분 조회할 수 있다."""
     key = itemgetter('wall_s')
@@ -103,14 +115,16 @@ def imu_window(samples, wall: float, since=None) -> dict:
     return dict(samples=rows, latest=samples[end - 1] if end else None)
 
 
-def filter_sensors(wall, previous, imu, anchors):
+def filter_sensors(wall, previous, imu, anchors, *, blink_imu=None):
     """관측 시각까지 새로 들어온 원본 IMU를 복사한다."""
     def batch(samples):
         rows = imu_window(samples, wall, previous)['samples']
         return [{k: v for k, v in row.items() if k not in ('xyz_filtered_mg', 'speed_mps', 'auto_zero')}
                 for row in rows if previous is None or row['wall_s'] > previous]
 
-    return deepcopy(dict(imu=batch(imu), anchor_imu={k: batch(v) for k, v in anchors.items()},
+    # 후속 Blink에 실린 TX 시각 때문에 해당 IMU는 이전 측위 발행보다 일찍 도착할 수 있다.
+    samples = batch(imu) if blink_imu is None else blink_imu
+    return deepcopy(dict(imu=samples, anchor_imu={k: batch(v) for k, v in anchors.items()},
                          cir={}))
 
 
@@ -316,7 +330,8 @@ class TagHistory:
 
     def append_cir(self, anchor, record):
         """표시용 최신값과 Blink 대조용 짧은 이력에서 같은 표본을 참조한다."""
-        self._cir[anchor] = record
+        if anchor not in self._cir or record['wall_s'] >= self._cir[anchor]['wall_s']:
+            self._cir[anchor] = record
         self._recent_cir[anchor].append(record)
 
     def clear_filtered(self):
@@ -377,12 +392,8 @@ class WebViewer:
         preview = [k for k in files if k in ('cnn_nlos.py', 'cae_nlos.py')]
         self.networks = Networks(files if self.live else preview, performance)
         self.preview_models = {key[:-3]: self.networks.runners[key[:-3]] for key in preview}
-        self._waiting = {}
         self._replay_lock = threading.Lock()
         self._preview_log = None
-        if self.live:
-            for runner in self.preview_models.values():
-                runner.on_complete = self._preview_ready
         if performance is not None and self.networks.runners:
             performance.observe('startup.networks', started, time.monotonic_ns())
         self.system_status = SystemStatus() if self.live else None
@@ -398,6 +409,8 @@ class WebViewer:
         self.anchor_motion = {k: ImuMotion(performance, self.imu_filters) for k in SENSOR_ANCHORS}
         self.record_zero = None
         self._performance = None
+        self.blink_lock = threading.Lock()
+        self.blink_buffer = None
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
@@ -435,13 +448,6 @@ class WebViewer:
             self._tags[mac] = TagHistory(self._trail, self.performance, self.imu_filters)
         return self._tags[mac]
 
-    def _preview_ready(self, source):
-        """이미 응답한 프레임의 추론이 늦게 완료되면 다음 조회를 깨운다."""
-        with self._updates:
-            if self._waiting.get((source.mac, source.anchor)) == source:
-                self._graph_revision += 1
-                self._updates.notify_all()
-
     def _cir_preview(self, state, history=None):
         """화면용 사본에 동일한 태그·앵커·시각의 추론만 붙인다. 재생할 때만 동기 실행한다."""
         active = {key: runner for key, runner in self.preview_models.items() if runner.enabled}
@@ -461,22 +467,6 @@ class WebViewer:
                 for key, runner in active.items():
                     if results[key] is None:
                         results[key] = runner.run(source, row)
-            elif None in results.values():
-                self._waiting[mac, name] = source
-                # 최신 파형에 이전 판정을 붙이지 않는다. 최대 100 ms 내의 완성된 쌍만 함께 표시한다.
-                for old in reversed(history._recent_cir[name]):
-                    if row['wall_s']-old['wall_s'] > .1:
-                        break
-                    if old is row or old['wall_s'] > row['wall_s'] or 'fp_index_q6' not in old:
-                        continue
-                    prev = Observation.from_row(mac, name, old)
-                    ready = {key: runner.lookup(prev) for key, runner in active.items()}
-                    if all(ready.values()):
-                        row, results = old, ready
-                        first = row['fp_index_q6']//64-row['sample_start']
-                        break
-            else:
-                self._waiting.pop((mac, name), None)
             output = dict(offset=first-FIRST, length=LENGTH)
             if cnn := results.get('cnn_nlos'):
                 output['probability'] = float(cnn.values['nlos'])
@@ -488,9 +478,8 @@ class WebViewer:
 
     def set_networks(self, selection):
         """이미 로드된 모델만 활성화한다. 이전 요청의 늦은 결과는 폐기한다."""
-        with self._updates:
+        with self.blink_lock, self._updates:
             self.networks.select(selection)
-            self._waiting.clear()
             self._graph_revision += 1
             self._updates.notify_all()
             return dict(selection=selection)
@@ -500,7 +489,7 @@ class WebViewer:
         if not isinstance(selection, list):
             raise ValueError('IMU 필터 목록이 필요합니다.')
         plan = ImuFilters(self.imu_modules, selection)
-        with self._updates:
+        with self.blink_lock, self._updates:
             if plan.selection != self.imu_filters.selection:
                 anchors = {k: ImuMotion(self.performance, plan) for k in self.anchor_motion}
                 tags = {k: TagMotion(self.performance, plan) for k in self._tags}
@@ -524,7 +513,7 @@ class WebViewer:
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
         chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver, performance=self.performance)
-        with self._updates:
+        with self.blink_lock, self._updates:
             if (self.filters.selection if self.filters else []) == chain.selection:
                 return dict(selection=chain.selection, revision=self.filter_revision)
             self.filters = chain if chain.selection else None
@@ -537,7 +526,7 @@ class WebViewer:
 
     def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, seq=None, dts=None, delta=0.,
                     comparison: tuple[float, float, float] | None = None, comparison_ranges=None, timing=None, tag_k=None,
-                    view: dict | None = None):
+                    view: dict | None = None, blink_imu=None):
         """새 좌표를 실시간 궤적에 추가한다.
 
         입력
@@ -547,6 +536,7 @@ class WebViewer:
             rsls (list)  — 앵커별 신호 세기 [dBm]
             comparison (tuple | None) — 예측 미적용 x, y, 마스터 거리 [m]
             view (dict | None) — 후속 처리 표시 상태
+            blink_imu (list | None) — 동일 Blink의 태그 원본 가속도 묶음
             seq (int | None) — Blink 번호
             dts (list | None), delta (float) — 슬레이브별 시각차 [count], 거리 보정값 [m]
         """
@@ -563,7 +553,8 @@ class WebViewer:
                     tag = self._history(tag_mac)
                     sensors = {}
                     if chain.needs_sensors:
-                        sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu)
+                        sensors = filter_sensors(wall, chain.previous.get(tag_mac), tag._tag_imu, self._anchor_imu,
+                                                 blink_imu=blink_imu)
                     if chain.needs_cir:
                         sensors['blink_cir'] = {
                             k: match_cir(reversed(tag._recent_cir[k]), wall, seq, rsl,
@@ -572,7 +563,6 @@ class WebViewer:
                         if chain.needs_sensors:
                             sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
                 if chain.needs_inference:
-                    self.networks.wait()
                     inference = self.networks.match(tag_mac, sensors['blink_cir'])
             if self.performance is not None:
                 matched = time.monotonic_ns()
@@ -620,7 +610,7 @@ class WebViewer:
         if not isinstance(body, dict) or set(body) != {'target'}:
             raise ValueError('영점 대상을 지정하세요.')
         target = body['target']
-        with self._updates:
+        with self.blink_lock, self._updates:
             if target == 'board':
                 streams = {k: (self.anchor_motion[k], v) for k, v in self._anchor_imu.items()}
             elif type(target) is int and target in self._tags:
@@ -667,11 +657,8 @@ class WebViewer:
             samples = [row.copy() for row in samples]
             for row in samples:
                 tag.motion.update_tag(row, tag._points, self._anchor_imu)
-            cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
             for series in (tag._imu[anchor], tag._tag_imu):
-                series.extend(samples)
-                while series and series[0]['wall_s'] < cutoff:
-                    series.popleft()
+                append_imu_history(series, samples)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -679,9 +666,9 @@ class WebViewer:
         """UW1에서 검증한 CIR은 호스트가 만든 Base64를 다시 풀지 않고 표시한다."""
         if anchor not in SENSOR_ANCHORS:
             return
+        self.networks.submit(mac, anchor, record)
         with self._updates:
             self._history(mac).append_cir(anchor, record)
-            self.networks.submit(mac, anchor, record)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -691,14 +678,15 @@ class WebViewer:
         if parsed is None:
             return
         kind, anchor, record = parsed
+        if kind == 'cir':
+            self.publish_binary_cir(row.get('tag_mac', 2), anchor, record)
+            return
         with self._updates:
             if kind != 'anchor_imu':
                 tag = self._history(row.get('tag_mac', 2))
-            if kind == 'cir':
-                tag.append_cir(anchor, record)
-                self.networks.submit(row.get('tag_mac', 2), anchor, record)
-            elif kind == 'signal':
-                tag._signal[anchor] = record
+            if kind == 'signal':
+                if anchor not in tag._signal or record['wall_s'] >= tag._signal[anchor]['wall_s']:
+                    tag._signal[anchor] = record
             else:
                 if kind == 'anchor_imu':
                     self.anchor_motion[anchor].update(record)
@@ -708,11 +696,8 @@ class WebViewer:
                     series = (tag._imu[anchor], tag._tag_imu)
                 else:
                     series = (tag._imu[anchor],)
-                cutoff = record['wall_s'] - GRAPH_WINDOW_S
                 for samples in series:
-                    samples.append(record)
-                    while samples[0]['wall_s'] < cutoff:
-                        samples.popleft()
+                    append_imu_history(samples, (record,))
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -819,8 +804,10 @@ class WebViewer:
                 lambda: after != self._graph_revision or
                         (include_metrics and metrics_after != self._performance_revision),
                 timeout=1,
-            ):
+            ) and self.blink_buffer is None:
                 return None
+            if self.blink_buffer is not None:
+                state['blink_buffer'] = self.blink_buffer()
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
                 mac = int(query.get('tag', [2])[0])

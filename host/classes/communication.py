@@ -11,7 +11,8 @@ import time
 WINDOW_S = 5
 WINDOW_NS = WINDOW_S * 1_000_000_000
 PORT_STAGES = ('read', 'interval', 'dispatch', 'lock_wait', 'lock_hold', 'position', 'cir', 'tag_imu', 'anchor_imu')
-HOST_STAGES = ('synchronization.match', 'positioning.prepare', 'positioning.solve', 'positioning.chain')
+HOST_STAGES = ('synchronization.match', 'positioning.prepare', 'positioning.solve', 'positioning.chain',
+               'blink.compute', 'blink.receive_to_output')
 
 
 def communication_record(data: dict | None) -> dict | None:
@@ -36,7 +37,8 @@ def communication_record(data: dict | None) -> dict | None:
         'window_s': window_s, 'pi': series(data.get('pi')),
         'ports': {name: series(ports[name]) for name in ('RX1', 'RX2', 'RX3', 'RX4')
                   if isinstance(ports, dict) and name in ports},
-        'queues': {name: queues[name] for name in ('blinks', 'fixes')
+        'queues': {name: queues[name] for name in ('blinks', 'fixes', 'assembling', 'work', 'peak', 'writer',
+                                                     'busy_ms', 'complete', 'unpaired', 'rejected')
                    if isinstance(queues, dict) and type(queues.get(name)) is int
                    and 0 <= queues[name] <= sys.float_info.max}
     }

@@ -69,6 +69,24 @@ class SimulatedSerial:
 
 
 class SensorReportTests(unittest.TestCase):
+    def test_shared_usb_reader_skips_empty_and_disconnected_ports(self):
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
+        session = realtime_session.RealtimeSession(args, config, Mock(master='RX1'))
+        session.sensors = realtime_session.SensorLog()
+        ports = {role: SimulatedSerial(session.stop, []) for role in ('RX1', 'RX2', 'RX3', 'TAG')}
+        ports['RX1'].read = Mock(return_value=b'')
+        ports['RX2'].read = Mock(side_effect=OSError('케이블 분리'))
+        ports['RX3'].chunks.extend([(cir_line(1016)+'\n').encode()] * 2)
+        ports['TAG'].read = Mock(return_value=b'')
+        with patch.object(realtime_session, 'open_serial_port', side_effect=lambda _, key, **kw: ports[key]) as opened:
+            session.read_ports(SimpleNamespace(SerialException=OSError), {k:k for k in ('RX1','RX2','RX3')}, 'TAG')
+        self.assertIsNone(session.reader_error)
+        self.assertTrue(all(c.kwargs['timeout']==0 for c in opened.call_args_list))
+        self.assertEqual(session.sensors.cir_counts['RX3'], 2)
+        self.assertTrue(all(p.closed for p in ports.values()))
+        session.viewer.close()
+
     def test_imu_history_uses_only_last_ten_seconds_without_future_data(self):
         slow = [{'wall_s': time} for time in range(0, 51, 10)]
         history = imu_window(slow, 45)
