@@ -905,7 +905,6 @@ function drawMap(visible){
       const f=rec.length>1?i/(rec.length-1):1;
       mc.globalAlpha=0.15+0.75*f;
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
-      else if(series.index===2){mc.beginPath();mc.arc(x,y,4,0,7);mc.strokeStyle=series.color;mc.stroke();}
       else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
   }
@@ -934,7 +933,7 @@ function drawMap(visible){
       labels.push({x,y,text:tagName(series.mac),color:series.color});
     mc.strokeStyle=series.color;mc.lineWidth=2;
     if(series.comparison)mc.strokeRect(x-7,y-7,14,14);
-    else{mc.beginPath();mc.arc(x,y,series.index===2?10:7,0,7);mc.stroke();}
+    else{mc.beginPath();mc.arc(x,y,7,0,7);mc.stroke();}
   }
   if(sensorFrame.view?.marker){
     const [x,y,z]=sensorFrame.view.marker;
