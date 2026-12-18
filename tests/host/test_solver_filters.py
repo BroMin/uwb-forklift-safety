@@ -91,7 +91,7 @@ class SolverFilters(unittest.TestCase):
         modules = load_filters(CFG.filters)
         chain = FilterChain(CFG.filters[::-1], CFG, modules)
         self.assertEqual(chain.solver_keys, ['signal_quality.py', 'range_kalman.py',
-                                             'range_imu_kalman.py', 'cir_wls.py', 'range_ekf.py'])
+                                             'range_imu_kalman.py', 'cir_wls.py', 'nlos_wls.py', 'range_ekf.py'])
         self.assertEqual(chain.position_keys, ['kalman.py', 'imu_kalman.py'])
         seen = []
 

@@ -61,6 +61,10 @@ def filter_groups(selection, modules):
     # 신호 검증은 거리 갱신 전, 초기 좌표가 필요한 EKF는 거리 갱신 후 실행한다.
     solver.sort(key=lambda k: (getattr(modules[k][1], 'needs_solution', False),
                                not getattr(modules[k][1], 'check_signals', False)))
+    # 두 가중치를 결합할 때는 신경망이 기존 CIR 가중치를 낮추는 순서를 유지한다.
+    if 'cir_wls.py' in solver and 'nlos_wls.py' in solver and solver.index('nlos_wls.py') < solver.index('cir_wls.py'):
+        solver.remove('nlos_wls.py')
+        solver.insert(solver.index('cir_wls.py')+1, 'nlos_wls.py')
     return solver, position
 
 
@@ -102,6 +106,7 @@ class FilterChain:
         layers = self.instances.get(mac, {})
         return dict(selection=self.selection, error=self.errors.get(mac),
                     cir_wls=getattr(layers.get('cir_wls.py'), 'status', None),
+                    nlos_wls=getattr(layers.get('nlos_wls.py'), 'status', None),
                     validity=getattr(layers.get('signal_quality.py'), 'status', None),
                     ekf=getattr(layers.get('range_ekf.py'), 'status', None),
                     mean_us={k: round(total / count / 1000, 2) for k, (total, count) in self.times.items() if count})
@@ -155,9 +160,11 @@ class FilterChain:
                     finally:
                         if self.performance is not None:
                             self.performance.observe('positioning.filtered', finished, perf_counter_ns())
-                    wls = modules.get('cir_wls.py')
-                    if reason and wls and wls.status:
-                        wls.status = dict(wls.status, fallback=reason)
+                    if reason:
+                        for key in ('cir_wls.py', 'nlos_wls.py'):
+                            wls = modules.get(key)
+                            if wls and wls.status and not wls.status['fallback']:
+                                wls.status = dict(wls.status, fallback=reason)
             return result
         finally:
             if finished is None:
@@ -185,7 +192,7 @@ class FilterChain:
                                     d1, sensors, original_ranges_m=ranges, tdoa_counts=tuple(dts) if dts is not None else (),
                                     timing=timing, tag_k_m=tag_k, ant_delay_m=delta if dts is not None else None,
                                     comparison=comparison, inference=inference)
-                for key in ('cir_wls.py', 'range_ekf.py'):
+                for key in ('cir_wls.py', 'nlos_wls.py', 'range_ekf.py'):
                     if key in self.instances[mac]:
                         self.instances[mac][key].status = None
                 for stage in self.solver_keys:

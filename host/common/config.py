@@ -25,7 +25,7 @@ DEFAULT_RUN_CONFIG = {
     "device_group": "PI4",
     "neural_networks": ["cnn_nlos.py", "cae_nlos.py"],
     "filters": ["signal_quality.py", "range_kalman.py", "range_imu_kalman.py", "cir_wls.py",
-                "range_ekf.py", "kalman.py", "imu_kalman.py"],
+                "nlos_wls.py", "range_ekf.py", "kalman.py", "imu_kalman.py"],
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
         "mode_check": "host.stages.defaults:StatModeCheck",
