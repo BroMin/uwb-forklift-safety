@@ -477,16 +477,10 @@ function setupFilterOrder(list,items,saved,changed){
     if(!Array.isArray(keys))return;
     const order=[...new Set(keys)].map(key=>items.find(m=>m.key===key)).filter(Boolean);
     const next=items.slice();
-    for(const phase of new Set(items.map(m=>m.phase))){
-      const part=order.filter(m=>m.phase===phase);
+    for(const group of groups.keys()){
+      const part=order.filter(m=>m.group===group);
       let n=0;
       items.forEach((m,i)=>{if(part.includes(m))next[i]=part[n++];});
-    }
-    const cir=next.findIndex(m=>m.group==='solver' && m.key==='cir_wls.py');
-    const nn=next.findIndex(m=>m.group==='solver' && m.key==='nlos_wls.py');
-    if(nn>=0 && nn<cir){
-      if(order.includes(next[nn]))next.splice(nn,0,next.splice(cir,1)[0]);
-      else next.splice(cir,0,next.splice(nn,1)[0]);
     }
     if(next.some((m,i)=>m!==items[i])){
       items.splice(0,items.length,...next);
@@ -494,12 +488,7 @@ function setupFilterOrder(list,items,saved,changed){
     }
   }
   function canMove(m,target){
-    if(!target || m===target || m.phase!==target.phase)return false;
-    if(m.group!=='solver')return true;
-    const from=items.indexOf(m), to=items.indexOf(target);
-    if(m.key==='cir_wls.py' && items.slice(from+1,to+1).some(v=>v.key==='nlos_wls.py'))return false;
-    if(m.key==='nlos_wls.py' && items.slice(to,from).some(v=>v.key==='cir_wls.py'))return false;
-    return true;
+    return target && m!==target && m.group===target.group;
   }
   function move(m,target){
     const to=items.indexOf(target);
@@ -538,15 +527,13 @@ function setupFilterOrder(list,items,saved,changed){
     m.time=document.createElement('output');
     m.time.title='평균 처리 시간';
     label.append(m.check,m.name,m.time);
-    const movable=items.some(target=>target.phase===m.phase && target!==m &&
-      (m.group!=='solver' || !(m.key==='cir_wls.py' && target.key==='nlos_wls.py') &&
-      !(m.key==='nlos_wls.py' && target.key==='cir_wls.py')));
+    const movable=items.some(target=>canMove(m,target));
     const handle=m.handle=document.createElement(movable?'button':'span');
     handle.className='filter-handle';
     row.append(handle,label);
     if(!movable){
       handle.textContent='—';
-      handle.title=m.phase==='signal'?'신호 검사 먼저 실행':m.phase==='solution'?'좌표 계산 후 실행':'순서 고정';
+      handle.title='같은 그룹에 다른 필터가 없습니다.';
       continue;
     }
     handle.type='button';

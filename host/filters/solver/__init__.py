@@ -8,7 +8,6 @@ from ...common.positioning import BlinkTiming
 class SolverFilter:
     """시각·거리·신뢰도를 처리한다. 거리 EKF처럼 초기 좌표가 필요하면 needs_solution을 켠다."""
 
-    check_signals = False
     needs_solution = False
 
 

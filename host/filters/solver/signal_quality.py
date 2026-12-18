@@ -23,7 +23,6 @@ def power_score(dbm, floor):
 
 
 class Filter(SolverFilter):
-    check_signals = True
     needs_cir = True
     status = None
 
@@ -78,9 +77,9 @@ class Filter(SolverFilter):
             scores.append(float(score))
 
         # 삼각 부등식 두 방향을 확인한다. 마스터 오류는 모든 파생 거리에 영향을 준다.
-        usable = [i for i, q in enumerate(scores) if i and q >= MIN_SCORE]
+        usable = [i for i, q in enumerate(scores) if i and q >= MIN_SCORE and (not frame.accepted or frame.accepted[i])]
         keep = ()
-        if valid_tx and scores[0] >= MIN_MASTER:
+        if valid_tx and scores[0] >= MIN_MASTER and (not frame.accepted or frame.accepted[0]):
             for size in range(len(usable), 1, -1):
                 choices = []
                 for subset in combinations(usable, size):

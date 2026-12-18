@@ -74,6 +74,8 @@ class Filter(SolverFilter):
             if max(weights) - min(weights) < 1e-6:
                 reason = '동일 가중치'
             else:
+                if frame.weights:
+                    weights = [min(w, prev) for w, prev in zip(weights, frame.weights, strict=True)]
                 frame = replace(frame, weights=tuple(weights))
         self.status = dict(scores=scores, fallback=reason, seq=frame.blink_seq)
         return frame

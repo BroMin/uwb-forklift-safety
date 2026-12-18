@@ -44,13 +44,6 @@ def load_filters(files):
     return modules
 
 
-def solver_phase(cls):
-    """신호 검사, 거리 처리, 좌표를 요구하는 처리 순서로 분류한다."""
-    if getattr(cls, 'needs_solution', False):
-        return 'solution'
-    return 'signal' if getattr(cls, 'check_signals', False) else 'range'
-
-
 def filter_groups(selection, modules):
     """실시간·로그 재생·설정 창에서 동일한 두 필터 목록을 사용한다."""
     if (not isinstance(selection, list) or any(not isinstance(k, str) or k not in modules for k in selection)
@@ -63,13 +56,6 @@ def filter_groups(selection, modules):
             solver.append(key)
         else:
             position.append(key)
-    # 신호 검증은 거리 갱신 전, 초기 좌표가 필요한 EKF는 거리 갱신 후 실행한다.
-    phases = ('signal', 'range', 'solution')
-    solver.sort(key=lambda k: phases.index(solver_phase(modules[k][1])))
-    # 두 가중치를 결합할 때는 신경망이 기존 CIR 가중치를 낮추는 순서를 유지한다.
-    if 'cir_wls.py' in solver and 'nlos_wls.py' in solver and solver.index('nlos_wls.py') < solver.index('cir_wls.py'):
-        solver.remove('nlos_wls.py')
-        solver.insert(solver.index('cir_wls.py')+1, 'nlos_wls.py')
     return solver, position
 
 
@@ -101,8 +87,10 @@ class FilterChain:
         self.times = {k: [0, 0] for k in self.selection}
         self.errors = {}
         self.solver_ranges = {}
-        self.solve_after = next((k for k in reversed(self.solver_keys)
-                                 if not getattr(self.factories[k], 'needs_solution', False)), None)
+        # 연속된 거리 필터는 한 번만 풀고, 좌표가 필요한 모듈 앞에서 해를 갱신한다.
+        self.solution_keys = {k for k in self.solver_keys if getattr(self.factories[k], 'needs_solution', False)}
+        self.solve_after = {k for i, k in enumerate(self.solver_keys) if k not in self.solution_keys and
+                            (i+1 == len(self.solver_keys) or self.solver_keys[i+1] in self.solution_keys)}
         self.solve = (solver or LeastSquaresSolver()).build_filtered(config) if self.solve_after else None
         self.legacy_solver = None
 
@@ -120,7 +108,6 @@ class FilterChain:
         """한 필터의 입력·출력 형식과 관측 식별자를 확인하고 처리 시간을 기록한다."""
         modules = self.instances[frame.tag_mac]
         started = perf_counter_ns()
-        finished = None
         try:
             # 각 레이어의 전처리는 원본과 다음 레이어에 영향을 주지 않는다.
             layer = modules[stage]
@@ -153,32 +140,34 @@ class FilterChain:
             if stage in self.solver_keys:
                 if result.original_ranges_m != frame.original_ranges_m:
                     raise ValueError('원본 거리 변경 오류')
-                if getattr(modules[stage], 'needs_solution', False):
+                if stage in self.solution_keys:
                     if result.ranges_m != frame.ranges_m:
                         raise ValueError('좌표 계산 이후 거리 변경 오류')
                 elif result.xy_m != frame.xy_m:
                     raise ValueError('거리 처리 중 좌표 변경 오류')
-                if stage == self.solve_after:
-                    finished = perf_counter_ns()
-                    try:
-                        result, reason = self.solve(result)
-                    finally:
-                        if self.performance is not None:
-                            self.performance.observe('positioning.filtered', finished, perf_counter_ns())
-                    if reason:
-                        for key in ('cir_wls.py', 'nlos_wls.py'):
-                            wls = modules.get(key)
-                            if wls and wls.status and not wls.status['fallback']:
-                                wls.status = dict(wls.status, fallback=reason)
             return result
         finally:
-            if finished is None:
-                finished = perf_counter_ns()
+            finished = perf_counter_ns()
             if self.performance is not None:
                 group = 'solver' if stage in self.solver_keys else 'post'
                 self.performance.observe(f'{group}.{stage}', started, finished)
             self.times[stage][0] += finished - started
             self.times[stage][1] += 1
+
+    def _solve(self, frame):
+        """현재까지 변경된 거리·가중치·사용 앵커를 좌표에 반영한다."""
+        started = perf_counter_ns()
+        try:
+            result, reason = self.solve(frame)
+        finally:
+            if self.performance is not None:
+                self.performance.observe('positioning.filtered', started, perf_counter_ns())
+        if reason:
+            for key in ('cir_wls.py', 'nlos_wls.py'):
+                wls = self.instances[frame.tag_mac].get(key)
+                if wls and wls.status and not wls.status['fallback']:
+                    wls.status = dict(wls.status, fallback=reason)
+        return result
 
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None, *,
             timing=None, tag_k=None, comparison=None, inference=None):
@@ -190,7 +179,7 @@ class FilterChain:
                 self.instances[mac] = {key: factory() for key, factory in self.factories.items()}
             self.errors.pop(mac, None)
 
-            #[1]: Solver 필터링. 선택된 거리 필터를 반영한 해를 거리 EKF의 초기 좌표로 쓴다.
+            #[1]: Solver 필터링. 사용자가 지정한 순서를 유지하고 관측이 바뀐 구간만 다시 푼다.
             if self.solver_keys or self.legacy_keys:
                 ranges = () if dts is None else (d1, *(d1 + dt * CNT_M + delta for dt in dts))
                 frame = SolverFrame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), (x, y),
@@ -200,10 +189,18 @@ class FilterChain:
                 for key in ('cir_wls.py', 'nlos_wls.py', 'range_ekf.py'):
                     if key in self.instances[mac]:
                         self.instances[mac][key].status = None
+                base = None
+                all_used = (True,) * len(frame.anchors)
                 for stage in self.solver_keys:
                     frame = self._process(stage, frame)
                     if frame is None:
                         return None
+                    if stage in self.solution_keys:
+                        base = frame
+                    elif stage in self.solve_after and (
+                            base is None or frame.ranges_m != base.ranges_m or frame.weights != base.weights or
+                            (frame.accepted or all_used) != (base.accepted or all_used)):
+                        frame = self._solve(frame)
                 (x, y), d1, sensors = frame.xy_m, frame.master_distance_m, frame.sensors
                 if self.solver_keys and frame.ranges_m:
                     used = frame.accepted or (True,) * len(frame.ranges_m)

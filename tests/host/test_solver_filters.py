@@ -90,8 +90,8 @@ class SolverFilters(unittest.TestCase):
     def test_two_groups_and_distinct_frames(self):
         modules = load_filters(CFG.filters)
         chain = FilterChain(CFG.filters[::-1], CFG, modules)
-        self.assertEqual(chain.solver_keys, ['signal_quality.py', 'cir_wls.py', 'nlos_wls.py',
-                                             'range_imu_kalman.py', 'range_kalman.py', 'range_ekf.py'])
+        self.assertEqual(chain.solver_keys, ['range_ekf.py', 'nlos_wls.py', 'cir_wls.py',
+                                             'range_imu_kalman.py', 'range_kalman.py', 'signal_quality.py'])
         self.assertEqual(chain.position_keys, ['imu_kalman.py', 'kalman.py'])
         seen = []
 
@@ -107,13 +107,32 @@ class SolverFilters(unittest.TestCase):
 
         modules = {'out': ('좌표', Coordinates), 'range_ekf.py': modules['range_ekf.py'], 'in': ('거리', Ranges)}
         self.pipe = FilterChain(list(modules), CFG, modules)
-        self.assertEqual(self.pipe.selection, ['in', 'range_ekf.py', 'out'])
+        self.assertEqual(self.pipe.selection, ['range_ekf.py', 'in', 'out'])
         self.assertEqual(self.send(1, observation(1))[:2], (.2, .3))
         self.assertIsInstance(seen[0], SolverFrame)
         self.assertIsInstance(seen[1], PositionFrame)
         self.assertFalse(hasattr(seen[1], 'ranges_m'))
         np.testing.assert_allclose(seen[1].xy_m, (-.1, -.15))
         self.assertEqual(self.pipe.status(2)['ekf'], '초기화')
+
+    def test_solve_between_layers_and_preserve_rejections(self):
+        class Mask(SolverFilter):
+            def process(self, frame):
+                return replace(frame, accepted=(True, True, False, True))
+
+        class Shift(SolverFilter):
+            needs_solution = True
+
+            def process(self, frame):
+                return replace(frame, xy_m=(-.1, -.15))
+
+        modules = dict(mask=('제외', Mask), shift=('좌표', Shift), **load_filters(LAYERS))
+        self.pipe = FilterChain(['mask', 'shift', 'signal_quality.py'], CFG, modules)
+        from unittest.mock import Mock
+        self.pipe.solve = Mock(wraps=self.pipe.solve)
+        self.assertEqual(self.send(0, observation(0))[:2], (-.1, -.15))
+        self.assertEqual(self.pipe.solve.call_count, 1)
+        self.assertEqual(self.pipe.status(2)['validity']['used'], ['RX1', 'RX2', 'RX4'])
 
     def test_raw_clocks_and_twr_per_tag(self):
         viewer = WebViewer(CFG)

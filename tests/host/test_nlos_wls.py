@@ -118,9 +118,9 @@ class NeuralWlsTests(unittest.TestCase):
     def test_solver_improves_synthetic_reflection_alone_and_combined(self):
         frame = inputs()
         modules = load_filters([KEY, 'cir_wls.py'])
-        for selection in ([KEY], [KEY, 'cir_wls.py']):
+        for selection in ([KEY], [KEY, 'cir_wls.py'], ['cir_wls.py', KEY]):
             chain = FilterChain(selection, CFG, modules)
-            self.assertEqual(chain.solver_keys[-1], KEY)
+            self.assertEqual(chain.solver_keys, selection)
             result = chain.run(2, 10.02, 255, *LS, RANGES[0], DTS, 0., frame.rsl_dbm,
                                frame.sensors, inference=frame.inference)
             self.assertLess(dist(result[:2], TARGET), dist(LS, TARGET))
