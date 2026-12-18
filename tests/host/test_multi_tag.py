@@ -25,6 +25,7 @@ from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 from host.common.constants import U, CNT_M, WRAP
 from host.common.positioning import make_xy_solver
 from host.common.protocol import process_position_report, frame_sync_id
+from host.filters import FilterChain, load_filters
 
 CONFIG = parse_run_config(DEFAULT_RUN_CONFIG)
 ROLES = (CONFIG.master, *CONFIG.slaves)
@@ -120,7 +121,9 @@ class MultiTagTests(unittest.TestCase):
                             if step == 16 and i == 2 and mac == 3:
                                 continue
                             receive(tracker, role, sent + flight[i] + i*2000, packet)
-                results = tracker.drain_tagged()
+                results = tracker.drain_tagged(include_timing=True)
+                layers = ['range_ekf.py', 'signal_quality.py']
+                chain = FilterChain(layers, CONFIG, load_filters(layers))
                 for mac, point in positions.items():
                     fixes = [fix for source, fix, _ in results if source == mac]
                     self.assertGreaterEqual(len(fixes), 12)
@@ -128,6 +131,12 @@ class MultiTagTests(unittest.TestCase):
                     self.assertIn(0, [f[1] for f in fixes])
                     for fix in fixes:
                         np.testing.assert_allclose(fix[2:4], point, atol=.03)
+                        timing = fix[7]
+                        self.assertEqual(timing.fsl_dbm, (-73.,)*4)
+                        self.assertIsNotNone(timing.sync_id)
+                        result = chain.run(mac, *fix[:6], 0., fix[6], timing=timing, tag_k=0.)
+                        self.assertIsNotNone(result, chain.status(mac))
+                        np.testing.assert_allclose(result[:2], point, atol=.04)
 
     def test_scheduled_blinks_recover_after_asymmetric_loss(self):
         """한 태그의 RX1 또는 RX3 보고만 여러 바퀴 빠져도 다른 태그와 독립적으로 복구한다."""

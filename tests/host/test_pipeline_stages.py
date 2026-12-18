@@ -20,6 +20,11 @@ class PipelineStageTests(unittest.TestCase):
         config = parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=old))
         self.assertEqual(config.stages, {'solver': 'host.stages.defaults:LinearSolver'})
         self.assertIn('positioning', old)
+        previous = ['kalman.py', 'imu_kalman.py', 'cir_wls.py']
+        self.assertEqual(parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=old, filters=previous)).filters,
+                         DEFAULT_RUN_CONFIG['filters'])
+        self.assertEqual(parse_run_config(dict(DEFAULT_RUN_CONFIG, filters=previous)).filters, previous)
+        self.assertEqual(parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=old, filters=[])).filters, [])
         both = dict(old, solver='host.stages.defaults:LeastSquaresSolver')
         config = parse_run_config(dict(DEFAULT_RUN_CONFIG, stages=both))
         self.assertEqual(config.stages, {'solver': both['solver']})

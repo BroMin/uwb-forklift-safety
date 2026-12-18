@@ -23,7 +23,8 @@ DEFAULT_RUN_CONFIG = {
     "imu_sample_rate_hz": 400,
     "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
-    "filters": ["cir_wls.py", "kalman.py", "imu_kalman.py"],
+    "filters": ["signal_quality.py", "range_kalman.py", "range_imu_kalman.py", "cir_wls.py",
+                "range_ekf.py", "kalman.py", "imu_kalman.py"],
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
         "mode_check": "host.stages.defaults:StatModeCheck",
@@ -179,6 +180,10 @@ def parse_run_config(config: dict) -> RunConfig:
     stages = stages.copy()
     if "positioning" in stages:
         legacy = stages.pop("positioning")
+        if "solver" not in stages and set(filters) in (
+                {"kalman.py", "imu_kalman.py"}, {"cir_wls.py", "kalman.py", "imu_kalman.py"}):
+            # 이전 기본 모듈을 재배열한 경우에도 두 좌표 칼만의 상대 순서는 유지한다.
+            filters = DEFAULT_RUN_CONFIG["filters"][:-2] + [k for k in filters if k != "cir_wls.py"]
         stages.setdefault("solver", legacy)
     if "solver" in stages:
         stages["solver"] = {
