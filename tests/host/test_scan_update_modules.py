@@ -28,6 +28,8 @@ class MockBoard:
         self.reports_sync_in_stat = False
         self.ignore_stop = False
         self.ignore_sync = False
+        self.tag_mac = 300
+        self.ignore_tag_write = False
         self.output = b""
 
     @property
@@ -62,8 +64,13 @@ class MockBoard:
         elif command == "STOP":
             if not self.ignore_stop:
                 self.pending = "NONE"
-        elif command == "TAGID" and self.app == "SIMPLETX":
-            self.output += b"TAGID\rTAGID: 300\r\n"
+        elif command.startswith("TAGID") and self.app == "SIMPLETX":
+            value = self.tag_mac
+            if " " in command:
+                value = int(command.split()[1])
+                if not self.ignore_tag_write:
+                    self.tag_mac = value
+            self.output += f"{command}\rTAGID: {value}\r\n".encode()
         elif command in self.apps:
             if self.app != "NONE":
                 raise AssertionError("App start sent before confirming idle")
@@ -413,6 +420,85 @@ class TagDiagnosticsTests(unittest.TestCase):
         text = self.render()
         self.assertIn("TAGID 조회 실패 · UWB 미확인", text)
         self.assertNotIn("정상 작동 중", text)
+
+
+class TagModeTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [diagnose.Result("COM7", "C3C960C24C28", app="SIMPLETX", tag_mac=2),
+                     diagnose.Result("COM8", "C3460AB0BB49", app="SIMPLETX", tag_mac=2)]
+        self.ports = SimpleNamespace(comports=lambda: [UsbPort(r.port, r.serial_number) for r in self.rows])
+        self.registry = {"PI4": {
+            "TAG1": {"J20": self.rows[0].serial_number, "MODE": "SIMPLETX", "MAC": 2},
+            "TAG2": {"J20": self.rows[1].serial_number.lower(), "MODE": "SIMPLETX", "MAC": "300"}}}
+        self.boards = [MockBoard(), MockBoard()]
+        for board in self.boards:
+            board.tag_mac = 2
+
+    def configure(self, target="all", choice="5"):
+        source = SimpleNamespace(read_text=lambda **kw: json.dumps(self.registry))
+        args = SimpleNamespace(baud=230400, timeout=0.5, seconds=0)
+        serial = SimpleNamespace(SerialException=OSError)
+        boards = {r.port: board for r, board in zip(self.rows, self.boards)}
+        with (patch.object(diagnose, "SERIAL_MAP", source),
+              patch.object(diagnose, "probe_rows", return_value=self.rows),
+              patch.object(diagnose, "open_serial_port", side_effect=lambda _, port, **kw: boards[port]),
+              patch("builtins.input", side_effect=[target, choice]),
+              patch.object(diagnose, "sleep"), redirect_stdout(io.StringIO()) as output):
+            scan = diagnose.scan_ports(serial, {}, self.rows, args)
+            status = diagnose.configure_modules(serial, self.ports, scan.results, args,
+                                                registered_modes=scan.registered_modes)
+        return status, output.getvalue()
+
+    def test_registered_modes_resolve_duplicate_boot_addresses_and_read_back_each_tag(self):
+        status, text = self.configure()
+        self.assertEqual(status, 0)
+        for board, mac in zip(self.boards, (2, 300)):
+            self.assertEqual(board.commands, ["STAT", f"TAGID {mac}", "TAGID"])
+            self.assertEqual(board.tag_mac, mac)
+            self.assertIn(f"태그 MAC {mac} 적용 확인", text)
+
+    def test_direct_simpletx_applies_registered_mac_after_start(self):
+        self.boards[1].app = self.rows[1].app = "NONE"
+        status, _ = self.configure("2", "3")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.boards[0].commands, [])
+        self.assertEqual(self.boards[1].commands, ["STAT", "SIMPLETX", "STAT", "STAT", "TAGID 300", "TAGID"])
+
+    def test_wrong_readback_fails_even_when_set_reply_matches(self):
+        self.boards[1].ignore_tag_write = True
+        status, text = self.configure("2", "3")
+        self.assertEqual(status, 1)
+        self.assertIn("등록 MAC 300 적용 실패 (실제 2)", text)
+        self.assertNotIn("적용 확인", text)
+
+    def test_missing_mac_changes_only_mode_and_invalid_registration_skips_write(self):
+        del self.registry["PI4"]["TAG1"]["MAC"]
+        self.registry["PI4"]["TAG2"]["MAC"] = 65535
+        status, text = self.configure()
+        self.assertEqual(status, 1)
+        self.assertIn("등록 MAC 없음", text)
+        self.assertIn("등록 MAC 오류", text)
+        self.assertEqual(self.boards[0].commands, ["STAT"])
+        self.assertEqual(self.boards[1].commands, [])
+
+    def test_conflicting_or_duplicate_registered_macs_are_not_applied(self):
+        self.registry["PI5"] = {"TAG": {"J20": self.rows[1].serial_number, "MAC": 40}}
+        status, text = self.configure("2", "3")
+        self.assertEqual(status, 1)
+        self.assertIn("J20 등록 MAC 충돌", text)
+        del self.registry["PI5"]
+        self.registry["PI4"]["TAG2"]["MAC"] = 2
+        status, text = self.configure()
+        self.assertEqual(status, 1)
+        self.assertIn("중복", text)
+        self.assertFalse(any(board.commands for board in self.boards))
+
+    def test_unselected_tag_keeps_its_active_address(self):
+        self.rows[0].tag_mac = 300
+        status, text = self.configure("2", "3")
+        self.assertEqual(status, 1)
+        self.assertIn("전환 후 태그 MAC 300 중복", text)
+        self.assertFalse(any(board.commands for board in self.boards))
 
 
 class ListenerDiagnosticsTests(unittest.TestCase):

@@ -220,6 +220,8 @@ class Result:
     lstat_start: dict | None = None
     lstat_end: dict | None = None
     tag_mac: int | None = None
+    registered_mac: int | None = None
+    mac_problem: str = ""
 
 
 def query_with_retry(reader, command, response, timeout):
@@ -388,6 +390,9 @@ def apply_mode(reader, mode, timeout):
 
 
 def set_mode(serial, module, mode, args):
+    """선택한 모드를 확인한 뒤 태그의 휘발성 MAC을 등록값으로 설정하고 재조회한다."""
+    if mode[0] == "SIMPLETX" and module.mac_problem:
+        raise ModeChangeError(module.mac_problem)
     with open_reader(serial, module.port, args) as reader:
         for _ in range(3):
             if reader.query(b"STAT", "info", args.timeout):
@@ -399,6 +404,13 @@ def set_mode(serial, module, mode, args):
             raise ModeChangeError("전환 전 장치 확인 실패")
 
         apply_mode(reader, mode, args.timeout)
+        if mode[0] == "SIMPLETX" and module.registered_mac is not None:
+            mac = module.registered_mac
+            reader.query(f"TAGID {mac}".encode("ascii"), "tag_mac", args.timeout)
+            if not query_with_retry(reader, b"TAGID", "tag_mac", args.timeout):
+                raise ModeChangeError(f"SIMPLETX 확인, MAC {mac} 적용 후 TAGID 응답 없음")
+            if reader.tag_mac != mac:
+                raise ModeChangeError(f"SIMPLETX 확인, 등록 MAC {mac} 적용 실패 (실제 {reader.tag_mac})")
 
 
 def prompt_choice(prompt, choices, *, multiple=False, invalid_message="목록에 있는 번호를 입력하세요."):
@@ -510,8 +522,15 @@ def configure_modules(serial, list_ports, results, args, *, registered_modes=Non
     can_check_blinks = len(plans) == 1 and not any(
         result.app == "SIMPLETX" or result.traffic.tag_observed for result in results
     )
+    # 같은 기본 MAC으로 부팅한 태그 여러 대를 서로 다른 주소로 한꺼번에 전환할 수 있다.
+    planned = {module.port: mode[0] for _, module, mode in plans}
+    final_macs = Counter(
+        row.registered_mac if row.port in planned and row.registered_mac is not None else row.tag_mac
+        for row in results if planned.get(row.port, row.app) == "SIMPLETX"
+    )
     for index, module, mode in plans:
         label = f"[{index}] {module.port}"
+        mac = module.registered_mac if mode[0] == "SIMPLETX" else None
         try:
             current_ports = [port for port in list_ports.comports() if is_j20(port)]
             if not any(
@@ -519,13 +538,21 @@ def configure_modules(serial, list_ports, results, args, *, registered_modes=Non
                 for port in current_ports
             ):
                 raise ModeChangeError("J20 포트나 USB 일련번호가 변경됐습니다. 다시 스캔하세요.")
-            if use_registered:
+            if use_registered or mac is not None:
                 number = j20_serial_number(module.serial_number)
                 if sum(j20_serial_number(port.serial_number) == number for port in current_ports) != 1:
                     raise ModeChangeError("같은 J20 일련번호의 포트가 여러 개 감지됐습니다.")
+            if mac is not None and final_macs[mac] > 1:
+                raise ModeChangeError(f"전환 후 태그 MAC {mac} 중복")
             set_mode(serial, module, mode, args)
+            if mac is not None:
+                report(f"{label} | 태그 MAC {mac} 적용 확인")
+            elif mode[0] == "SIMPLETX":
+                report(f"{label} | 등록 MAC 없음 · 모드만 적용")
         except SimpleTxStatusTimeout as error:
-            if can_check_blinks:
+            if mac is not None:
+                rf_status = f"등록 MAC {mac} 미적용"
+            elif can_check_blinks:
                 anchor, observed = observe_tag_blinks(serial, list_ports, results, args, module.port)
                 if anchor:
                     report(f"{label} | 태그 Blink 수신 확인 (앵커 {anchor}) · STAT 미확인")
@@ -558,7 +585,6 @@ class Scan:
     confirmed: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
     serial_map: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     registered_modes: dict[str, tuple[str, bool | None]] = field(default_factory=dict)
-    tag_macs: dict[tuple[str, str], int | None] = field(default_factory=dict)
 
 
 def registered_port_codes(serial_map, port_index):
@@ -644,6 +670,33 @@ def probe_rows(serial, rows, args):
         return list(executor.map(inspect, rows))
 
 
+def match_tag_macs(rows, serial_map, tag_macs):
+    """J20 일련번호로 등록 MAC을 찾고 진단과 모드 변경에 같은 충돌 검사를 사용한다."""
+    by_serial = defaultdict(list)
+    for key, (_, number) in serial_map.items():
+        if number:
+            by_serial[number].append(key)
+    registered = Counter((group, mac) for (group, _), mac in tag_macs.items() if mac is not None)
+    for row in rows:
+        entries = by_serial[j20_serial_number(row.serial_number)]
+        values = {tag_macs[key] for key in entries if key in tag_macs}
+        row.registered_mac = None
+        row.mac_problem = ""
+        if not values:
+            continue
+        if None in values:
+            row.mac_problem = "등록 MAC 오류"
+        elif len(values) > 1:
+            row.mac_problem = "J20 등록 MAC 충돌"
+        elif len({group for group, _ in entries}) != len(entries):
+            row.mac_problem = "같은 그룹에 J20 중복 등록"
+        else:
+            row.registered_mac = values.pop()
+            if any(registered[group, row.registered_mac] > 1 for group, role in entries
+                   if (group, role) in tag_macs):
+                row.mac_problem = "등록 MAC 중복"
+
+
 def scan_ports(serial, j9_ports, rows, args):
     warnings = []
     tag_macs = {}
@@ -651,8 +704,10 @@ def scan_ports(serial, j9_ports, rows, args):
     j20_ports = {row.port: row.serial_number for row in rows if row.port}
     matches = confirmed_modules(serial_map, j9_ports, j20_ports, warnings)
     registered_modes = resolve_registered_modes(serial_map, mode_values, warnings)
-    return Scan(results=probe_rows(serial, rows, args), warnings=warnings, j9_ports=j9_ports,
-                confirmed=matches, serial_map=serial_map, registered_modes=registered_modes, tag_macs=tag_macs)
+    results = probe_rows(serial, rows, args)
+    match_tag_macs(results, serial_map, tag_macs)
+    return Scan(results=results, warnings=warnings, j9_ports=j9_ports,
+                confirmed=matches, serial_map=serial_map, registered_modes=registered_modes)
 
 
 def detect_ports(list_ports, selected=None):
@@ -759,30 +814,21 @@ def diagnostic_lines(result):
     return lines
 
 
-def tag_diagnosis(result, scan, connected, registered):
+def tag_diagnosis(result, connected):
     """태그의 J20 조회값과 등록값을 비교하고 주소만으로 구분할 수 없는 이유를 표시한다."""
     mac = result.tag_mac
-    number = j20_serial_number(result.serial_number)
-    entries = [key for key, (_, sn) in scan.serial_map.items() if number and sn == number]
-    expected = {scan.tag_macs[key] for key in entries if key in scan.tag_macs}
-    labels = [str(value) for value in sorted(expected - {None})]
-    if None in expected:
-        labels.append("오류")
-    label = f"MAC {mac or '?'} (등록 {', '.join(labels) or '없음'})"
+    expected = result.registered_mac
+    label = f"MAC {mac or '?'} (등록 {expected or ('오류' if result.mac_problem else '없음')})"
 
     warnings = []
     if mac is None:
         warnings.append("TAGID 조회 실패 · UWB 미확인")
     elif connected[mac] > 1:
         warnings.append("실제 MAC 중복 · 송신원 구분 불가")
-    if None in expected:
-        warnings.append("등록 MAC 오류")
-    if len(expected) > 1:
-        warnings.append("J20 등록 MAC 충돌")
-    elif mac is not None and expected and None not in expected and mac not in expected:
+    if result.mac_problem:
+        warnings.append(result.mac_problem)
+    if mac is not None and expected is not None and mac != expected:
         warnings.append("등록 MAC 불일치")
-    if any(registered[group, scan.tag_macs.get((group, role))] > 1 for group, role in entries):
-        warnings.append("등록 MAC 중복")
     return label, " · ".join(warnings)
 
 
@@ -799,7 +845,6 @@ def print_scan(scan):
     results = scan.results
     listeners = [row for row in results if row.app == "LISTENER" and not row.problem]
     connected = Counter(row.tag_mac for row in results if row.app == "SIMPLETX" and row.tag_mac is not None)
-    registered = Counter((group, mac) for (group, _), mac in scan.tag_macs.items() if mac is not None)
     observed = {mac for row in listeners for mac in row.traffic.blinks}
     print("\n<J20>")
     rows = []
@@ -807,7 +852,7 @@ def print_scan(scan):
         codes = j20_codes.get(j20_serial_number(result.serial_number), ())
         label = warning = ""
         if result.app == "SIMPLETX":
-            label, warning = tag_diagnosis(result, scan, connected, registered)
+            label, warning = tag_diagnosis(result, connected)
         rows.append(result_fields(index, result, result.tag_mac in observed, use_color,
                                   codes=codes, mac_label=label, warning=warning))
     print_rows(rows)
