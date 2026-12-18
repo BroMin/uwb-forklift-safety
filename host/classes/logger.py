@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 
 from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
-from ..common.binlog import FIX_TIMING, SAMPLE_INFO, TAG_ID
+from ..common.binlog import FIX_SLAVES, FIX_TIMING, SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
@@ -50,11 +50,13 @@ class Logger(SensorLog):
             break
 
     def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *, tag_mac=None,
-                   comparison: tuple[float, float, float] | None = None, timing=None):
+                   comparison: tuple[float, float, float] | None = None, timing=None, comparison_ranges=None):
         """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
         payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
         if comparison is not None:
             payload += FIX_COMPARISON.pack(*comparison)
+            if timing is not None and comparison_ranges is not None:
+                payload += FIX_SLAVES.pack(*comparison_ranges[1:])
         if timing is not None:
             payload += FIX_TIMING.pack(timing.tx, *timing.rx, *timing.offsets,
                                        -1 if timing.sync_id is None else timing.sync_id,

@@ -172,6 +172,8 @@ class SolverFilters(unittest.TestCase):
                 ranges[3] += 1.5
             result = self.pipe.run(2, i*.02, i, *target, ranges[0],
                                    (ranges[1:]-ranges[0])/CNT_M, 0., [-60.]*4)
+            if i == 100:
+                self.assertIsNone(self.pipe.solver_ranges[2][3])
             errors.append(dist(target, result[:2]))
         self.assertLess(np.percentile(errors, 95), .02)
         self.assertIsNotNone(self.send(0, observation(0)))

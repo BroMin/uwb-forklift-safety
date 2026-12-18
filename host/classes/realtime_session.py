@@ -390,9 +390,10 @@ class RealtimeSession:
                 self.tag_views[mac] = self.view
             if self.logger is not None:
                 self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta,
-                                       comparison=comparison, timing=timing, **tag)
+                                       comparison=comparison, timing=timing, comparison_ranges=comparison_ranges, **tag)
             filtered = self.viewer.publish_fix(wall, x, y, d1, rsls, seq=seq, dts=dts, delta=tr.delta,
-                                               comparison=comparison, timing=timing, tag_k=tr.tag_k, view=self.view, **tag)
+                                               comparison=comparison, comparison_ranges=comparison_ranges,
+                                               timing=timing, tag_k=tr.tag_k, view=self.view, **tag)
             if self.logger is not None:
                 if filtered is not None:
                     self.filtered_tags.add(mac)

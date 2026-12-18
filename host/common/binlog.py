@@ -29,6 +29,7 @@ HEADER = Struct('<BBdQHI')
 FIX = Struct('<q12d')
 FIX_TIMING = Struct('<5q4dq4d')  # 태그 TX, 앵커 RX, 태그·슬레이브 오프셋, Sync ID, FSL
 FIX_COMPARISON = Struct('<3d')  # 같은 Blink의 예측 미적용 x, y, 마스터 거리 [m]
+FIX_SLAVES = Struct('<3d')     # 직전 Sync 기준 슬레이브별 거리 [m], 설정 순서
 IMU = Struct('<BQhhh')
 CIR_HEADER = Struct('<BQ')
 CIR_WINDOW = Struct('<HHhh')
@@ -167,8 +168,9 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
 def valid_record_size(kind: str, anchor: int, size: int) -> bool:
     """레코드 종류별 앵커 번호와 페이로드 길이를 확인한다."""
     if kind == 'fix':
-        return anchor == 0 and size - FIX.size in (0, FIX_COMPARISON.size, FIX_TIMING.size,
-                                                   FIX_COMPARISON.size + FIX_TIMING.size)
+        return anchor == 0 and size - FIX.size in (
+            0, FIX_COMPARISON.size, FIX_TIMING.size, FIX_COMPARISON.size + FIX_TIMING.size,
+            FIX_COMPARISON.size + FIX_SLAVES.size + FIX_TIMING.size)
     if kind == 'ground_truth':
         return anchor == 0 and size == GROUND_TRUTH.size
     if kind in ('counters', 'view'):
@@ -199,13 +201,22 @@ def fix_timing(record: Record) -> BlinkTiming | None:
                        tuple(v if math.isfinite(v) else None for v in fields[10:]))
 
 
+def fix_comparison_slaves(record: Record) -> tuple | None:
+    """확장된 좌표 레코드에서만 직전 Sync 기준 슬레이브 거리 [m]를 읽는다."""
+    start = FIX.size + FIX_COMPARISON.size
+    if len(record.payload) == start + FIX_SLAVES.size + FIX_TIMING.size:
+        return FIX_SLAVES.unpack_from(record.payload, start)
+    return None
+
+
 def fix_fields(record: Record, config: RunConfig) -> dict:
     """좌표 레코드를 기존 CSV와 같은 거리·보정값·앵커별 필드로 펼친다."""
     seq, x, y, d1, k, delta, *values = FIX.unpack_from(record.payload)
     fields = dict(tag_mac=record.tag_mac, wall=record.wall, seq=seq, x=x, y=y, d1=d1, tof1=2 * d1 + k, k=k, delta=delta,
                   **{f'dt_{name}': value for name, value in zip(config.slaves, values[:3])},
                   **{f'rsl_{name}': value for name, value in zip((config.master, *config.slaves), values[3:])})
-    if len(record.payload) - FIX.size in (FIX_COMPARISON.size, FIX_COMPARISON.size + FIX_TIMING.size):
+    if len(record.payload) - FIX.size in (FIX_COMPARISON.size, FIX_COMPARISON.size + FIX_TIMING.size,
+                                         FIX_COMPARISON.size + FIX_SLAVES.size + FIX_TIMING.size):
         x, y, d1 = FIX_COMPARISON.unpack_from(record.payload, FIX.size)
         fields.update(x_no_prediction=x, y_no_prediction=y, d1_no_prediction=d1)
     return fields

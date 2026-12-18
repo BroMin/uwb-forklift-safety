@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from .communication import communication_record
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
-from ..common.constants import ANCHOR_ROLES, POSITION_LIMIT_M as LIMIT_M, WRAP
+from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_speed, board_window, motion_mg, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
@@ -45,6 +45,39 @@ def blink_measurement(config, wall, seq, timing, d1):
                 tx=int(timing.tx) % WRAP,
                 rx={k: int(t) % WRAP for k, t in zip((config.master, *config.slaves), timing.rx)},
                 twr_m=d1 if math.isfinite(d1) else None)
+
+
+def observation_row(wall, k, delta, d1, dts, timing, comparison=None, comparison_ranges=None):
+    """측위 한 건의 시각 [s], 보정값 [m], 보정·직전 Sync 거리 [m], 원시 RX−TX [count]."""
+    def finite(value):
+        return float(value) if value is not None and math.isfinite(value) else None
+
+    ranges = [finite(d1)]
+    if dts is not None and d1 is not None:
+        ranges.extend(finite(d1 + dt * CNT_M + delta) for dt in dts)
+    previous = None
+    if comparison_ranges is not None:
+        previous = [finite(d) for d in comparison_ranges]
+    elif comparison is not None:
+        previous = [finite(comparison[2])]
+    # 각 장치 카운터는 독립적으로 순환한다. 차이는 부호 있는 40비트로 표시한다.
+    raw = None if timing is None else [
+        (int(rx) - int(timing.tx) + WRAP // 2) % WRAP - WRAP // 2 for rx in timing.rx]
+    return wall, finite(k), finite(delta), ranges, previous, raw
+
+
+def observation_window(rows, wall, since):
+    """화면이 이미 받은 표본을 제외한 최근 10초의 관측을 시간순으로 반환한다."""
+    start = wall - GRAPH_WINDOW_S
+    if since is not None:
+        start = max(start, since)
+    recent = []
+    for row in reversed(rows):
+        if row[0] < start:
+            break
+        if row[0] <= wall:
+            recent.append(row)
+    return recent[::-1]
 
 
 def imu_window(samples, wall: float, since=None) -> dict:
@@ -257,6 +290,7 @@ class TagHistory:
         self._trail_limit = max(TRAIL_MAX, trail)
         self._points = deque()
         self._blink = None
+        self.observations = deque()
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
@@ -277,11 +311,14 @@ class TagHistory:
         self._recent_cir[anchor].append(record)
 
     def clear_filtered(self):
+        self.solver_observations = deque()
         self._filtered = deque()
         self._filtered_rows = self._filtered_bad = 0
 
-    def append_filtered(self, wall, result, rsl=None):
+    def append_filtered(self, wall, result, rsl=None, *, solver=None):
         """실시간·재생에서 동일한 표시 범위와 제외 건수를 유지한다."""
+        if solver is not None:
+            self.append_point(self.solver_observations, (wall, *solver))
         if result is not None and abs(result[0]) < LIMIT_M and abs(result[1]) < LIMIT_M:
             self.append_point(self._filtered, (wall, *result, rsl))
             self._filtered_rows += 1
@@ -349,7 +386,7 @@ class WebViewer:
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         catalog = [dict(key=k, title=self.filter_modules[k][0], group=group)
                    for group, keys in (('solver', solver_keys), ('position', position_keys)) for k in keys]
-        settings = {'FILTER_CATALOG_JSON': catalog,
+        settings = {'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
                                         maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
@@ -383,7 +420,7 @@ class WebViewer:
             return dict(selection=chain.selection, revision=self.filter_revision)
 
     def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, seq=None, dts=None, delta=0.,
-                    comparison: tuple[float, float, float] | None = None, timing=None, tag_k=None,
+                    comparison: tuple[float, float, float] | None = None, comparison_ranges=None, timing=None, tag_k=None,
                     view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
@@ -399,6 +436,8 @@ class WebViewer:
         """
         # 측위 발행 스레드에서만 실행한다. 모듈 호출 중 J20 수신 잠금은 잡지 않는다.
         chain = self.filters
+        k = getattr(self.config, 'tag_k_m', None) if tag_k is None else tag_k
+        row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
         if chain and math.isfinite(wall):
             sensors = None
             if chain.needs_sensors or chain.needs_motion or chain.needs_cir:
@@ -424,6 +463,7 @@ class WebViewer:
                 return
             tag._view = view
             tag._blink = (wall, seq, timing, d1) if timing is not None else None
+            tag.append_point(tag.observations, row)
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
@@ -439,8 +479,12 @@ class WebViewer:
                 else:
                     tag._comparison_bad += 1
             if chain and chain is self.filters:
-                tag.append_filtered(wall, result, rsl)
-                return dict(selection=chain.selection, revision=self.filter_revision, result=result)
+                solver = (*row[1:3], chain.solver_ranges.get(tag_mac)) if chain.solver_keys else None
+                tag.append_filtered(wall, result, rsl, solver=solver)
+                report = dict(selection=chain.selection, revision=self.filter_revision, result=result)
+                if solver is not None:
+                    report['solver'] = solver
+                return report
 
     def zero_imu(self, body):
         """선택 태그 또는 보드 전체에 직전 정지 구간의 영점을 적용한다."""
@@ -572,6 +616,7 @@ class WebViewer:
         names = tag_display_names(getattr(config, 'device_group', ''))
         return (self._html.replace('ANCHORS_JSON', json.dumps(config.anchor_positions_m, allow_nan=False))
                 .replace('MASTER_JSON', json.dumps(config.master))
+                .replace('SLAVES_JSON', json.dumps(getattr(config, 'slaves', ())))
                 .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False))
                 .replace('TAG_NAMES_JSON', json.dumps(names).replace('<', '\\u003c')).encode('utf-8'))
 
@@ -580,6 +625,7 @@ class WebViewer:
         query = query or {}
         playback = self.selected_recording(query)
         options = {name: True for name, param in (('include_comparison', 'compare'),
+                                                  ('include_observations', 'observations'),
                                                   ('include_performance', 'performance'))
                    if query.get(param) == ['1']}
         if 'points' in query:
@@ -606,7 +652,8 @@ class WebViewer:
             options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
         if 'filters' in query:
-            playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules, solver=self.solver)
+            playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules,
+                                   solver=self.solver, since=options.get('imu_since'))
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
         return dict(state, span=self._span, trail=self._trail)
@@ -681,6 +728,10 @@ class WebViewer:
 
                 points, twr = series(tag._points, added)
                 since = None if history and added is None else options.get('imu_since')
+                if options.get('include_observations'):
+                    state['observations'] = observation_window(tag.observations, now, since)
+                    if self.filters and self.filters.solver_keys:
+                        state['solver_observations'] = observation_window(tag.solver_observations, now, since)
                 state.update(pts=points, twr=twr, file=self.filename, rows=tag._rows, bad=tag._bad,
                              blink=blink_measurement(self.config, *tag._blink) if tag._blink else None,
                              cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,

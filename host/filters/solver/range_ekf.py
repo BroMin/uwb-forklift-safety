@@ -83,4 +83,6 @@ class Filter(SolverFilter):
         self.cov = a @ p @ a.T + gain @ r @ gain.T
         self.state, self.last = state, t
         self.status = f'{good.sum()}개 앵커 갱신'
-        return replace(frame, xy_m=tuple(state[:2]))
+        # 잔차 검사에서 제외된 앵커도 관측 그래프에 빈 표본으로 남긴다.
+        take[take] = good
+        return replace(frame, xy_m=tuple(state[:2]), accepted=tuple(take.tolist()))

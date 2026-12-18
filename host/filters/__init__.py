@@ -87,6 +87,7 @@ class FilterChain:
         self.previous = {}
         self.times = {k: [0, 0] for k in self.selection}
         self.errors = {}
+        self.solver_ranges = {}
         self.solve_after = next((k for k in reversed(self.solver_keys)
                                  if not getattr(self.factories[k], 'needs_solution', False)), None)
         self.solve = (solver or LeastSquaresSolver()).build_filtered(config) if self.solve_after else None
@@ -141,6 +142,7 @@ class FilterChain:
             timing=None, tag_k=None, comparison=None):
         """보정된 관측 한 건을 순서대로 처리해 (x, y, 마스터 거리)[m] 또는 None을 반환한다."""
         stage = '입력'
+        self.solver_ranges.pop(mac, None)
         try:
             if mac not in self.instances:
                 self.instances[mac] = {key: factory() for key, factory in self.factories.items()}
@@ -161,6 +163,10 @@ class FilterChain:
                     if frame is None:
                         return None
                 (x, y), d1, sensors = frame.xy_m, frame.master_distance_m, frame.sensors
+                if self.solver_keys and frame.ranges_m:
+                    used = frame.accepted or (True,) * len(frame.ranges_m)
+                    self.solver_ranges[mac] = tuple(float(d) if ok and isfinite(d) else None
+                                                    for d, ok in zip(frame.ranges_m, used))
 
             #[2]: 측위 결과 필터링. 새 좌표 모듈에는 앵커별 관측을 넘기지 않는다.
             point = PositionFrame(mac, wall, seq, (x, y), d1, sensors)

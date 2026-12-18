@@ -1,6 +1,6 @@
 """기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·센서·성능 지표를 복원한다."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from copy import copy
 import csv
@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from threading import Lock
 
-from ..common.binlog import fix_fields, fix_timing, read_log_header, read_records, sensor_fields
+from ..common.binlog import fix_comparison_slaves, fix_fields, fix_timing, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, motion_mg
 from ..common.protocol import parse_listener_report
@@ -21,7 +21,8 @@ from ..filters import FilterChain, validate
 from ..filters.base import CIR_HISTORY, CIR_MAX_AGE_S, match_cir
 from .zone import zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
-                         blink_measurement, imu_window, normalize_view, sensor_log_record, twr_window)
+                         blink_measurement, imu_window, normalize_view, observation_row, observation_window,
+                         sensor_log_record, twr_window)
 
 
 def matching_sensor_log(csv_path):
@@ -254,9 +255,15 @@ class LogPlayback:
         revision = data.get('revision')
         if self.recorded_filters and self.recorded_filters[-1][1] == selection:
             selection = self.recorded_filters[-1][1]
-        self.recorded_filters.append((wall, selection, revision, result))
+        solver = data.get('solver')
+        if not (isinstance(solver, list) and len(solver) == 3
+                and (solver[2] is None or isinstance(solver[2], list) and len(solver[2]) == 4)
+                and all(v is None or type(v) in (float, int) and abs(v) < 1e12
+                        for v in (*solver[:2], *(solver[2] or [])))):
+            solver = None
+        self.recorded_filters.append((wall, selection, revision, result, solver))
 
-    def apply_filters(self, state, selection, config, modules, *, solver=None):
+    def apply_filters(self, state, selection, config, modules, *, solver=None, since=None):
         """선택한 로그의 현재 재생 시각까지 태그별로 기록 결과를 복원하거나 다시 계산한다."""
         recorded = selection == 'recorded'
         if not recorded:
@@ -282,16 +289,20 @@ class LogPlayback:
                 if end > start:
                     if recorded:
                         for i in range(start, end):
-                            stamp, active, revision, value = rows[i]
+                            stamp, active, revision, value, observed = rows[i]
                             if i and rows[i-1][1:3] != (active, revision):
                                 history.clear_filtered()
                             if active:
-                                history.append_filtered(stamp, value)
+                                history.append_filtered(stamp, value, solver=observed)
                     else:
                         tag._recalculate(chain, history, mac, start, end)
                 tag.recalculation = selection, end, chain, history
                 target['filtered'] = list(history._filtered)[-limit:]
                 if target is state:
+                    if 'observations' in state and (recorded or chain.solver_keys):
+                        state['solver_observations'] = observation_window(history.solver_observations, wall, since)
+                        if recorded:
+                            state['solver_revision'] = rows[end-1][2] if end else None
                     state.update(filtered_rows=history._filtered_rows, filtered_bad=history._filtered_bad,
                                  filtered_twr=twr_window(history._filtered, wall),
                                  filters=chain.status(mac) if chain else dict(recorded=True,
@@ -326,7 +337,8 @@ class LogPlayback:
                     for k, rsl in zip(chain.anchors, rsls)} if self.binary else {}
             value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
                               timing=timing, tag_k=tag_k, comparison=comparison)
-            history.append_filtered(wall, value)
+            observed = (tag_k, delta, chain.solver_ranges.get(mac)) if chain.solver_keys and dts is not None else None
+            history.append_filtered(wall, value, solver=observed)
 
         if not self.binary:
             for wall, x, y, d1, rsl in self.points[start:end]:
@@ -445,7 +457,8 @@ class LogPlayback:
 
     def _snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
                  include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
-                 point_limit: int | None = None, imu_since: float | None = None, blink_mac: int | None = None):
+                 point_limit: int | None = None, imu_since: float | None = None, blink_mac: int | None = None,
+                 include_observations: bool = False):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -470,6 +483,7 @@ class LogPlayback:
 
         #[2]: 선택한 Blink와 최신 CIR, 성능 집계를 같은 파일에서 읽는다.
         blink = None
+        observations = []
         fix_end = bisect_right(self.filter_offsets, wall, key=itemgetter(0)) if blink_mac is not None else 0
         latest = {}
         performance = None
@@ -481,13 +495,27 @@ class LogPlayback:
         counter_end = bisect_right(self.counter_offsets, wall, key=itemgetter(0)) if include_performance else 0
         if (offsets or counter_end or fix_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
             with self.sensor_path.open('rb') as stream:
-                if fix_end:
-                    stamp, offset = self.filter_offsets[fix_end - 1]
+                begin = max(0, fix_end - 1)
+                cutoff = wall - GRAPH_WINDOW_S
+                if include_observations:
+                    if imu_since is not None:
+                        cutoff = max(cutoff, imu_since)
+                    begin = min(begin, bisect_left(self.filter_offsets, cutoff, key=itemgetter(0)))
+                for stamp, offset in self.filter_offsets[begin:fix_end]:
                     stream.seek(offset)
                     entry = next(read_records(stream), None)
                     if entry and (entry[1].kind, entry[1].wall, entry[1].tag_mac) == ('fix', stamp, blink_mac):
                         row = fix_fields(entry[1], self.config)
-                        blink = blink_measurement(self.config, stamp, row['seq'], fix_timing(entry[1]), row['d1'])
+                        timing = fix_timing(entry[1])
+                        if offset == self.filter_offsets[fix_end - 1][1]:
+                            blink = blink_measurement(self.config, stamp, row['seq'], timing, row['d1'])
+                        if include_observations and stamp >= cutoff:
+                            previous = None
+                            if 'd1_no_prediction' in row:
+                                previous = (row['d1_no_prediction'], *(fix_comparison_slaves(entry[1]) or ()))
+                            observations.append(observation_row(
+                                stamp, row['k'], row['delta'], row['d1'],
+                                [row[f'dt_{k}'] for k in self.config.slaves], timing, comparison_ranges=previous))
                 for anchor, stamp, offset in offsets:
                     stream.seek(offset)
                     if self.binary:
@@ -522,6 +550,8 @@ class LogPlayback:
             'cir':         latest,
             'signal':      signal,
         }
+        if include_observations:
+            state['observations'] = observations
         if include_anchor_imu:
             state['imu_by_anchor'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.imu.items() if samples}
         else:
