@@ -200,7 +200,6 @@ canvas[tabindex]:active{cursor:grabbing}
   #comparison-status:not(:empty){margin:0;font-size:12px}
 }
 b{font-weight:500;color:var(--strong)}
-.warn{color:var(--warn)}
 
 #record-picker,#playback{margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 #record-picker[hidden],#playback[hidden]{display:none}
@@ -974,16 +973,21 @@ function stats(series){
   }else rows.push(['좌표',series?series.label+' 좌표 없음':'표시할 위치를 선택하세요.']);
   rows.push(['RSL 평균',meanPower(latestFrame,'rsl')],['FSL 평균',meanPower(latestFrame,'fsl')]);
 
-  positionValues.replaceChildren(...rows.map(([label,value,weak])=>{
-    const row=document.createElement('tr'), heading=document.createElement('th');
-    heading.scope='row';
-    heading.textContent=label;
-    row.append(heading);
-    const cell=row.insertCell();
-    cell.textContent=value;
-    if(weak)cell.className='warn';
-    return row;
-  }));
+  // 스크롤 중에도 표의 행은 유지하고 달라진 수치만 바꾼다.
+  for(const [i,[label,value]] of rows.entries()){
+    let row=positionValues.rows[i];
+    if(!row){
+      row=positionValues.insertRow();
+      const heading=document.createElement('th');
+      heading.scope='row';
+      row.append(heading);
+      row.insertCell();
+    }
+    const [heading,cell]=row.cells;
+    if(heading.textContent!==label)heading.textContent=label;
+    if(cell.textContent!==value)cell.textContent=value;
+  }
+  while(positionValues.rows.length>rows.length)positionValues.deleteRow(-1);
 }
 function drawPositionSummary(visible){
   if(metricVisible(positionSummary))stats(firstPositionSeries(visible??positionSeries(latestFrame)));
