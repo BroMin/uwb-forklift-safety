@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -130,6 +131,42 @@ class UpdateFirmwareTests(unittest.TestCase):
              patch.object(updater, "flash_boards") as flash:
             yield scan, tools, build, flash
 
+    def test_windows_tool_path_keeps_path_first_and_discovers_local_tools(self):
+        programs = self.root / "Program Files"
+        tools = self.data / "firmware-validation-tools-123"
+        executables = [
+            programs / "SEGGER/JLink_V1012/JLink.exe",
+            tools / "cmake/cmake-3/bin/cmake.exe",
+            tools / "arm/gcc-arm-none-eabi-10/bin/arm-none-eabi-gcc.exe",
+            tools / "ninja/ninja.exe",
+        ]
+        for path in executables:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        env = {"PATH": "existing", "ProgramFiles": str(programs), "ProgramW6432": str(programs)}
+        with patch.dict(os.environ, env, clear=True):
+            paths = updater.windows_tool_path().split(os.pathsep)
+            self.assertEqual(os.environ["PATH"], "existing")
+        self.assertEqual(paths, ["existing", *(str(path.parent) for path in executables)])
+
+    def test_ninja_generator_matches_executable_and_preserves_make_support(self):
+        for name, generator in (("ninja.EXE", "Ninja"),
+                                ("mingw32-make.exe", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles")):
+            with self.subTest(name=name):
+                make = self.root / "bin with spaces" / name
+                configure, _ = updater.build_commands(self.sdk, make=str(make))
+                self.assertEqual(configure[configure.index("-G") + 1], generator)
+                self.assertIn("-DCMAKE_MAKE_PROGRAM=" + make.as_posix(), configure)
+
+    def test_windows_falls_back_to_ninja_when_mingw_is_missing(self):
+        def locate(name):
+            return None if name == "mingw32-make" else name
+
+        with patch.object(updater.os, "name", "nt"), patch.object(updater.shutil, "which", side_effect=locate):
+            self.assertEqual(updater.check_build_tools(), ("cmake", "ninja"))
+        with patch.object(updater.os, "name", "nt"), patch.object(updater.shutil, "which", side_effect=lambda name: name):
+            self.assertEqual(updater.check_build_tools(), ("cmake", "mingw32-make"))
+
     def test_parse_multiple_probes_and_ignore_duplicates(self):
         output = (
             "J-Link[0]: Connection: USB, Serial number: 760197764, ProductName: Qorvo\n"
@@ -214,6 +251,7 @@ class UpdateFirmwareTests(unittest.TestCase):
         with self.external_tools() as (_, _, _, flash):
             self.assertEqual(self.run_main(("all", "Y")), 0)
         self.assertEqual(flash.call_args.args[1], ["111", "222"])
+        self.assertIn("펌웨어 기록 완료 2/2대 (SN: 111, 222)", self.output)
         self.assert_cleaned()
 
     def test_cancel_never_copies_builds_or_flashes(self):
@@ -628,7 +666,7 @@ class UpdateFirmwareTests(unittest.TestCase):
     def test_flash_failure_stops_remaining_boards_and_reports_completed_serial(self):
         with patch.object(updater, "run_jlink", side_effect=["ok", updater.UpdateError("write failed")]) as jlink, \
              contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(updater.UpdateError, "111"):
+            with self.assertRaisesRegex(updater.UpdateError, "SN=222 기록 실패.*완료 1/3대.*111"):
                 updater.flash_boards("JLinkExe", ["111", "222", "333"], self.root / "new.hex")
         self.assertEqual(jlink.call_count, 2)
 

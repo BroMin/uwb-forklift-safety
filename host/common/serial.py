@@ -61,10 +61,39 @@ def unique_json_keys(pairs: list[tuple[str, object]]):
     return result
 
 
-def load_serial_map(path: Path, warnings: list[str]):
+def tag_address(value: object) -> int | None:
+    """등록표의 10진수 MAC을 태그 주소 범위로 검증한다."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}", value):
+        value = int(value)
+    return value if type(value) is int and 2 <= value <= 65534 else None
+
+
+def tag_display_names(group: str, path: Path = SERIAL_MAP) -> dict[int, str]:
+    """지정한 장치 그룹에서 Blink MAC이 유일한 태그의 등록 ID를 읽는다."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
+    except (OSError, ValueError):
+        return {}
+    modules = data.get(group) if isinstance(data, dict) else None
+    if not isinstance(modules, dict):
+        return {}
+    names = defaultdict(list)
+    for role, entry in modules.items():
+        if not isinstance(entry, dict) or not role.strip():
+            continue
+        if not role.upper().startswith("TAG") and entry.get("MODE") != "SIMPLETX":
+            continue
+        mac = tag_address(entry.get("MAC", 2 if role == "TAG" else None))
+        if mac is not None:
+            names[mac].append(role)
+    return {mac: roles[0] for mac, roles in names.items() if len(roles) == 1}
+
+
+def load_serial_map(path: Path, warnings: list[str], *, tag_macs: dict | None = None):
     """
     일련번호표에서 그룹·역할별 J9/J20 번호와 등록 MODE를 읽음
     path: 등록표 경로, warnings: 읽기·검증 경고를 추가할 목록
+    tag_macs: 스캔 시 그룹·역할별로 명시된 MAC을 받을 선택적 사전
     반환: {(그룹, 역할): (J9 번호, J20 번호)}, {(그룹, 역할): MODE}
     """
     #[1]: 등록표를 열고 JSON 객체인지 확인함
@@ -103,6 +132,8 @@ def load_serial_map(path: Path, warnings: list[str]):
                 numbers.append(number)
             #---[2-2]: 번호 쌍과 등록된 MODE를 각각 보관함
             serial_map[group, role] = tuple(numbers)
+            if tag_macs is not None and "MAC" in entry:
+                tag_macs[group, role] = tag_address(entry["MAC"])
             if entry.get("MODE") not in (None, "", "-"):
                 mode_values[group, role] = entry["MODE"]
         # 같은 그룹 안에서 동일한 포트 종류와 번호를 둘 이상의 역할에 등록했는지 확인함
@@ -170,6 +201,57 @@ def find_uwb_ports(
         else:
             selected[role] = candidates[0]
     return selected, registered, warnings
+
+
+def packet_waiter(connection):
+    """실시간 J20 포트에 데이터가 올 때까지 기다리는 함수를 만든다. 미지원 포트는 기존 읽기를 쓴다."""
+    backend = type(connection).__module__
+    if backend not in ('serial.serialwin32', 'serial.serialposix') or not connection.timeout:
+        return None
+    if backend == 'serial.serialposix':
+        import select
+        return lambda: bool(select.select([connection], [], [], connection.timeout)[0])
+
+    from ctypes import byref, WinError
+    from serial import win32
+
+    handle = getattr(connection, '_port_handle', None)
+    reader = getattr(connection, '_overlapped_read', None)
+    if handle is None or reader is None or not win32.SetCommMask(handle, win32.EV_RXCHAR | win32.EV_ERR):
+        return None
+
+    # 포트당 수신 스레드 하나만 동작한다. 읽기와 대기는 같은 이벤트를 순서대로 쓴다.
+    overlap = win32.OVERLAPPED()
+    overlap.hEvent = reader.hEvent
+    mask, count = win32.DWORD(), win32.DWORD()
+    timeout_ms = max(1, int(connection.timeout * 1000))
+    wait_timeout = 258  # WAIT_TIMEOUT
+    mask_ptr, count_ptr, operation = byref(mask), byref(count), byref(overlap)
+
+    def wait():
+        if not win32.ResetEvent(overlap.hEvent):
+            raise WinError()
+        if win32.WaitCommEvent(handle, mask_ptr, operation):
+            return True
+        error = win32.GetLastError()
+        if error != win32.ERROR_IO_PENDING:
+            raise WinError(error)
+        # 제한 시간이나 중단 시에도 비동기 작업을 회수한 후에만 이벤트를 재사용한다.
+        result = None
+        try:
+            result = win32.WaitForSingleObject(overlap.hEvent, timeout_ms)
+        finally:
+            if result != 0:
+                win32.CancelIoEx(handle, operation)
+            ok = win32.GetOverlappedResult(handle, operation, count_ptr, True)
+        if not ok:
+            error = win32.GetLastError()
+            if result == wait_timeout and error == win32.ERROR_OPERATION_ABORTED:
+                return False
+            raise WinError(error)
+        return True
+
+    return wait
 
 
 def open_serial_port(

@@ -102,7 +102,10 @@ def csv_columns(kinds: set[str]) -> list[str]:
         fields += ['x_no_prediction', 'y_no_prediction', 'd1_no_prediction']
     if 'ground_truth' in kinds:
         fields += [axis for axis in ('x', 'y', 'z') if axis not in fields]
+    if kinds.intersection(('fix', 'imu', 'cir', 'lstn', 'view')):
+        fields.append('tag_mac')
     if kinds.intersection(('imu', 'anchor_imu')):
+        fields += ['sample_seq', 'sample_us', 'sample_hz', 'dropped']
         fields += ['ax_mg', 'ay_mg', 'az_mg']
     if 'cir' in kinds:
         fields += ['sample', 'i', 'q', 'first_path_sample']
@@ -126,14 +129,17 @@ def csv_rows(record, config, base: dict):
     elif record.kind == 'ground_truth':
         yield base | ground_truth_fields(record)
     elif record.kind in ('device', 'counters', 'view'):
+        if record.kind == 'view':
+            base = dict(base, tag_mac=record.tag_mac)
         yield dict(base, details=record.payload.decode('utf-8'))
     elif record.kind in ('imu', 'anchor_imu'):
         imu = sensor_fields(record)
+        base.update({k: imu[k] for k in ('tag_mac', 'sample_seq', 'sample_us', 'sample_hz', 'dropped') if k in imu})
         ax, ay, az = imu['xyz_mg']
         yield dict(base, seq=imu['blink_seq'], rx_ts40=imu['rx_ts40'], ax_mg=ax, ay_mg=ay, az_mg=az)
     else:
         seq, ts, window, _ = cir_fields(record.payload)
-        base = dict(base, seq=seq, rx_ts40=ts)
+        base = dict(base, seq=seq, rx_ts40=ts, tag_mac=record.tag_mac)
         if window:
             base.update(first_path_sample=window['fp_index_q6'] / 64, rsl_dbm=window['rsl_cdbm'] / 100,
                         fsl_dbm=window['fsl_cdbm'] / 100)
@@ -154,7 +160,10 @@ def report_row(line: str, kind: str, base: dict) -> dict:
         if len(parts) > 2:
             try:
                 row['seq'] = int(parts[2], 16)
-                sync_id = frame_sync_id([int(part, 16) for part in parts])
+                frame = [int(part, 16) for part in parts]
+                if len(frame) >= 9 and 2 <= (mac := frame[7] | frame[8] << 8) < 65535:
+                    row['tag_mac'] = mac
+                sync_id = frame_sync_id(frame)
                 if sync_id is not None:
                     row['sync_id'] = sync_id
             except ValueError:

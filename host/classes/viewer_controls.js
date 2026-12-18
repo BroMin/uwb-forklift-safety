@@ -8,7 +8,9 @@ class CanvasView {
     this.transform={scale:1,dx:0,dy:0};
     this.drag=null;
     canvas.tabIndex=0;
+    canvas.setAttribute('aria-description','클릭 또는 Tab으로 선택한 뒤 휠로 확대·축소합니다. Esc로 선택을 해제합니다.');
     canvas.addEventListener('wheel',event=>{
+      if(document.activeElement!==canvas || !event.deltaY)return;
       event.preventDefault();
       const [x,y]=this.location(event);
       const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?100:1);
@@ -17,6 +19,7 @@ class CanvasView {
     },{passive:false});
     canvas.addEventListener('pointerdown',event=>{
       if(event.button!==0)return;
+      canvas.focus({preventScroll:true});
       this.drag={id:event.pointerId,position:this.location(event)};
       canvas.setPointerCapture(event.pointerId);
     });
@@ -35,6 +38,7 @@ class CanvasView {
     canvas.addEventListener('dblclick',()=>this.reset());
     canvas.addEventListener('keydown',event=>{
       const offsets={ArrowLeft:[-20,0],ArrowRight:[20,0],ArrowUp:[0,-20],ArrowDown:[0,20]};
+      if(event.key==='Escape'){canvas.blur();return;}
       if(event.key==='0')this.reset(false);
       else if(event.key==='+' || event.key==='=' || event.key==='-'){
         this.zoom(canvas.width/2,canvas.height/2,event.key==='-'?1/1.25:1.25);
@@ -88,12 +92,44 @@ class CanvasView {
   }
 }
 
+// 이동량은 화면 크기에 대한 비율로 복원한다. 연속 휠 입력은 끝난 뒤 한 번만 저장한다.
+function setupChartStorage(views,rotation,options,saveOption){
+  let timer;
+  function save(){
+    clearTimeout(timer);
+    timer=null;
+    const charts={};
+    for(const [canvas,{transform:t}] of views){
+      charts[canvas.id]={scale:t.scale,x:t.dx/canvas.width,y:t.dy/canvas.height};
+    }
+    options.camera={...rotation};
+    saveOption('charts',charts);
+  }
+  for(const [canvas,view] of views){
+    const saved=options.charts?.[canvas.id];
+    if(saved && [saved.scale,saved.x,saved.y].every(Number.isFinite) &&
+       saved.scale>=.25 && saved.scale<=32 && Math.abs(saved.x)<=100 && Math.abs(saved.y)<=100){
+      view.transform={scale:saved.scale,dx:saved.x*canvas.width,dy:view.horizontalOnly?0:saved.y*canvas.height};
+    }
+    canvas.addEventListener('wheel',event=>{
+      if(!event.defaultPrevented)return;
+      clearTimeout(timer);
+      timer=setTimeout(save,180);
+    },{passive:true});
+    canvas.addEventListener('lostpointercapture',save);
+    canvas.addEventListener('dblclick',save);
+    canvas.addEventListener('keydown',event=>{if(event.defaultPrevented)save();});
+  }
+  window.addEventListener('pagehide',()=>{if(timer!==null && timer!==undefined)save();});
+  return save;
+}
+
 //[2]: 격자 눈금과 데이터 영역을 따로 그려 글자 크기와 단위 유지
 function drawGrid(ctx,plot,labelX,labelY){
   const {left,right,top,bottom}=plot;
   ctx.font='11px system-ui';
-  ctx.strokeStyle='#35352c';
-  ctx.fillStyle='#aba89d';
+  ctx.strokeStyle=chartTheme.grid;
+  ctx.fillStyle=chartTheme.ticks;
   ctx.lineWidth=1;
   ctx.beginPath();
   ctx.textAlign='right';
@@ -103,8 +139,9 @@ function drawGrid(ctx,plot,labelX,labelY){
     ctx.fillText(labelY(plot.valueY(y)),left-5,y+4);
   }
   ctx.textAlign='center';
-  for(let i=0;i<5;i++){
-    const x=left+(right-left)*i/4;
+  const divisions=right-left<190?2:4;
+  for(let i=0;i<=divisions;i++){
+    const x=left+(right-left)*i/divisions;
     ctx.moveTo(x,top);ctx.lineTo(x,bottom);
     ctx.fillText(labelX(plot.valueX(x)),x,bottom+14);
   }
@@ -144,6 +181,37 @@ function mapProjector(view,center,half,rotation=null){
     const factor=distance/Math.max(distance*.25,distance+depth);
     return view.point(w/2+side*scale*factor,h/2-up*scale*factor);
   };
+}
+
+// 화면 경계 안에서 가까운 태그 ID가 서로 겹치지 않는 자리를 먼저 찾는다.
+function drawTagLabels(ctx,labels){
+  const {width,height}=ctx.canvas;
+  if(width<36 || height<26)return;
+  ctx.save();
+  ctx.font='600 12px system-ui';
+  ctx.textAlign='left';
+  ctx.textBaseline='middle';
+  const used=[];
+  for(const {x,y,text,color} of labels){
+    const w=Math.min(width-6,Math.ceil(ctx.measureText(text).width)+16);
+    let left,top;
+    place:for(const dy of [-29,10,-51,32,-73,54]){
+      for(const dx of [10,-w-10]){
+        left=Math.max(3,Math.min(width-w-3,x+dx));
+        top=Math.max(3,Math.min(height-22,y+dy));
+        if(!used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x) &&
+           !labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))break place;
+      }
+    }
+    used.push({x:left,y:top,right:left+w+2,bottom:top+21});
+    ctx.fillStyle=chartTheme.page;
+    ctx.fillRect(left,top,w,19);
+    ctx.fillStyle=color;
+    ctx.fillRect(left,top,3,19);
+    ctx.fillStyle=chartTheme.text;
+    ctx.fillText(text,left+8,top+9.5,w-13);
+  }
+  ctx.restore();
 }
 
 //[4]: 화면에 보이는 주요 격자와 원점 기준 거리 눈금
@@ -189,7 +257,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   const originLines=[];
   ctx.save();
   ctx.font='11px system-ui';
-  ctx.strokeStyle='#35352c';
+  ctx.strokeStyle=chartTheme.grid;
   ctx.lineWidth=1;
   ctx.beginPath();
   for(const [axis,[low,high]] of ranges.entries()){
@@ -247,7 +315,7 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
     }
   }
   if(originLines.length){
-    ctx.strokeStyle=highlightOrigin?'#6b6b5e':'#35352c';
+    ctx.strokeStyle=highlightOrigin?chartTheme.origin:chartTheme.grid;
     ctx.lineWidth=highlightOrigin?1.8:1;
     ctx.beginPath();
     for(const [from,to] of originLines){
@@ -258,12 +326,131 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
   }
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  ctx.strokeStyle='#1c1c16';
-  ctx.fillStyle='#c9c7bd';
+  ctx.strokeStyle=chartTheme.panel;
+  ctx.fillStyle=chartTheme.secondary;
   ctx.lineWidth=3;
   for(const {text,left,y} of labels){
     ctx.strokeText(text,left,y);
     ctx.fillText(text,left,y);
   }
   ctx.restore();
+}
+
+//[4]: 표시할 열과 너비 비율을 별도로 저장한다.
+function setupColumns(wrap){
+  const key='uwb.viewer.columns.v1', hiddenKey='uwb.viewer.hiddenColumns.v1';
+  const toggles=[...document.querySelectorAll('#column-toggles input')];
+  const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
+  const bars=[...wrap.querySelectorAll('.splitter')];
+  const openAll=document.getElementById('open-columns');
+  const defaults=[.46,.16,.16,.22];
+  let ratios=defaults.slice(), visible=[];
+  try{
+    const saved=JSON.parse(localStorage.getItem(key));
+    if(Array.isArray(saved) && saved.length===columns.length &&
+       saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
+       Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
+    const hidden=JSON.parse(localStorage.getItem(hiddenKey));
+    if(Array.isArray(hidden))toggles.forEach((input,i)=>{input.checked=!hidden.includes(columns[i].id);});
+  }catch{}
+
+  function applyWidths(){
+    wrap.style.setProperty('--tracks',visible.map(i=>ratios[i]*100+'fr').join(' 14px ')||'1fr');
+  }
+  function layout(){
+    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked);
+    const opened=columns.filter((column,i)=>column.hidden && toggles[i].checked);
+    columns.forEach((column,i)=>{column.hidden=!toggles[i].checked;});
+    bars.forEach((bar,i)=>{
+      const j=visible.indexOf(i);
+      bar.hidden=j<0 || j===visible.length-1;
+      if(!bar.hidden){
+        const names=[i,visible[j+1]].map(k=>toggles[k].parentElement.textContent.trim());
+        bar.setAttribute('aria-label',names.join(' / ')+' 열 너비');
+      }
+    });
+    openAll.disabled=visible.length===columns.length;
+    wrap.classList.toggle('empty',!visible.length);
+    const charts=visible.filter(i=>columns[i].id!=='sidebar');
+    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,2fr)':'minmax(220px,1fr)').join(' ')||'1fr');
+    applyWidths();
+    for(const column of opened)column.dispatchEvent(new Event('columnopen'));
+  }
+  function change(){
+    layout();
+    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter(c=>c.hidden).map(c=>c.id)));}catch{}
+  }
+  layout();
+  for(const input of toggles)input.onchange=change;
+  openAll.onclick=()=>{
+    for(const input of toggles)input.checked=true;
+    change();
+  };
+
+  const widths=()=>visible.map(i=>columns[i].getBoundingClientRect().width);
+  function save(){
+    try{localStorage.setItem(key,JSON.stringify(ratios));}catch{}
+  }
+  function reset(){
+    ratios=defaults.slice();
+    applyWidths();
+    save();
+  }
+  bars.forEach((bar,i)=>{
+    let drag=null;
+    function move(sizes,delta){
+      const index=visible.indexOf(i);
+      if(index<0 || index===visible.length-1 || sizes.length!==visible.length)return;
+      const next=sizes.slice();
+      const step=delta>0?1:-1;
+      const grow=delta>0?index:index+1;
+      let remaining=Math.abs(delta);
+      // 최소 폭에 닿으면 같은 쪽에서 다음으로 보이는 열을 줄인다.
+      for(let j=grow+step;j>=0 && j<visible.length && remaining>0;j+=step){
+        const minimum=parseFloat(getComputedStyle(columns[visible[j]]).minWidth);
+        const shift=Math.max(0,Math.min(remaining,sizes[j]-minimum));
+        next[grow]+=shift;
+        next[j]-=shift;
+        remaining-=shift;
+      }
+      // 접은 열의 비율은 고정하고 펼쳐진 열 사이에서만 폭을 나눈다.
+      const weight=visible.reduce((sum,k)=>sum+ratios[k],0);
+      const total=sizes.reduce((a,b)=>a+b);
+      visible.forEach((k,j)=>{ratios[k]=weight*next[j]/total;});
+      applyWidths();
+    }
+    bar.onpointerdown=event=>{
+      if(event.button!==0 || !event.isPrimary)return;
+      bar.setPointerCapture(event.pointerId);
+      drag={id:event.pointerId,x:event.clientX,sizes:widths()};
+      bar.classList.add('dragging');
+    };
+    bar.onpointermove=event=>{
+      if(drag?.id===event.pointerId)move(drag.sizes,event.clientX-drag.x);
+    };
+    bar.onlostpointercapture=event=>{
+      if(drag?.id!==event.pointerId)return;
+      if(bar.offsetWidth)save();
+      drag=null;
+      bar.classList.remove('dragging');
+    };
+    bar.ondblclick=reset;
+    bar.onkeydown=event=>{
+      if(event.key==='0')return reset();
+      if(event.key!=='ArrowLeft' && event.key!=='ArrowRight')return;
+      event.preventDefault();
+      move(widths(),event.key==='ArrowLeft'?-12:12);
+      save();
+    };
+  });
+  const resize=new ResizeObserver(()=>{
+    if(visible.length<2 || !bars[visible[0]].offsetWidth)return;
+    const sizes=widths(), total=sizes.reduce((a,b)=>a+b);
+    visible.slice(0,-1).forEach((i,j)=>{
+      const percent=Math.round(100*sizes.slice(0,j+1).reduce((a,b)=>a+b)/total);
+      bars[i].setAttribute('aria-valuenow',percent);
+      bars[i].setAttribute('aria-valuetext',Math.round(sizes[j])+'px');
+    });
+  });
+  columns.forEach(column=>resize.observe(column));
 }

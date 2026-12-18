@@ -2,8 +2,7 @@
 
 import base64
 import binascii
-from collections import Counter
-from contextlib import contextmanager
+from collections import Counter, OrderedDict
 import re
 from struct import Struct
 from threading import RLock
@@ -11,6 +10,8 @@ import time
 
 
 from .constants import SYNC_ID_BYTES, TAG_MAC
+from .serial import packet_waiter
+from . import telemetry as wire
 
 ACCEL_FRAME_LEN = 31
 ACCEL_HEADER_OFFSET = 21
@@ -120,46 +121,63 @@ def decode_cir_payload(samples: int, payload: str) -> bytes | None:
     return result if len(result) == samples * CIR_SAMPLE_BYTES else None
 
 
-def serial_report_lines(connection, stop, *, monitor=None):
+def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=None, ack=None, poll=None):
     """USB 청크를 줄로 모으고 허용 길이를 넘긴 보고는 버린다."""
     pending = b""
     dropping = False
+    # 빈 포트에서 1바이트와 나머지를 따로 읽지 않도록 운영체제별 도착 대기를 사용한다.
+    wait = packet_waiter(connection)
+    first = True
     while not stop.is_set():
+        if ack is not None:
+            ack.check()
+        if poll is not None:
+            poll()
+        if metrics is not None:
+            started = time.monotonic_ns()
+        if wait is not None and not first:
+            wait()
         waiting = connection.in_waiting
+        if wait is not None:
+            first = False
+            # 시작 전 도착한 바이트도 읽고, 이미 비운 버퍼의 지연 알림은 건너뛴다.
+            if not waiting:
+                continue
         chunk = connection.read(min(waiting or 1, 65536))
+        if metrics is not None:
+            metrics.received(role, len(chunk), started)
         if monitor is not None:
             monitor.received(len(chunk), waiting)
         if not chunk:
             continue
         *lines, tail = (pending + chunk).split(b"\n")
         for line in lines:
-            if not dropping and 0 < len(line) <= MAX_REPORT_BYTES:
-                yield line.decode("utf-8", errors="ignore").rstrip("\r")
+            if not dropping and line.startswith(wire.MAGIC):
+                try:
+                    started_decode = time.monotonic_ns() if metrics is not None else None
+                    packet = wire.decode(line)
+                except ValueError:
+                    if metrics is not None:
+                        with metrics.lock:
+                            metrics.stats[role]['wire_errors'] += 1
+                else:
+                    if metrics is not None:
+                        metrics.elapsed('wire_decode_us', started_decode, role)
+                    yield packet
+            elif not dropping and 0 < len(line) <= MAX_REPORT_BYTES:
+                if line.startswith((b"\x00PM1", b"\x00PM2")):
+                    if metrics is not None:
+                        metrics.batch(role, line)
+                else:
+                    text = line.decode("utf-8", errors="ignore").rstrip("\r")
+                    if ack is None or not ack.observe(text):
+                        yield text
             dropping = False
-        if len(tail) > MAX_REPORT_BYTES:
+        if len(tail) > (12400 if tail.startswith(wire.MAGIC) else MAX_REPORT_BYTES):
             dropping = True
         pending = b"" if dropping else tail
         if monitor is not None:
             monitor.assembled(len(pending))
-
-
-@contextmanager
-def cir_output(connection, *, monitor=None):
-    """connection (시리얼 연결)의 CIR 출력을 켜고 수신이 끝나면 끈다."""
-    try:
-        size = connection.write(b"CIR 1\r")
-        if monitor is not None:
-            monitor.sent(size)
-        if size != len(b"CIR 1\r"):
-            raise OSError("CIR 켜기 명령을 모두 보내지 못했습니다.")
-        yield
-    finally:
-        try:
-            size = connection.write(b"CIR 0\r")
-            if monitor is not None:
-                monitor.sent(size)
-        except OSError:
-            pass
 
 
 class SensorLog:
@@ -173,12 +191,63 @@ class SensorLog:
             on_sensor (callable | None)  — 센서 행을 웹 화면에 전달하는 함수
         """
         self.on_sensor = on_sensor
+        self.on_anchor_batch = None
+        self.on_tag_batch = None
+        self.on_binary_cir = None
         self.lock      = RLock()
         self._closed   = False
 
         self.cir_counts   = Counter()
         self.latest_cir   = {}
         self.latest_accel = None
+        self.imu_batches = {}
+
+    def record_binary(self, anchor, packet):
+        """UW1의 원본 I/Q와 앵커 가속도 묶음을 개별 센서 표본으로 기록한다."""
+        if packet[0] == wire.CIR:
+            mac, seq, raw, start, fp, rsl, fsl = wire.CIR_HEADER.unpack_from(packet, 1)
+            iq = packet[1+wire.CIR_HEADER.size:]
+            window = dict(zip(CIR_WINDOW_KEYS, (start, fp, rsl, fsl)))
+            samples, remainder = divmod(len(iq), CIR_SAMPLE_BYTES)
+            if remainder or not valid_cir_geometry(samples, window):
+                return False
+            payload = base64.b64encode(iq).decode('ascii') if self.on_sensor or self.on_binary_cir else None
+            ts = int.from_bytes(raw, 'little')
+            if self.on_binary_cir is not None:
+                with self.lock:
+                    if self._closed:
+                        raise ValueError("닫힌 센서 로그입니다.")
+                    record = dict(wall_s=time.time(), blink_seq=seq, rx_ts40=ts, iq48_base64=payload, **window)
+                    self.save_sensor(dict(kind='cir', anchor=anchor, tag_mac=mac, samples=samples, **record), iq)
+                    self.on_binary_cir(mac, anchor, record)
+            else:
+                self.publish('cir', anchor, seq, ts, tag_mac=mac, iq=iq,
+                             samples=samples, iq48_base64=payload, **window)
+            self.cir_counts[anchor] += 1
+            self.latest_cir[anchor] = seq, payload
+            return True
+        seq, raw, hz, lost = wire.ACCEL_HEADER.unpack_from(packet, 1)
+        if hz not in wire.RATES:
+            return False
+        ts = int.from_bytes(raw, 'little')
+        with self.lock:
+            if self._closed:
+                raise ValueError("닫힌 센서 로그입니다.")
+            samples = [dict(wall_s=time.time(), blink_seq=seq, xyz_mg=[x, y, z], sample_seq=index,
+                            sample_us=stamp, sample_hz=hz, dropped=lost)
+                       for stamp, x, y, z, index in wire.SAMPLE.iter_unpack(packet[1+wire.ACCEL_HEADER.size:])]
+            self.save_anchor_batch(anchor, ts, samples)
+            if self.on_anchor_batch is not None:
+                self.on_anchor_batch(anchor, samples)
+            elif self.on_sensor is not None:
+                for row in samples:
+                    self.on_sensor(dict(kind='anchor_imu', anchor=anchor, rx_ts40=ts, **row))
+        return False
+
+    def save_anchor_batch(self, anchor, ts, samples):
+        """기존 행 단위 저장기도 앵커 IMU 묶음을 받을 수 있게 한다."""
+        for row in samples:
+            self.save_sensor(dict(kind='anchor_imu', anchor=anchor, rx_ts40=ts, **row), None)
 
     def record_cir(self, anchor, report):
         """
@@ -198,16 +267,49 @@ class SensorLog:
             self.latest_cir[anchor] = seq, payload
         return True
 
-    def record_accel(self, anchor: str, ts: int, frame: bytes | list[int], *, primary: bool = True) -> bool:
+    def record_accel(self, anchor: str, ts: int, frame: bytes | list[int], *, primary: bool = True,
+                     header=None) -> bool:
         """
-        태그 Blink에서 유효한 X/Y/Z 가속도를 기록했으면 True를 반환한다.
+        태그 가속도를 최초 수신 시에만 기록한다. 중복도 해당 앵커의 IMU 수신으로 센다.
 
         입력
             anchor (str)       — 보고를 전달한 앵커 이름
             ts (int)           — 앵커의 40비트 수신 시각 [count]
             frame (bytes | list[int]) — 수신 프레임의 바이트
-            primary (bool)     — 마스터 앵커의 표본을 터미널 요약에도 반영
+            primary (bool)     — 표본 식별자가 없는 구형 보고의 마스터 여부
+            header (tuple | None) — 수신 단계에서 검증한 배치 헤더
         """
+        if batch := header or wire.blink_header(frame):
+            if len(frame) == 43:
+                return False
+            _, hz, first, stamp, lost = batch
+            mac = frame[7] | frame[8] << 8
+            # 앵커별 수신 시각과 8비트 Blink 번호 대신 태그의 첫 표본 순번과 시각을 쓴다.
+            with self.lock:
+                if mac not in self.imu_batches:
+                    self.imu_batches[mac] = OrderedDict()
+                recent = self.imu_batches[mac]
+                key = first, stamp
+                if key in recent:
+                    return True
+                if self._closed:
+                    raise ValueError("닫힌 센서 로그입니다.")
+                axes_batch = wire.blink_axes(frame)
+                samples = [dict(wall_s=time.time(), blink_seq=frame[2], anchor=anchor, xyz_mg=list(xyz),
+                                sample_seq=(first+i) & 65535, sample_us=(stamp + i*1000000//hz) & 0xffffffff,
+                                sample_hz=hz, dropped=lost)
+                           for i, xyz in enumerate(axes_batch)]
+                self.save_tag_batch(mac, anchor, ts, samples)
+                if self.on_tag_batch is not None:
+                    self.on_tag_batch(mac, anchor, samples)
+                elif self.on_sensor is not None:
+                    for row in samples:
+                        self.on_sensor(dict(kind='imu', tag_mac=mac, rx_ts40=ts, **row))
+                self.latest_accel = time.monotonic(), frame[2], axes_batch[-1]
+                recent[key] = None
+                if len(recent) > 128:
+                    recent.popitem(last=False)
+            return True
         axes = parse_tag_accel(frame)
         if axes is None or not 0 <= ts < 1 << 40:
             return False
@@ -217,10 +319,15 @@ class SensorLog:
                 self.latest_accel = time.monotonic(), frame[2], axes
         return True
 
-    def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float) -> None:
+    def save_tag_batch(self, mac, anchor, ts, samples):
+        """행 단위 저장기에 태그별 첫 수신 묶음을 전달한다."""
+        for row in samples:
+            self.save_sensor(dict(kind='imu', tag_mac=mac, rx_ts40=ts, **row), None)
+
+    def record_signal(self, anchor: str, seq: int, rsl: float, fsl: float, tag_mac=TAG_MAC) -> None:
         """LSTN에 들어 있는 태그 신호 세기 [dBm]를 실시간 뷰어에 전달한다."""
         if self.on_sensor is not None:
-            self.on_sensor(dict(kind="signal", anchor=anchor, wall_s=time.time(), blink_seq=seq,
+            self.on_sensor(dict(kind="signal", anchor=anchor, tag_mac=tag_mac, wall_s=time.time(), blink_seq=seq,
                                 rsl_dbm=rsl, fsl_dbm=fsl))
 
     def record_anchor_accel(self, anchor: str, report: str) -> bool:
@@ -252,7 +359,7 @@ class SensorLog:
                 raise ValueError("닫힌 센서 로그입니다.")
             row = dict(kind=kind, wall_s=time.time(), anchor=anchor, blink_seq=seq, rx_ts40=ts, **data)
             if kind != "anchor_imu":
-                row["tag_mac"] = TAG_MAC
+                row.setdefault("tag_mac", TAG_MAC)
             self.save_sensor(row, iq)
             if self.on_sensor is not None:
                 self.on_sensor(row)

@@ -8,7 +8,8 @@ import math
 from pathlib import Path
 import time
 
-from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, write_record
+from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
+from ..common.binlog import SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
@@ -21,13 +22,15 @@ class Logger(SensorLog):
         """log_dir에 이 실행의 로그를 만들고 실제 사용한 앵커 배치와 보정값을 기록한다."""
         super().__init__(on_sensor=on_sensor)
         self.performance = performance
+        self.metrics = None
         self.record_count = 0
         directory = Path(log_dir)
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         recorded = replace(config, tag_k_m=config.tag_k_m if tag_k is None else tag_k,
                            ant_delay_m=config.ant_delay_m if delta is None else delta)
-        metadata = dict(metadata or {}, started_wall_s=time.time(), started_mono_ns=time.monotonic_ns())
+        metadata = dict(metadata or {}, started_wall_s=time.time(), started_mono_ns=time.monotonic_ns(),
+                        tag_imu_first=True)
 
         #[1]: 같은 시각의 다른 실행과 충돌하면 다음 번호로 파일 생성
         for index in count():
@@ -46,25 +49,34 @@ class Logger(SensorLog):
                 raise
             break
 
-    def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *,
+    def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *, tag_mac=None,
                    comparison: tuple[float, float, float] | None = None):
         """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
         payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
         if comparison is not None:
             payload += FIX_COMPARISON.pack(*comparison)
         with self.lock:
-            self.write_entry("fix", "", wall, payload)
+            if tag_mac is not None:
+                self.write_entry("tag_fix", "", wall, TAG_ID.pack(tag_mac) + payload)
+            else:
+                self.write_entry("fix", "", wall, payload)
 
     def record_raw(self, role: str, line: str):
         """role 앵커에서 받은 line을 순서대로 기록한다."""
         with self.lock:
-            self.write_entry("report", role, time.time(), line.encode('utf-8'))
+            if isinstance(line, bytes):
+                self.write_entry("wire", role, time.time(), line)
+            else:
+                self.write_entry("report", role, time.time(), line.encode('utf-8'))
 
-    def record_view(self, wall: float, view: dict | None) -> None:
+    def record_view(self, wall: float, view: dict | None, *, tag_mac=2) -> None:
         """좌표 후속 처리로 달라진 표시 상태와 해당 좌표 시각을 저장한다."""
         payload = json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         with self.lock:
-            self.write_entry("view", "", wall, payload)
+            if tag_mac == 2:
+                self.write_entry("view", "", wall, payload)
+            else:
+                self.write_entry("tag_view", "", wall, TAG_ID.pack(tag_mac) + payload)
 
     def record_ground_truth(self, wall: float, x: float, y: float, z: float | None = None):
         """외부 장치에서 얻은 참값 좌표 [m]를 같은 좌표계와 호스트 시각 [s]으로 기록한다."""
@@ -95,20 +107,47 @@ class Logger(SensorLog):
             payload = CIR_HEADER.pack(seq, ts) + window + iq
         else:
             payload = IMU.pack(seq, ts, *row["xyz_mg"])
+        if kind == 'cir' and row.get('tag_mac', 2) != 2:
+            kind = 'tag_cir'
+            payload = TAG_ID.pack(row['tag_mac']) + payload
+        elif 'sample_seq' in row:
+            kind = 'tag_imu' if kind == 'imu' else 'timed_anchor_imu'
+            payload = SAMPLE_INFO.pack(row.get('tag_mac', 0), row['sample_seq'], row['sample_us'],
+                                       row['sample_hz'], row['dropped']) + payload
         self.write_entry(kind, row["anchor"], row["wall_s"], payload)
 
-    def write_entry(self, kind, anchor, wall, payload):
-        """버퍼에 레코드를 쓰고 전체 64건당 한 건만 시간을 샘플링한다."""
-        if self.performance is None:
-            write_record(self.stream, kind, anchor, wall, payload)
-            return
-        self.record_count += 1
-        if self.record_count % 64 != 1:
-            write_record(self.stream, kind, anchor, wall, payload)
-            return
-        started = time.monotonic_ns()
-        write_record(self.stream, kind, anchor, wall, payload)
-        self.performance.observe('logging.write_sample', started, time.monotonic_ns())
+    def save_anchor_batch(self, anchor, ts, samples):
+        """앵커 자체 IMU는 MAC 0으로 저장한다."""
+        self._write_imu_batch('timed_anchor_imu', 0, anchor, ts, samples)
+
+    def save_tag_batch(self, mac, anchor, ts, samples):
+        """태그 IMU는 최초 수신 앵커와 MAC을 함께 저장한다."""
+        self._write_imu_batch('tag_imu', mac, anchor, ts, samples)
+
+    def _write_imu_batch(self, kind, mac, anchor, ts, samples):
+        """표본별 시각·순번·CRC를 보존해 한 UW1 묶음을 한 번에 쓴다."""
+        def records():
+            for row in samples:
+                info = SAMPLE_INFO.pack(mac, row['sample_seq'], row['sample_us'], row['sample_hz'], row['dropped'])
+                imu = IMU.pack(row['blink_seq'], ts, *row['xyz_mg'])
+                yield pack_record(kind, anchor, row['wall_s'], info + imu)
+
+        self.write_entry(kind, anchor, None, records(), count=len(samples))
+
+    def write_entry(self, kind, anchor, wall, payload, *, count=None):
+        """단건 또는 이미 포장된 레코드 묶음을 쓰고 64건 경계를 지나는 쓰기를 계측한다."""
+        size = 1 if count is None else count
+        sample = self.performance is not None and (-self.record_count) % 64 < size
+        if sample or self.metrics is not None:
+            started = time.monotonic_ns()
+        self.stream.write(pack_record(kind, anchor, wall, payload) if count is None else b''.join(payload))
+        self.record_count += size
+        if sample or self.metrics is not None:
+            finished = time.monotonic_ns()
+            if self.metrics is not None:
+                self.metrics.value('binlog_write_us', (finished - started) / 1000, anchor or 'PI')
+            if sample:
+                self.performance.observe('logging.write_sample', started, finished)
 
     def flush(self):
         """버퍼에 모인 레코드를 운영체제에 전달한다."""

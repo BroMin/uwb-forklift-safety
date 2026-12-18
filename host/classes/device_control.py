@@ -6,6 +6,7 @@ import secrets
 from threading import Condition, Lock
 
 from ..common.constants import ANCHOR_ROLES
+from ..common.schedule import schedule_command
 from ..common.sensors import CIR_MAX_SAMPLES
 
 
@@ -18,13 +19,16 @@ CIR_WINDOW_REPLY = re.compile(r"CIRWIN: (\d{1,4}) (\d{1,4})")
 class PortControl:
     """수신 스레드가 읽은 장치 응답과 웹 요청의 명령을 연결한다."""
 
-    def __init__(self, role: str, send):
+    def __init__(self, role: str, send, *, starting=False):
         self.role = role
         self.write = send
         self.condition = Condition()
         self.write_lock = Lock()
         self.command_lock = Lock()
         self.closed = False
+        self.starting = starting
+        # 사용자 의도는 늦게 도착한 장치 응답과 별개로 유지한다.
+        self.cir_requested = role in ANCHOR_ROLES
         self.state = {}
         self.revision = 0
         self.observed_at = {}
@@ -34,10 +38,25 @@ class PortControl:
         with self.write_lock:
             return not self.closed and self.write(command)
 
-    def observe(self, line: str) -> None:
+    def retry_cir(self) -> bool | None:
+        """수동 명령과 겹치면 건너뛴다. 수신 스레드에서 응답 대기를 하지 않는다."""
+        with self.write_lock:
+            if self.closed or not self.cir_requested or self.command_lock.locked():
+                return None
+            return self.write(b'CIR 1\r')
+
+    def observe(self, line: str) -> dict | None:
         """응답 한 줄에서 SDK가 앞에 붙인 명령 에코를 걷어내고 확인된 설정을 갱신한다."""
         line = line.strip().rsplit('\r', 1)[-1].strip()
-        if self.role != 'TAG' and line in ('CIR: 0', 'CIR: 1'):
+        if self.role != 'TAG' and (match := re.fullmatch(r'SCHED: ([0-9]{1,5})', line)):
+            state = {'schedule_revision': int(match[1])}
+        elif self.role != 'TAG' and (match := re.fullmatch(r'IMURATE: ([0-9]{1,3})', line)):
+            state = {'imu_hz': int(match[1])}
+        elif self.role == 'TAG' and (match := re.fullmatch(r'TAGID: ([0-9]{1,5})', line)):
+            state = {'mac': int(match[1])}
+        elif self.role != 'TAG' and line in ('SYNCM: 0', 'SYNCM: 1'):
+            state = {'sync_master': line.endswith('1')}
+        elif self.role != 'TAG' and line in ('CIR: 0', 'CIR: 1'):
             state = {'cir': line.endswith('1')}
         elif self.role != 'TAG' and (match := CIR_WINDOW_REPLY.fullmatch(line)):
             before, after = map(int, match.groups())
@@ -52,6 +71,7 @@ class PortControl:
         else:
             return
         self.observe_state(state)
+        return state
 
     def observe_state(self, values: dict, *, periodic: bool = False) -> None:
         """이번 응답으로 확인한 설정 항목의 값을 갱신한다."""
@@ -65,9 +85,13 @@ class PortControl:
 
     def apply(self, command: bytes, expected: dict, *, timeout: float = 2, retry: bool = False) -> dict:
         """command를 보내고 새 응답을 timeout초까지 기다린다. retry로 같은 설정을 한 번 더 보낼 수 있다."""
+        if self.starting:
+            raise RuntimeError('장치 시작 설정을 확인 중입니다. 잠시 후 다시 시도하세요.')
         if not self.command_lock.acquire(blocking=False):
             raise RuntimeError('이 장치의 이전 설정을 확인 중입니다.')
         try:
+            if 'cir' in expected:
+                self.cir_requested = expected['cir']
             with self.condition:
                 revision = self.revision
             attempts = 2 if retry else 1
@@ -100,17 +124,68 @@ class PortControl:
 class DeviceControl:
     """현재 실행에서 열린 앵커·태그 포트의 설정을 관리한다."""
 
-    def __init__(self, master: str = 'RX1'):
+    def __init__(self, master: str = 'RX1', config=None):
         self.access_code = secrets.token_hex(8)
         self.master = master
         self.lock = Lock()
         self.window_lock = Lock()
         self.ports = {}
+        self.schedule = None
+        self.schedule_lock = Lock()
+        self.confirmed = {}
+        if config:
+            self.schedule = dict(revision=secrets.randbelow(65535)+1, period_ms=config.sync_period_ms,
+                                 hz=config.imu_sample_rate_hz, delays=config.tag_delays_us)
+
+    def startup_commands(self, name):
+        """포트별 시작 명령과 응답 필드, 기대값을 순서대로 반환한다. 조회는 값만 확인한다."""
+        schedule = self.schedule
+        if name == 'TAG':
+            yield (b'TAGID\r', 'mac', None) if schedule else (b'TAGCFG\r', 'imu', None)
+            return
+        yield b'CIR 1\r', 'cir', True
+        yield b'CIRWIN\r', 'before', None
+        if schedule:
+            yield f"IMURATE {schedule['hz']}\r".encode(), 'imu_hz', schedule['hz']
+            if name == self.master:
+                yield schedule_command(**schedule), 'schedule_revision', schedule['revision']
+            else:
+                yield b'SYNCM 0\r', 'sync_master', False
+
+    def observe_schedule(self, mac, version, hz):
+        with self.lock:
+            if self.schedule and self.schedule['revision'] == version and str(mac) in self.schedule['delays']:
+                self.confirmed[str(mac)] = hz
+
+    def set_schedule(self, desired):
+        if set(desired) != {'period_ms', 'delays', 'hz'} or not self.schedule:
+            raise ValueError('주기, MAC별 지연, IMU 주파수가 필요합니다.')
+        with self.schedule_lock:
+            with self.lock:
+                ports = self.ports.copy()
+                settings = dict(desired, revision=self.schedule['revision'] % 65535 + 1)
+            command = schedule_command(**settings)
+            if self.master not in ports:
+                raise OSError('마스터 연결이 필요합니다.')
+            ports[self.master].apply(command, dict(schedule_revision=settings['revision']), retry=True)
+            with self.lock:
+                self.schedule = settings
+                self.confirmed = {}
+            failed = []
+            for name, port in ports.items():
+                if name in ANCHOR_ROLES:
+                    try:
+                        port.apply(f"IMURATE {settings['hz']}\r".encode(), dict(imu_hz=settings['hz']), retry=True)
+                    except (OSError, RuntimeError):
+                        failed.append(name)
+            if failed:
+                raise OSError(f"시간표 적용 완료. 앵커 IMU 응답 미확인 {', '.join(failed)}")
+            return self.snapshot()['SCHEDULE']
 
     @contextmanager
-    def connect(self, role: str, send):
+    def connect(self, role: str, send, *, starting=False):
         """role의 수신 스레드가 열어 둔 포트를 제어 대상으로 등록한다."""
-        port = PortControl(role, send)
+        port = PortControl(role, send, starting=starting)
         with self.lock:
             self.ports[role] = port
         try:
@@ -134,6 +209,10 @@ class DeviceControl:
             state = states[self.master]
             states['TAG_WIRELESS'] = dict(anchor=self.master, period_ms=state.pop('tag_period_ms', None))
             state.pop('tag_request_id', None)
+            with self.lock:
+                if self.schedule:
+                    states['SCHEDULE'] = dict(self.schedule, confirmed=self.confirmed.copy(),
+                                              accepted=state.get('schedule_revision') == self.schedule['revision'])
         return states
 
     def observe_tag_period(self, request_id: int, period_ms: int) -> None:
@@ -178,6 +257,8 @@ class DeviceControl:
         if not isinstance(role, str):
             raise ValueError('제어 장치를 선택하세요.')
         desired = {name: value for name, value in request.items() if name != 'role'}
+        if role == 'SCHEDULE':
+            return self.set_schedule(desired)
         if role == 'CIR_WINDOW':
             before, after = desired.get('before'), desired.get('after')
             if (set(desired) != {'before', 'after'} or type(before) is not int or type(after) is not int

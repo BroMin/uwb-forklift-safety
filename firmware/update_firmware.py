@@ -13,7 +13,8 @@ SDK 원본은 읽기만 하고, ZIP은 data/sdk-cache에 한 번 풀어 재사�
 임시 복사본과 빌드 결과는 성공·오류·Ctrl+C 종료 시 함께 삭제한다.
 강제 프로세스 종료나 전원 차단 시에는 Python 정리 코드가 실행될 수 없다.
 역할 저장, SYNCM 설정, 재부팅 후 통신/측위 확인은 별도로 진행한다.
-Python 3.9 이상과 CMake, Make, GNU Arm GCC, SEGGER J-Link Commander가 필요하다.
+Python 3.9 이상과 CMake, Make(Windows는 Ninja도 지원), GNU Arm GCC, SEGGER J-Link Commander가 필요하다.
+Windows는 기존 PATH를 우선하고 SEGGER 설치 폴더와 data/firmware-validation-tools-*도 탐색한다.
 """
 
 from contextlib import contextmanager
@@ -134,6 +135,26 @@ def run_command(command, *, cwd=None, capture=False, timeout=None, quiet=False):
     if result.returncode:
         raise UpdateError(f"외부 도구 실패 (종료 코드 {result.returncode}): {command[0]}")
     return result.stdout or ""
+
+
+def windows_tool_path():
+    """기존 PATH 뒤에 Windows 설치본과 프로젝트에 준비된 빌드 도구의 경로를 추가한다."""
+    paths = list(filter(None, os.environ.get("PATH", "").split(os.pathsep)))
+    for name in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        if not os.environ.get(name):
+            continue
+        root = Path(os.environ[name])
+        if name == "LOCALAPPDATA":
+            root /= "Programs"
+        for pattern in ("SEGGER/JLink*/JLink.exe", "CMake/bin/cmake.exe",
+                        "Arm GNU Toolchain arm-none-eabi/*/bin/arm-none-eabi-gcc.exe",
+                        "GNU Arm Embedded Toolchain/*/bin/arm-none-eabi-gcc.exe"):
+            paths.extend(str(tool.parent) for tool in sorted(root.glob(pattern), reverse=True) if tool.is_file())
+
+    for root in sorted(DIRECTORY_DATA.glob("firmware-validation-tools-*"), reverse=True):
+        for pattern in ("cmake/*/bin/cmake.exe", "arm/*/bin/arm-none-eabi-gcc.exe", "ninja/ninja.exe"):
+            paths.extend(str(tool.parent) for tool in sorted(root.glob(pattern), reverse=True) if tool.is_file())
+    return os.pathsep.join(dict.fromkeys(paths))
 
 
 def find_tool(*names):
@@ -616,6 +637,8 @@ def build_commands(sdk, cmake="cmake", make=None, jobs=4):
     build = build_directory(sdk)
     common = sdk / "Projects/Common/cmakefiles"
     generator = "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"
+    if make and Path(make).stem.lower() == "ninja":
+        generator = "Ninja"
     configure = [
         cmake, "-S", str(target), "-B", str(build), "-G", generator,
         f"-DCMAKE_TOOLCHAIN_FILE={(common / 'arm-none-eabi-gcc.cmake').as_posix()}",
@@ -635,7 +658,7 @@ def build_commands(sdk, cmake="cmake", make=None, jobs=4):
 
 def check_build_tools():
     cmake = find_tool("cmake")
-    make = find_tool("mingw32-make") if os.name == "nt" else find_tool("make", "gmake")
+    make = find_tool("mingw32-make", "ninja") if os.name == "nt" else find_tool("make", "gmake")
     prefix = os.environ.get("TOOLCHAIN_PREFIX", "arm-none-eabi-")
     for suffix in ("gcc", "g++", "objcopy", "size"):
         find_tool(prefix + suffix)
@@ -659,13 +682,14 @@ def flash_boards(executable, serials, hex_file):
     if any(character in filename for character in ('"', '\n', '\r')):
         raise UpdateError("J-Link 명령에 사용할 수 없는 HEX 경로입니다.")
     completed = []
-    for serial in serials:
-        print(f"\n기록 시작: SN={serial}", flush=True)
+    for index, serial in enumerate(serials, 1):
+        print(f"\n[{index}/{len(serials)}] 기록 시작: SN={serial}", flush=True)
         try:
             run_jlink(executable, [f'loadfile "{filename}"', "r", "g", "exit"], serial=serial)
         except (UpdateError, OSError, subprocess.TimeoutExpired) as error:
             done = ", ".join(completed) or "없음"
-            raise UpdateError(f"SN={serial} 기록 실패. 앞서 완료한 SN: {done}. {error}") from error
+            raise UpdateError(f"SN={serial} 기록 실패. 완료 {len(completed)}/{len(serials)}대 "
+                              f"(SN: {done}). {error}") from error
         completed.append(serial)
         print(f"기록 완료: SN={serial}", flush=True)
 
@@ -710,7 +734,8 @@ def main():
             connected = scan_boards(executable)
             select_boards(connected, selected)
             flash_boards(executable, selected, hex_file)
-        print("완료했습니다. 역할 저장과 재부팅 후 동작 확인은 별도로 진행하세요.")
+        print(f"\n펌웨어 기록 완료 {len(selected)}/{len(selected)}대 (SN: {', '.join(selected)})")
+        print("재부팅 후 각 보드의 모드와 동기 마스터 설정을 확인하세요.")
         return 0
     except KeyboardInterrupt:
         print("\n중단했습니다.", file=sys.stderr)
@@ -724,4 +749,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         print("실행 옵션 없이 실행하세요: python3 firmware/update_firmware.py", file=sys.stderr)
         sys.exit(2)
+    if os.name == "nt":
+        os.environ["PATH"] = windows_tool_path()
     sys.exit(main())

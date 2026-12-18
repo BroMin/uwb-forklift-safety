@@ -10,6 +10,7 @@ import time
 from typing import BinaryIO
 from zlib import crc32
 
+from . import telemetry
 from .config import RunConfig, parse_run_config
 from .protocol import LINE_RE, TXTS_RE
 from .sensors import (
@@ -31,7 +32,11 @@ CIR_HEADER = Struct('<BQ')
 CIR_WINDOW = Struct('<HHhh')
 CIR_FULL_SIZES = tuple(CIR_HEADER.size + samples * CIR_SAMPLE_BYTES for samples in CIR_FULL_SAMPLES)
 GROUND_TRUTH = Struct('<ddd')
-KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view', 'anchor_imu')
+KINDS = ('', 'fix', 'imu', 'cir', 'report', 'ground_truth', 'device', 'counters', 'view', 'anchor_imu',
+         'wire', 'tag_fix', 'tag_cir', 'tag_imu', 'timed_anchor_imu', 'tag_view')
+TAGGED = {'tag_view': 'view', 'wire': 'report', 'tag_fix': 'fix', 'tag_cir': 'cir', 'tag_imu': 'imu', 'timed_anchor_imu': 'anchor_imu'}
+TAG_ID = Struct('<H')
+SAMPLE_INFO = Struct('<HHIHH')  # MAC, sample sequence, sensor tick [us], Hz, lost
 ANCHORS = ('', 'RX1', 'RX2', 'RX3', 'RX4')
 MAX_METADATA = 16 * 1024
 
@@ -45,6 +50,8 @@ class Record:
     wall: float
     payload: bytes
     recorded_mono_ns: int | None = None
+    tag_mac: int = TAG_MAC
+    sample_info: tuple | None = None
 
 
 def write_header(stream: BinaryIO, config: RunConfig, metadata: dict | None = None):
@@ -82,10 +89,15 @@ def read_log_header(stream: BinaryIO) -> tuple[RunConfig, dict]:
     return config, session
 
 
+def pack_record(kind: str, anchor: str, wall: float, payload: bytes) -> bytes:
+    """레코드별 시각, 페이로드 길이와 CRC를 포함한 BINLOG 바이트를 만든다."""
+    return HEADER.pack(KINDS.index(kind), ANCHORS.index(anchor), wall, time.monotonic_ns(),
+                       len(payload), crc32(payload)) + payload
+
+
 def write_record(stream: BinaryIO, kind: str, anchor: str, wall: float, payload: bytes):
     """시각과 페이로드 길이를 포함한 레코드 한 건을 덧붙인다."""
-    stream.write(HEADER.pack(KINDS.index(kind), ANCHORS.index(anchor), wall, time.monotonic_ns(),
-                             len(payload), crc32(payload)) + payload)
+    stream.write(pack_record(kind, anchor, wall, payload))
 
 
 def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
@@ -115,14 +127,18 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
         if not (0 < kind < len(KINDS) and anchor < len(ANCHORS)
                 and math.isfinite(wall) and size <= MAX_REPORT_BYTES):
             raise ValueError(f'바이너리 로그 레코드 헤더가 손상됐습니다 ({offset} B).')
-        kind = KINDS[kind]
-        if not valid_record_size(kind, anchor, size):
+        stored_kind = KINDS[kind]
+        kind = TAGGED.get(stored_kind, stored_kind)
+        prefix = SAMPLE_INFO.size if stored_kind in ('tag_imu', 'timed_anchor_imu') else (
+            TAG_ID.size if stored_kind in ('tag_cir', 'tag_fix', 'tag_view') else 0)
+        if not valid_record_size(kind, anchor, size - prefix):
             raise ValueError(f'바이너리 로그 레코드 길이가 잘못됐습니다 ({offset} B).')
         if stream.tell() + size > end:
             return
         if kinds is not None and kind not in kinds and kind not in optional_kinds:
-            yield offset, Record(kind, ANCHORS[anchor], wall, b'', mono_ns)
-            stream.seek(size, os.SEEK_CUR)
+            mac = TAG_ID.unpack(stream.read(2))[0] if prefix else TAG_MAC
+            yield offset, Record(kind, ANCHORS[anchor], wall, b'', mono_ns, mac)
+            stream.seek(size - (2 if prefix else 0), os.SEEK_CUR)
             continue
 
         payload = stream.read(size)
@@ -132,7 +148,18 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
             if kind not in optional_kinds:
                 raise ValueError(f'바이너리 로그 레코드 검사가 실패했습니다 ({offset} B).')
             payload = b''
-        yield offset, Record(kind, ANCHORS[anchor], wall, payload, mono_ns)
+        mac, info = TAG_MAC, None
+        if prefix and payload:
+            mac = TAG_ID.unpack_from(payload)[0]
+            if prefix == SAMPLE_INFO.size:
+                info = SAMPLE_INFO.unpack_from(payload)[1:]
+            payload = payload[prefix:]
+        if stored_kind == 'wire' and payload:
+            if not ((payload[0] == telemetry.TX and len(payload) == 10)
+                    or (payload[0] == telemetry.RX and 23 <= len(payload) <= 139)):
+                raise ValueError('잘못된 UW1 로그 레코드')
+            payload = telemetry.legacy_line(payload).encode()
+        yield offset, Record(kind, ANCHORS[anchor], wall, payload, mono_ns, mac, info)
 
 
 def valid_record_size(kind: str, anchor: int, size: int) -> bool:
@@ -163,7 +190,7 @@ def ground_truth_fields(record: Record) -> dict:
 def fix_fields(record: Record, config: RunConfig) -> dict:
     """좌표 레코드를 기존 CSV와 같은 거리·보정값·앵커별 필드로 펼친다."""
     seq, x, y, d1, k, delta, *values = FIX.unpack_from(record.payload)
-    fields = dict(wall=record.wall, seq=seq, x=x, y=y, d1=d1, tof1=2 * d1 + k, k=k, delta=delta,
+    fields = dict(tag_mac=record.tag_mac, wall=record.wall, seq=seq, x=x, y=y, d1=d1, tof1=2 * d1 + k, k=k, delta=delta,
                   **{f'dt_{name}': value for name, value in zip(config.slaves, values[:3])},
                   **{f'rsl_{name}': value for name, value in zip((config.master, *config.slaves), values[3:])})
     if len(record.payload) > FIX.size:
@@ -194,7 +221,9 @@ def sensor_fields(record: Record) -> dict:
         seq, ts, window, iq = cir_fields(record.payload)
         data = dict(samples=len(iq) // CIR_SAMPLE_BYTES, iq48_base64=b64encode(iq).decode('ascii'), **window)
     if record.kind != 'anchor_imu':
-        data['tag_mac'] = TAG_MAC
+        data['tag_mac'] = record.tag_mac
+    if record.sample_info is not None:
+        data.update(zip(('sample_seq', 'sample_us', 'sample_hz', 'dropped'), record.sample_info))
     return dict(kind=record.kind, anchor=record.anchor, wall_s=record.wall, blink_seq=seq, rx_ts40=ts, **data)
 
 

@@ -4,15 +4,24 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
 
 from .constants import ANCHOR_ROLES
 from .serial import unique_json_keys
+from .schedule import schedule_command
 
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "save_logs": True,
-    "analyze_performance": True,
+    "save_performance_logs": False,
+    "host_performance_monitor": True,
+    "uwb_performance_monitor": False,
+    "sync_period_ms": 20,
+    "imu_sample_rate_hz": 400,
+    "tag_delays_us": {"2": 2000},
     "device_group": "PI4",
     "stages": {
         "mode_setup": "host.stages.defaults:SkipModeSetup",
@@ -49,7 +58,12 @@ class RunConfig:
     tag_k_m: float
     save_logs: bool = True
     stages: dict[str, str] = field(default_factory=dict)
-    analyze_performance: bool = True
+    host_performance_monitor: bool = True
+    uwb_performance_monitor: bool = False
+    sync_period_ms: int = 20
+    imu_sample_rate_hz: int = 400
+    tag_delays_us: dict[str, int] = field(default_factory=lambda: {"2": 2000})
+    save_performance_logs: bool = False
 
 
 def finite_number(value):
@@ -74,20 +88,50 @@ def load_run_config(path: Path | None = None) -> RunConfig:
     return parse_run_config(config)
 
 
-def load_startup_config(path: Path) -> RunConfig | None:
-    """path의 실행 설정을 읽는다. 파일을 새로 만들면 재실행을 안내하고 None을 반환한다."""
+def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfig | None:
+    """실행 설정을 읽고 요청 시 누락된 선택 항목을 보충한다. 최초 생성 시에는 재실행을 안내한다."""
     try:
-        return load_run_config(path)
+        source = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         default = json.dumps(DEFAULT_RUN_CONFIG, ensure_ascii=False, indent=4) + "\n"
+        try:
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(default)
+        except FileExistsError:
+            return load_run_config(path)
+        print(f"기본 실행 설정을 생성했습니다 ({path}). 설정을 확인한 뒤 프로그램을 다시 실행하세요.")
+        return None
 
+    # 필수 배치와 보정값을 먼저 검증하고, 이전 계측 키의 값도 그대로 이어받는다.
+    raw = json.loads(source, object_pairs_hook=unique_json_keys)
+    config = parse_run_config(raw)
+    if not update_missing:
+        return config
+    updated = DEFAULT_RUN_CONFIG | raw
+    updated["host_performance_monitor"] = config.host_performance_monitor
+    updated["uwb_performance_monitor"] = config.uwb_performance_monitor
+    # stages는 단계별로 보충한다. tag_delays_us는 사용자가 지정한 태그 목록을 유지한다.
+    updated["stages"] = DEFAULT_RUN_CONFIG["stages"] | config.stages
+    if updated == raw:
+        return config
+    config = parse_run_config(updated)
+    content = json.dumps(updated, ensure_ascii=False, indent=4, allow_nan=False) + "\n"
+
+    # 같은 파일시스템에서 쓰기를 마친 뒤 교체해 저장 실패 시에도 원본을 유지한다.
+    target = path.resolve()
     try:
-        with path.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(default)
-    except FileExistsError:
-        return load_run_config(path)
-    print(f"기본 실행 설정을 생성했습니다 ({path}). 설정을 확인한 뒤 프로그램을 다시 실행하세요.")
-    return None
+        with TemporaryDirectory(dir=target.parent, prefix=".run.config.") as directory:
+            temporary = Path(directory) / target.name
+            temporary.write_text(content, encoding="utf-8")
+            shutil.copymode(target, temporary)
+            if target.read_text(encoding="utf-8-sig") != source:
+                raise ValueError("실행 중 설정 파일이 변경됐습니다. 다시 실행하세요.")
+            temporary.replace(target)
+    except OSError as error:
+        print(f"누락된 설정을 이번 실행에만 적용합니다. 저장 실패 ({path}) {error}", file=sys.stderr)
+    else:
+        print(f"누락된 실행 설정을 추가했습니다 ({path}).")
+    return config
 
 
 def parse_run_config(config: dict) -> RunConfig:
@@ -100,9 +144,20 @@ def parse_run_config(config: dict) -> RunConfig:
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
-    analyze_performance = config.get("analyze_performance", True)
-    if type(analyze_performance) is not bool:
-        raise ValueError("analyze_performance에는 true 또는 false를 지정하세요.")
+    save_performance_logs = config.get("save_performance_logs", False)
+    if type(save_performance_logs) is not bool:
+        raise ValueError("save_performance_logs에는 true 또는 false를 지정하세요.")
+    # 이전 run.config와 BINLOG의 이름도 읽는다. 두 이름이 함께 있으면 새 설정을 우선한다.
+    host_performance_monitor = config.get("host_performance_monitor", config.get("analyze_performance", True))
+    uwb_performance_monitor = config.get("uwb_performance_monitor", config.get("performance_monitor", False))
+    if type(host_performance_monitor) is not bool:
+        raise ValueError("host_performance_monitor에는 true 또는 false를 지정하세요.")
+    if type(uwb_performance_monitor) is not bool:
+        raise ValueError("uwb_performance_monitor에는 true 또는 false를 지정하세요.")
+    period = config.get('sync_period_ms', 20)
+    rate = config.get('imu_sample_rate_hz', 400)
+    delays = config.get('tag_delays_us', {"2": 2000})
+    schedule_command(1, period, rate, delays)
     stages = config.get("stages", {})
     if not isinstance(stages, dict) or any(not isinstance(name, str) or not isinstance(path, str)
                                           for name, path in stages.items()):
@@ -132,4 +187,5 @@ def parse_run_config(config: dict) -> RunConfig:
         raise ValueError("ant_delay_m과 tag_k_m에는 유한한 숫자를 지정하세요.")
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
-                     stages.copy(), analyze_performance)
+                     stages.copy(), host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
+                     save_performance_logs=save_performance_logs)

@@ -4,107 +4,227 @@
 <meta charset=utf-8>
 <meta name=viewport content="width=device-width, initial-scale=1">
 <title>UWB 측위</title>
+<script>
+try{
+  if(localStorage.getItem('uwb.theme.v1')==='white')document.documentElement.dataset.theme='white';
+}catch{}
+</script>
 <style>
-body{margin:0;background:#14140f;color:#e8e6dd;font:14px system-ui,sans-serif}
-#wrap{display:grid;grid-template-columns:minmax(0,min(780px,52%)) minmax(230px,1.06fr) minmax(240px,1fr);grid-template-areas:"position imu cir" "performance performance .";max-width:1640px;gap:14px;padding:14px;align-items:start}
-#position{grid-area:position;min-width:0}
-canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+:root{
+  color-scheme:dark;
+  --page:#14140f;--panel:#1c1c16;--text:#e8e6dd;
+  --strong:#fff;--muted:#a6a398;--secondary:#c9c7bd;
+  --border:#3a3a30;--outline:#58584b;--handle:#666658;
+  --accent:#85b7eb;--selected:#26261e;--control:#303028;
+  --button:#38382e;--swatch:#686859;--warn:#f0997b;
+  --message:#efbd6c;--shadow:#0009;--checker-a:#383832;
+  --checker-b:#858579;
+}
+:root[data-theme=white]{
+  color-scheme:light;
+  --page:#f5f7fa;--panel:#ffffff;--text:#19283a;
+  --strong:#0e1c30;--muted:#556579;--secondary:#35475b;
+  --border:#d5dee7;--outline:#aebdcb;--handle:#8b9cb0;
+  --accent:#155fa8;--selected:#eaf1f8;--control:#ffffff;
+  --button:#ffffff;--swatch:#9daec2;--warn:#ad3c1c;
+  --message:#925207;--shadow:#162d4e26;--checker-a:#c5cfdb;
+  --checker-b:#fff;
+}
+body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-serif}
+#column-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:10px 14px 0}
+#column-tools [hidden],#wrap>[hidden]{display:none}
+#column-toggles,#tag-controls,#graph-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#graph-actions{margin-left:auto}
+#column-toggles label{display:flex;gap:5px;align-items:center;cursor:pointer;padding:5px 8px;
+  border:1px solid var(--border);border-radius:5px;color:var(--muted)}
+#column-toggles label:has(:checked){color:var(--text);background:var(--selected);border-color:var(--outline)}
+#column-toggles input{margin:0;accent-color:var(--accent)}
+#column-tools select{max-width:16ch}
+#column-tools button:disabled{opacity:.45;cursor:default}
+#wrap{display:grid;gap:14px;padding:10px 14px 14px;grid-template-columns:minmax(0,1fr)}
+#wrap.empty::before{
+  content:"위에서 표시할 열을 선택하세요.";place-self:center;color:var(--muted)}
+#position{display:flex;flex-direction:column;min-width:0;min-height:0}
+#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
+.splitter{display:none}
+@media(min-width:1200px){
+  body{display:flex;flex-direction:column;height:100dvh}
+  #wrap{flex:1 0 0;min-height:580px;gap:0;grid-template-rows:minmax(0,1fr);
+    grid-template-columns:var(--tracks,46fr 14px 16fr 14px 16fr 14px 22fr)}
+  #wrap #position{min-width:420px}
+  #wrap #imu{min-width:195px}
+  #wrap #cir{min-width:200px}
+  /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
+  #sidebar{min-width:235px;overflow-y:auto;scrollbar-gutter:stable;
+    background:var(--page);contain:layout paint;will-change:scroll-position}
+  .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
+    background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
+  .splitter::after{content:"";width:4px;height:36px;border-radius:4px;background:var(--handle)}
+  .splitter:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
+  .splitter:is(:hover,:focus-visible,.dragging){background-image:linear-gradient(var(--accent),var(--accent))}
+  body:has(.dragging){cursor:col-resize;user-select:none}
+}
+@media(min-width:920px) and (max-width:1199px){
+  #wrap{grid-template-columns:var(--charts,2fr 1fr 1fr)}
+  #wrap>section{height:max(580px,100dvh - 70px)}
+  #sidebar{grid-column:1/-1}
+}
+@media(max-width:919px){
+  #position{height:clamp(630px,95dvh,920px)}
+  #imu,#cir{min-height:800px}
+}
+@media(min-width:620px) and (max-width:919px){
+  #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
+  #position,#sidebar{grid-column:1/-1}
+}
+canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
+canvas[tabindex]:focus{outline:2px solid var(--accent);outline-offset:-2px}
 canvas[tabindex]:active{cursor:grabbing}
 #map,#ts{width:100%}
-#map{aspect-ratio:1}
-#ts{height:200px}
+#map{flex:3 1 0;min-height:0}
+#ts,.imu-chart{height:100%;min-height:0}
 .graph-caption{display:flex;align-items:baseline;justify-content:space-between;gap:4px 10px;min-width:0}
 .graph-caption :is(h2,h3){font-size:14px;font-weight:600;margin:0}
-.graph-meta{color:#a6a398;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
-.graph-meta.stale{color:#f0997b}
-.graph-panel{margin:0;padding:8px;min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+.graph-tag{color:var(--accent);overflow-wrap:anywhere}
+.graph-meta{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
+.graph-meta.stale{color:var(--warn)}
+.graph-panel{margin:0;padding:8px;min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
 .graph-panel canvas{border:0;border-radius:0}
-#position>.graph-caption{margin-bottom:8px}
-#twr-panel{margin-top:10px}
+#position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
+#position-title{margin-right:auto}
+#twr-panel{margin-top:10px;flex:1 1 0;min-height:100px;display:grid;grid-template-rows:auto minmax(0,1fr)}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
-.predicted{color:#85b7eb}.unpredicted{color:#efbd6c}
-#comparison-status:not(:empty){display:block;margin-top:6px;color:#a6a398}
+#position-series .swatch{display:inline-flex;gap:5px;align-items:center}
+#area-swatch{padding:0;width:23px;height:19px;cursor:pointer;border:1px solid #858576;border-radius:5px;
+  background:repeating-conic-gradient(var(--checker-a) 0 25%,var(--checker-b) 0 50%) 0 0/8px 8px}
+#area-swatch::before{content:"";display:block;height:100%;border-radius:4px;background:var(--fill);opacity:var(--alpha)}
+#area-editor{position:fixed;inset:auto;margin:0;width:min(248px,100vw - 42px);padding:12px;
+  color:var(--text);background:var(--selected);border:1px solid var(--outline);border-radius:9px;box-shadow:0 6px 24px var(--shadow)}
+#area-editor header{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+#area-editor #anchor-color{width:46px;height:25px}
+#area-editor button{margin-left:auto;color:inherit;background:var(--button);border:1px solid var(--outline);border-radius:5px;padding:4px 9px;cursor:pointer}
+#area-editor .channels{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+#area-editor .channels label{flex-direction:column;font-size:12px;color:var(--secondary)}
+#area-editor input[type=number]{box-sizing:border-box;width:100%;font:13px system-ui;background:var(--page);color:var(--strong);border:1px solid var(--outline);border-radius:4px;padding:4px;text-align:center}
+#area-editor small{display:block;color:var(--secondary);margin-top:8px}
+:is(#position-series,.graph-caption) input[type=color]{width:23px;height:19px;padding:1px 2px;background:var(--control);border:1px solid var(--swatch);border-radius:5px;cursor:pointer}
+:is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch-wrapper{padding:1px}
+:is(#position-series,.graph-caption) input[type=color]::-webkit-color-swatch{border:none;border-radius:2px}
+#map-controls select{max-width:16ch}
+#comparison-status:not(:empty){display:block;margin-top:6px;color:var(--muted)}
 #map-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
 #map-controls label{display:flex;align-items:center;gap:5px}
-#trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:#c9c7bd}
-#trail-slider{flex:1;min-width:0;max-width:260px;accent-color:#85b7eb}
-#trail-number{width:5em;box-sizing:border-box;background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
-#map-controls :is(button,select),.graph-caption button{background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
-.graph-caption button{cursor:pointer}
-#postprocessing-status{display:block;margin:5px 0;color:#a6a398;font-size:12px}
+#trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
+#trail-slider{flex:1;min-width:0;max-width:260px;accent-color:var(--accent)}
+#trail-number{width:5em;box-sizing:border-box;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
+:is(#map-controls,.graph-caption) :is(button,select){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+.graph-caption :is(button,select){cursor:pointer}
+#postprocessing-status{display:block;margin:5px 0;color:var(--muted);font-size:12px}
 #postprocessing-status:empty{display:none}
-#performance-panel{grid-area:performance;min-width:0;display:grid;gap:10px}
+#performance-panel{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
 #performance-panel h2,#performance-panel h3{font-size:14px;margin:0 0 6px;font-weight:600}
-#performance-panel details{min-width:0;border:1px solid #3a3a30;border-radius:8px;background:#1c1c16}
+#performance-panel details{min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
 #performance-panel summary{padding:10px 12px;cursor:pointer;font-weight:600}
-.metrics-content{padding:0 12px 12px}
-.metrics-content>p{margin:0;color:#a6a398}
+#host-metrics[open]>summary,#module-metrics[open]>summary{color:var(--accent)}
+#host-metrics>details{border:0;border-top:1px solid var(--border);border-radius:0}
+#host-metrics>details>summary{padding-left:20px;font-size:13px}
+#module-metrics table{min-width:0;font-size:12px}
+#module-metrics th,#module-metrics td{padding:5px 3px;white-space:normal;word-break:keep-all;overflow-wrap:normal}
+#module-metrics .metrics-note{word-break:keep-all}
+#module-metrics .metrics-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr))}
+.metrics-content{padding:0 8px 8px;font-size:13px}
+.metrics-content>p{margin:0;color:var(--muted)}
 .metrics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.metrics-group{min-width:0;padding:8px;border:1px solid #3a3a30;border-radius:5px}
+.metrics-group{min-width:0;padding:8px;border:1px solid var(--border);border-radius:5px}
 .metrics-wide{grid-column:1 / -1}
 .metrics-scroll{overflow-x:auto}
 .metrics-content table{width:100%;min-width:390px;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
-.metrics-content th,.metrics-content td{padding:5px;border-bottom:1px solid #3a3a30;text-align:center;vertical-align:middle}
+.metrics-content th,.metrics-content td{padding:5px;border-bottom:1px solid var(--border);text-align:center;vertical-align:middle}
 .metrics-content .metrics-timing{min-width:440px;table-layout:fixed}
 .metrics-timing thead th:first-child{width:33%}
 .metrics-timing thead th:last-child{width:14.5%}
 .metrics-content .metrics-traffic{min-width:700px;table-layout:fixed}
 .metrics-traffic th[rowspan]{width:18%}
-.metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid #58584b}
+.metrics-traffic colgroup:nth-of-type(n+3){border-left:1px solid var(--outline)}
 .metrics-content th{font-weight:500}
-.metrics-content thead,.metrics-total{background:#26261e}
-.metrics-position th:first-child{width:26%}
-.metrics-note{font-size:12px;color:#a6a398;margin:6px 0 0}
-@media(max-width:940px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
-#imu{grid-area:imu;display:grid;gap:8px;min-width:0}
+.metrics-content thead,.metrics-total{background:var(--selected)}
+#system-panel table{min-width:0;white-space:normal}
+#system-panel td{font-variant-numeric:tabular-nums}
+.metrics-content .metrics-position{min-width:0;table-layout:fixed;white-space:normal}
+.metrics-position th:first-child{width:32%}
+.metrics-position td{word-break:keep-all}
+.metrics-note{font-size:12px;color:var(--muted);margin:6px 0 0}
+@media(max-width:940px),(min-width:1200px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
+#imu,#cir{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0;container-type:inline-size}
+#imu{grid-template-rows:auto repeat(5,minmax(0,1fr))}
+.imu-panel{display:grid;grid-template-rows:auto auto minmax(0,1fr);grid-template-columns:minmax(0,1fr);min-height:0}
 .imu-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0 4px}
 .imu-axis{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px}
-.imu-axis b{color:inherit;font-size:12px}
-.imu-axis output{font-size:clamp(12px,1.4vw,17px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
-.imu-x{color:#85B7EB}.imu-y{color:#5DCAA5}.imu-z{color:#EFBD6C}
+.graph-caption .line-palette{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.graph-caption .line-palette button{padding:1px 5px;font-size:11px;cursor:pointer}
+.graph-caption .line-palette label{display:inline-flex;align-items:center;gap:4px;font-size:12px}
+.imu-axis b{position:relative;color:inherit;font-size:12px;text-align:center;min-width:14px;border-bottom:2px solid}
+.imu-axis b:focus-within{outline:1px solid var(--strong);outline-offset:1px}
+.imu-axis input[type=color]{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer}
+.imu-axis output{font-size:clamp(12px,5cqw,17px);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .imu-chart{width:100%}
-#cir{grid-area:cir;align-self:stretch;display:grid;grid-template-rows:auto repeat(4,1fr);gap:8px;min-width:0}
-#cir header{flex-wrap:wrap}
-#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:#c9c7bd;cursor:pointer}
-#cir-sync{margin:0;accent-color:#85b7eb}
-.cir-panel{display:grid;grid-template-rows:auto 1fr;gap:6px}
-.cir-plot{position:relative;min-height:125px}
+#cir{grid-template-rows:auto repeat(4,minmax(0,1fr))}
+#imu header,#cir header{flex-wrap:wrap}
+#imu header label,#cir header label{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--secondary);cursor:pointer}
+.graph-options{display:flex;align-items:center;gap:10px}
+.graph-options input{margin:0;accent-color:var(--accent)}
+@container (max-width:285px){
+  .graph-options{width:100%;justify-content:space-between}
+}
+.cir-panel{display:grid;grid-template-rows:auto minmax(0,1fr);gap:6px}
+.cir-plot{position:relative;min-height:0}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
-.cir-power{flex-basis:100%;font-size:11px;color:#a6a398;font-variant-numeric:tabular-nums}
-.cir-panel .graph-caption{flex-wrap:wrap}
-@media(max-width:1020px){
-  #wrap{grid-template-columns:minmax(0,1fr) minmax(240px,.47fr);grid-template-areas:"position cir" "imu cir" "performance performance"}
-  #cir{align-self:start}
+.cir-power{flex-basis:100%;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cir-panel .graph-caption,.imu-panel .graph-caption{flex-wrap:wrap;gap:2px 6px}
+.cir-panel h3,.imu-panel h3,#twr-palette{min-width:0;max-width:100%}
+@container (max-width:280px){
+  .graph-panel{padding:6px}
+  .graph-caption :is(h2,h3){font-size:12px}
+  .graph-meta,.cir-power{font-size:10px}
+  .imu-values{gap:3px;margin:4px 0}
+  .imu-axis{gap:2px}
+  .imu-axis output{font-size:clamp(11px,5.5cqw,13px)}
 }
-@media(max-width:720px){
-  #wrap{grid-template-columns:minmax(0,1fr);grid-template-areas:"position" "imu" "cir" "performance"}
+@media(max-height:820px){
+  .imu-values{margin:3px 0}
+  #position-series,#map-controls,#position>.graph-caption{margin-bottom:5px}
+  #trail-controls{margin:5px 0}
+  #comparison-status:not(:empty){margin:0;font-size:12px}
 }
-b{font-weight:500;color:#fff}
-.warn{color:#f0997b}
+b{font-weight:500;color:var(--strong)}
 
-#record-picker,#playback{max-width:1420px;margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#record-picker,#playback{margin:14px 14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 #record-picker[hidden],#playback[hidden]{display:none}
-#record-picker button,#record-picker select,#playback button,#playback select{background:#303028;border:1px solid #58584b;border-radius:5px;color:#e8e6dd;padding:6px 10px;font:inherit}
+#record-picker button,#record-picker select,#playback button,#playback select{background:var(--control);border:1px solid var(--outline);border-radius:5px;color:var(--text);padding:6px 10px;font:inherit}
 #record-picker select{max-width:100%;min-width:150px}
 #record-picker button{cursor:pointer}
-#raw-log{color:#85b7eb}
-#catalog-status{color:#a6a398}
+#raw-log{color:var(--accent)}
+#catalog-status{color:var(--muted)}
 #playback button{min-width:78px;cursor:pointer}
-#playback input{flex:1;min-width:150px;accent-color:#85b7eb}
+#playback input{flex:1;min-width:150px;accent-color:var(--accent)}
 #playback output{font-variant-numeric:tabular-nums}
-#notice:not(:empty){margin:10px 14px 0;color:#f0997b}
-#device-controls{margin:14px 14px 0;max-width:1640px;background:#1c1c16;border:1px solid #3a3a30;border-radius:8px}
+#notice:not(:empty){margin:10px 14px 0;color:var(--warn)}
+#device-controls{margin-bottom:14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 #device-controls[hidden],#control-code-row[hidden]{display:none}
 #device-controls>summary{padding:9px 12px;cursor:pointer;font-weight:600}
-.device-options{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:0 12px 12px}
+.device-options{display:grid;gap:10px;padding:0 10px 10px;font-size:13px}
+.device-options :is(label,form,fieldset,input){min-width:0;max-width:100%;box-sizing:border-box}
+.device-options form{border-top:1px solid var(--border);padding-top:10px}
+#tag-slots{flex:1 1 12ch}
+#control-message:empty{display:none}
 .device-options label,.device-options form{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
-.device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid #3a3a30;border-radius:5px;margin:0;padding:4px 7px}
-.device-options :is(button,select,input[type=number],input[type=text],input[type=password]){background:#303028;border:1px solid #58584b;border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
-#tag-period,#cir-before,#cir-after{width:6ch}
-#control-message{color:#efbd6c}
+.device-options fieldset{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid var(--border);border-radius:5px;margin:0;padding:4px 7px}
+.device-options :is(button,select,input:not([type=checkbox])){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+#tag-period,#cir-before,#cir-after{width:9ch}
+#control-message{color:var(--message)}
 </style>
 </head>
 <body>
@@ -126,37 +246,58 @@ b{font-weight:500;color:#fff}
   </select></label>
 </div>
 <div id=notice role=status></div>
-<details id=device-controls hidden>
-  <summary>장치 설정 · J20</summary>
-  <div class=device-options>
-    <fieldset id=cir-inputs><legend>CIR 수집</legend></fieldset>
-    <form id=cir-window>
-      <label>CIR 앞 <input id=cir-before type=number min=0 max=1015 value=32 required></label>
-      <label>뒤(첫 경로 포함) <input id=cir-after type=number min=1 max=1016 value=128 required>개</label>
-      <button id=apply-cir-window type=submit disabled>전체 적용</button>
-      <output id=cir-window-status class=graph-meta></output>
-    </form>
-    <form id=tag-settings>
-      <label>태그 제어 <select id=tag-transport><option value=uwb>무선</option><option value=j20>J20</option></select></label>
-      <label><input id=tag-imu type=checkbox checked disabled>태그 IMU · J20</label>
-      <label>송신 주기 <input id=tag-period type=text inputmode=numeric maxlength=5 pattern="[0-9]{1,5}" value=75 disabled>ms</label>
-      <button id=apply-tag type=submit disabled>적용</button>
-      <output id=tag-settings-status class=graph-meta></output>
-    </form>
-    <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
-    <output id=control-message role=status></output>
+<div id=column-tools class=graph-caption>
+  <div id=column-toggles role=group aria-label="표시할 열">
+    <label><input type=checkbox checked aria-controls=position>위치·TWR</label>
+    <label><input type=checkbox checked aria-controls=imu>IMU</label>
+    <label><input type=checkbox checked aria-controls=cir>CIR</label>
+    <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
+    <button type=button id=open-columns disabled>모두 열기</button>
   </div>
-</details>
+  <div id=tag-controls>
+    <label>태그 <select id=tag-select><option value=all>전체</option></select></label>
+    <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
+  </div>
+  <div id=graph-actions>
+      <label>테마 <select id=viewer-theme><option value=dark>다크</option><option value=white>화이트</option></select></label>
+      <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
+        <select id=refresh-hz>
+          <option value=1>1 Hz</option><option value=5>5 Hz</option>
+          <option value=10>10 Hz</option><option value=15>15 Hz</option>
+          <option value=20>20 Hz</option><option value=25 selected>25 Hz</option>
+          <option value=30>30 Hz</option><option value=50>50 Hz</option>
+          <option value=60>60 Hz</option><option value=100>100 Hz</option>
+        </select>
+      </label>
+      <button type=button id=pause-graphs>그래프 일시정지</button>
+  </div>
+</div>
 <div id=wrap>
   <section id=position aria-labelledby=position-title>
     <header class=graph-caption>
       <h2 id=position-title>위치</h2>
-      <button type=button id=pause-graphs>그래프 일시정지</button>
     </header>
     <div id=position-series role=group aria-label="지도에 표시할 항목">
-      <label class=predicted><input id=show-predicted type=checkbox checked>예측 적용</label>
-      <label class=unpredicted><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
+      <span class=swatch><label><input id=show-predicted type=checkbox checked>예측 적용</label>
+        <input type=color id=predicted-color value="#85b7eb" aria-label="선택 태그 예측 적용 색상" title="선택 태그 예측 적용 색상"></span>
+      <span class=swatch><label><input id=show-unpredicted type=checkbox checked>예측 미적용</label>
+        <input type=color id=unpredicted-color value="#efbd6c" aria-label="선택 태그 예측 미적용 색상" title="선택 태그 예측 미적용 색상"></span>
+      <label><input id=show-tag-ids type=checkbox checked>태그 ID</label>
+      <span class=swatch><label><input id=show-anchor-area type=checkbox checked>앵커 영역</label>
+        <button type=button id=area-swatch popovertarget=area-editor title="앵커 영역 색상 · RGBA" aria-label="앵커 영역 색상과 불투명도"></button></span>
+      <div id=area-editor popover aria-label="앵커 영역 색상">
+        <header><input type=color id=anchor-color value="#ff0000" aria-label="앵커 영역 RGB 색상">
+          앵커 영역<button type=button popovertarget=area-editor popovertargetaction=hide>완료</button></header>
+        <div class=channels>
+          <label>R<input type=number min=0 max=255 step=1></label>
+          <label>G<input type=number min=0 max=255 step=1></label>
+          <label>B<input type=number min=0 max=255 step=1></label>
+          <label>A<input type=number id=anchor-alpha min=0 max=255 step=1 value=50 aria-describedby=alpha-hint></label>
+        </div>
+        <small id=alpha-hint>A 불투명도　0 투명 · 255 불투명</small>
+      </div>
       <label><input id=show-axes type=checkbox checked>좌표축 표시</label>
+      <label><input id=auto-scale type=checkbox>자동 스케일</label>
     </div>
     <div id=map-controls>
       <label>보기 <select id=map-mode><option value=2d>2D</option><option value=3d>3D</option></select></label>
@@ -173,47 +314,104 @@ b{font-weight:500;color:#fff}
     <output id=comparison-status role=status></output>
     <output id=postprocessing-status role=status></output>
     <figure id=twr-panel class=graph-panel>
-      <figcaption class=graph-caption><h2>TWR 거리</h2><span id=twr-series class=graph-meta></span></figcaption>
+      <figcaption class=graph-caption>
+        <div class=line-palette id=twr-palette><h2><span class=graph-tag></span> TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2></div>
+        <span id=twr-series class=graph-meta></span>
+      </figcaption>
       <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
     </figure>
   </section>
-  <section id=imu aria-labelledby=imu-title></section>
-  <section id=cir aria-labelledby=cir-title>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position
+       aria-label="위치와 IMU 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <section id=imu aria-labelledby=imu-title>
     <header class=graph-caption>
-      <h2 id=cir-title>CIR 크기 · 표본 번호</h2>
-      <label><input id=cir-sync type=checkbox> X축 연동</label>
+      <h2 id=imu-title>IMU · 최근 GRAPH_WINDOW_JSON초</h2>
+      <div class=graph-options>
+        <label title="태그와 모든 앵커의 같은 축에 같은 색을 사용합니다"><input id=imu-color-sync type=checkbox aria-label="IMU 색상 통일"> 색상 통일</label>
+        <label><input id=imu-sync type=checkbox> X축 연동</label>
+      </div>
     </header>
   </section>
-  <section id=performance-panel aria-labelledby=performance-title>
-    <h2 id=performance-title>성능 지표</h2>
-    <details id=position-summary open>
-      <summary>측위 요약</summary>
-      <div class=metrics-content>
-        <div class=metrics-scroll>
-          <table class=metrics-position aria-label="측위 요약">
-            <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
-            <tbody id=position-values></tbody>
-          </table>
-        </div>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=imu
+       aria-label="IMU와 CIR 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <section id=cir aria-labelledby=cir-title>
+    <header class=graph-caption>
+      <h2 id=cir-title><span class=graph-tag></span> CIR 크기 · 표본 번호</h2>
+      <div class=graph-options>
+        <label title="모든 앵커의 CIR 선 색상을 통일합니다"><input id=cir-color-sync type=checkbox aria-label="CIR 색상 통일"> 색상 통일</label>
+        <label><input id=cir-sync type=checkbox> X축 연동</label>
+      </div>
+    </header>
+  </section>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
+       aria-label="CIR과 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <aside id=sidebar aria-label="장치 및 성능">
+    <details id=device-controls hidden>
+      <summary>장치 설정 · J20</summary>
+      <div class=device-options>
+        <fieldset id=cir-inputs><legend>CIR 수집</legend></fieldset>
+        <form id=cir-window>
+          <label>CIR 앞 <input id=cir-before type=number min=0 max=1015 value=32 required></label>
+          <label>뒤(첫 경로 포함) <input id=cir-after type=number min=1 max=1016 value=128 required>개</label>
+          <button id=apply-cir-window type=submit disabled>전체 적용</button>
+          <output id=cir-window-status class=graph-meta></output>
+        </form>
+        <form id=tag-settings>
+          <label>Sync 주기 <input id=tag-period type=number min=1 max=1000 required value=20> ms</label>
+          <label>IMU Hz <select id=tag-imu><option>0</option><option>10</option><option>25</option><option>50</option><option>100</option><option>200</option><option selected>400</option></select></label>
+          <label>MAC:지연(µs) <input id=tag-slots required size=27 value="2:2000" placeholder="2:0 3:4000" aria-describedby="delay-help"></label>
+          <button id=apply-tag type=submit disabled>적용</button>
+          <small id=delay-help class=graph-meta>0은 준비 즉시 송신 · 양수는 Sync 수신 기준 · 예약 시각을 놓치면 이번 Blink 생략 · 태그 간 및 다음 Sync까지 최소 100µs · 짧은 간격은 충돌 및 누락 가능</small>
+          <output id=tag-settings-status class=graph-meta></output>
+        </form>
+        <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
+        <output id=control-message role=status></output>
       </div>
     </details>
-    <details id=startup-panel>
-      <summary>시작</summary>
-      <div class=metrics-content></div>
-    </details>
-    <details id=runtime-panel>
-      <summary>런타임</summary>
-      <div class=metrics-content></div>
-    </details>
-    <details id=communication-panel>
-      <summary>통신 · J20</summary>
-      <div class=metrics-content></div>
-    </details>
-  </section>
+    <section id=performance-panel aria-labelledby=performance-title>
+      <h2 id=performance-title>성능 지표</h2>
+      <details id=host-metrics open>
+        <summary>호스트</summary>
+        <details id=system-panel hidden open>
+          <summary>시스템 상태</summary>
+          <div class=metrics-content><p>시스템 상태 확인 중</p></div>
+        </details>
+        <details id=position-summary open>
+          <summary>측위 요약</summary>
+          <div class=metrics-content>
+            <div class=metrics-scroll>
+              <table class=metrics-position aria-label="측위 요약">
+                <thead><tr><th scope=col>항목</th><th scope=col>값</th></tr></thead>
+                <tbody id=position-values></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+        <details id=startup-panel>
+          <summary>시작</summary>
+          <div class=metrics-content></div>
+        </details>
+        <details id=runtime-panel>
+          <summary>런타임</summary>
+          <div class=metrics-content></div>
+        </details>
+      </details>
+      <details id=module-metrics>
+        <summary>UWB 모듈</summary>
+        <div class=metrics-content></div>
+      </details>
+      <details id=communication-panel>
+        <summary>통신 · J20</summary>
+        <div class=metrics-content></div>
+      </details>
+    </section>
+  </aside>
 </div>
 <script>
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
+const positionColumn=document.getElementById('position'), sidebar=document.getElementById('sidebar');
+setupColumns(document.getElementById('wrap'));
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');
@@ -221,25 +419,63 @@ const ts=document.getElementById('ts'), tc=ts.getContext('2d');
 const twrSeries=document.getElementById('twr-series');
 const positionSummary=document.getElementById('position-summary');
 const positionValues=document.getElementById('position-values');
-const IMU_WINDOW=IMU_WINDOW_JSON;
-const imuColors=['#85B7EB','#5DCAA5','#EFBD6C'];
+const GRAPH_WINDOW=GRAPH_WINDOW_JSON;
 const sensorAnchors=['RX1','RX2','RX3','RX4'];
 const SPAN=SPAN_JSON, TRAIL_MAX=TRAIL_MAX_JSON, POSITION_LIMIT=POSITION_LIMIT_JSON;
 const trailSlider=document.getElementById('trail-slider'), trailNumber=document.getElementById('trail-number');
+const viewKey='uwb.viewer.options.v1';
+const viewOptions=readSettings(viewKey);
+function saveOption(name,value){
+  viewOptions[name]=value;
+  try{localStorage.setItem(viewKey,JSON.stringify(viewOptions));}catch{}
+}
 let mapTrail=Math.max(1,Math.min(TRAIL_MAX,TRAIL_JSON));
+if(viewOptions.trailDefault===TRAIL_JSON && Number.isInteger(viewOptions.trail) &&
+   viewOptions.trail>=1 && viewOptions.trail<=TRAIL_MAX)mapTrail=viewOptions.trail;
 trailSlider.value=trailNumber.value=mapTrail;
 const startupPanel=document.getElementById('startup-panel');
 const runtimePanel=document.getElementById('runtime-panel');
 const communicationPanel=document.getElementById('communication-panel');
-const metricsPanels=[startupPanel,runtimePanel,communicationPanel];
+const hostMetrics=document.getElementById('host-metrics');
+const moduleMetrics=document.getElementById('module-metrics');
+const moduleMonitor=MODULE_MONITOR_JSON;
+const metricsPanels=[startupPanel,runtimePanel,moduleMetrics,communicationPanel];
 const performanceEnabled=PERFORMANCE_ENABLED_JSON;
 const mapMode=document.getElementById('map-mode');
 const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
+const autoScale=document.getElementById('auto-scale');
+// 화면 설정만 복원한다. J20 제어값이나 재생·일시정지 상태는 저장하지 않는다.
+for(const id of ['map-mode','map-origin','speed']){
+  const select=document.getElementById(id);
+  if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
+  select.addEventListener('change',()=>saveOption(id,select.value));
+}
+for(const id of ['show-axes','show-predicted','show-unpredicted','imu-sync','cir-sync']){
+  const checkbox=document.getElementById(id);
+  if(typeof viewOptions[id]==='boolean')checkbox.checked=viewOptions[id];
+  checkbox.addEventListener('change',()=>saveOption(id,checkbox.checked));
+}
+for(const panel of sidebar.querySelectorAll('details[id]')){
+  if(typeof viewOptions[panel.id]==='boolean')panel.open=viewOptions[panel.id];
+  panel.addEventListener('toggle',()=>{
+    if(panel.open!==viewOptions[panel.id])saveOption(panel.id,panel.open);
+  });
+}
+autoScale.checked=SPAN===null;
+let mapHalf=SPAN===null?null:SPAN/2;
+const savedScale=viewOptions.scale;
+if(savedScale?.span===SPAN && typeof savedScale.auto==='boolean'){
+  autoScale.checked=savedScale.auto;
+  if(!savedScale.auto && Number.isFinite(savedScale.half) && savedScale.half>0)mapHalf=savedScale.half;
+}
 const pauseGraphs=document.getElementById('pause-graphs');
 const anchorPoints=Object.values(A);
 const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]/anchorPoints.length],[0,0]);
 const rotation={yaw:-0.62,pitch:0.88};
+const camera=viewOptions.camera;
+if(mapMode.value==='3d' && Number.isFinite(camera?.yaw) && Number.isFinite(camera.pitch) &&
+   camera.pitch>=.14 && camera.pitch<=1.55)Object.assign(rotation,{yaw:camera.yaw,pitch:camera.pitch});
 let sensorFrame={pts:[],comparison:[],anchor_imu:{},cir:{},server_time:0};
 let latestFrame=sensorFrame;
 let graphsPaused=false;
@@ -253,18 +489,204 @@ const mapView=new CanvasView(map,drawPositions,{
   }
 });
 const twrView=new CanvasView(ts,drawPositions,{horizontalOnly:true});
-const predicted={toggle:document.getElementById('show-predicted'), label:'예측 적용',
-                 color:'#85b7eb', rgb:'133,183,235', comparison:false};
-const unpredicted={toggle:document.getElementById('show-unpredicted'), label:'예측 미적용',
-                   color:'#efbd6c', rgb:'239,189,108', comparison:true};
+const predicted={toggle:document.getElementById('show-predicted'),label:'예측 적용',comparison:false};
+const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'예측 미적용',comparison:true};
+const tagNames=TAG_NAMES_JSON;
+const tagSelect=document.getElementById('tag-select'), detailTag=document.getElementById('detail-tag');
+const showIds=document.getElementById('show-tag-ids'), showArea=document.getElementById('show-anchor-area');
+const areaColor=document.getElementById('anchor-color');
+const areaSwatch=document.getElementById('area-swatch');
+const areaEditor=document.getElementById('area-editor');
+const channels=Array.from(areaEditor.querySelectorAll('input[type=number]'));
+const pointColors=['predicted-color','unpredicted-color'].map(id=>document.getElementById(id));
+const themeSelect=document.getElementById('viewer-theme');
+themeSelect.value=document.documentElement.dataset.theme==='white'?'white':'dark';
+const graphThemes={
+  dark:{
+    key:'uwb.map-style.v1',
+    palette:[['#85b7eb','#efbd6c'],['#5dcaa5','#ff91b3'],['#c7a2ff','#e7e276'],
+             ['#63d9ee','#ff906a'],['#c2df7d','#e794ec']],
+    grid:'#35352c',ticks:'#aba89d',origin:'#6b6b5e',anchor:'#ef9f27',reference:'#e24b4a',marker:'#cf9bef'
+  },
+  white:{
+    key:'uwb.map-style.white.v1',
+    palette:[['#1266ba','#af5600'],['#007c65','#c22965'],['#7641b5','#786300'],
+             ['#00758d','#b73024'],['#477600','#9f308c']],
+    grid:'#dfe6ef',ticks:'#516276',origin:'#8394aa',anchor:'#ba6200',reference:'#c52737',marker:'#793bb3'
+  }
+};
+const validColor=value=>typeof value==='string' && /^#[0-9a-f]{6}$/i.test(value);
+function readSettings(key){
+  try{
+    const saved=JSON.parse(localStorage.getItem(key));
+    if(saved && typeof saved==='object' && !Array.isArray(saved))return saved;
+  }catch{}
+  return {};
+}
+// 기존 색상 키는 다크 테마에 유지한다. 저장이 제한돼도 현재 탭에서는 두 테마의 설정을 보존한다.
+for(const theme of Object.values(graphThemes)){
+  const style=theme.style=readSettings(theme.key);
+  if(!style.lines || typeof style.lines!=='object' || Array.isArray(style.lines))style.lines={};
+  if(!Number.isFinite(style.alpha) || style.alpha<0 || style.alpha>1)style.alpha=Number(channels[3].defaultValue)/255;
+}
+const visibilityKey='uwb.map-visibility.v1';
+const visibility=readSettings(visibilityKey);
+showIds.checked=(visibility.ids??graphThemes.dark.style.ids)!==false;
+showArea.checked=(visibility.area??graphThemes.dark.style.area)!==false;
+let chartTheme,mapKey,mapStyle,imuColors;
+function loadTheme(){
+  document.documentElement.dataset.theme=themeSelect.value;
+  chartTheme=graphThemes[themeSelect.value];
+  mapKey=chartTheme.key;
+  mapStyle=chartTheme.style;
+  const [first,second]=chartTheme.palette;
+  imuColors=[first[0],second[0],first[1]];
+  // 테마 전환 시에만 CSS 색상을 읽어 Canvas에서 재사용한다.
+  const css=getComputedStyle(document.documentElement);
+  for(const key of ['page','panel','text','secondary'])chartTheme[key]=css.getPropertyValue('--'+key).trim();
+  areaColor.value=validColor(mapStyle.fill)?mapStyle.fill:areaColor.defaultValue;
+  syncAreaEditor();
+  drawAreaSwatch();
+}
+loadTheme();
+function syncAreaEditor(){
+  for(let i=0;i<3;i++)channels[i].value=parseInt(areaColor.value.slice(1+2*i,3+2*i),16);
+  channels[3].value=Math.round(mapStyle.alpha*255);
+}
+function drawAreaSwatch(){
+  areaSwatch.style.setProperty('--fill',areaColor.value);
+  areaSwatch.style.setProperty('--alpha',mapStyle.alpha);
+}
+areaEditor.onbeforetoggle=event=>{
+  if(event.newState!=='open')return;
+  const box=areaSwatch.getBoundingClientRect();
+  areaEditor.style.left=Math.max(8,Math.min(innerWidth-282,box.left))+'px';
+  areaEditor.style.top=Math.max(8,Math.min(innerHeight-180,box.bottom+6))+'px';
+};
+function tagColor(mac,index){
+  const color=mapStyle[mac]?.[index];
+  const palette=chartTheme.palette;
+  return validColor(color)?color:palette[(mac-2)%palette.length][index];
+}
+function tagName(mac){return tagNames[mac]??'MAC '+mac;}
+function detailMac(){return Number(tagSelect.value==='all'?detailTag.value:tagSelect.value);}
+function syncTagColors(){
+  document.getElementById('detail-control').hidden=tagSelect.value!=='all';
+  pointColors.forEach((input,i)=>{input.value=tagColor(detailMac(),i);});
+}
+let preferredTag=viewOptions.tag;
+if(!Number.isInteger(preferredTag) || preferredTag<2 || preferredTag>=65535)preferredTag=2;
+function setTagOptions(macs){
+  const all=tagSelect.value==='all', mac=detailMac();
+  const selected=macs.includes(preferredTag)?preferredTag:macs.includes(mac)?mac:macs[0];
+  const options=()=>macs.map(k=>new Option(tagNames[k]?tagName(k)+' ('+k+')':tagName(k),k));
+  tagSelect.replaceChildren(new Option('전체','all'),...options());
+  detailTag.replaceChildren(...options());
+  tagSelect.value=all?'all':String(selected);
+  detailTag.value=String(selected);
+  syncTagColors();
+}
+setTagOptions([preferredTag]);
+if(viewOptions.allTags===false){
+  tagSelect.value=String(preferredTag);
+  syncTagColors();
+}
+function storeStyle(){
+  try{localStorage.setItem(mapKey,JSON.stringify(mapStyle));}catch{}
+}
+function saveMapStyle(){
+  mapStyle.fill=areaColor.value;
+  drawAreaSwatch();
+  storeStyle();
+  drawPositions();
+}
+for(const input of pointColors)input.oninput=()=>{
+  mapStyle[detailMac()]=pointColors.map(color=>color.value);
+  saveMapStyle();
+};
+showIds.onchange=showArea.onchange=()=>{
+  try{localStorage.setItem(visibilityKey,JSON.stringify({ids:showIds.checked,area:showArea.checked}));}catch{}
+  drawPositions();
+};
+areaColor.oninput=()=>{syncAreaEditor();saveMapStyle();};
+channels.forEach((input,i)=>{
+  input.oninput=()=>{
+    const value=input.valueAsNumber;
+    if(!Number.isInteger(value) || value<0 || value>255)return;
+    if(i===3)mapStyle.alpha=value/255;
+    else{
+      const offset=1+2*i, hex=areaColor.value;
+      areaColor.value=hex.slice(0,offset)+value.toString(16).padStart(2,'0')+hex.slice(offset+2);
+    }
+    saveMapStyle();
+  };
+  input.onblur=syncAreaEditor;
+});
+const angle=([x,y])=>Math.atan2(y-centroid[1],x-centroid[0]);
+const boundary=anchorPoints.slice().sort((a,b)=>angle(a)-angle(b));
 const comparisonStatus=document.getElementById('comparison-status');
+// 선 색상은 장치와 계열별로 저장한다. TWR은 따로 지정하기 전까지 위치 색상을 따른다.
+function syncLineColor(input,key,fallback){
+  const color=validColor(mapStyle.lines[key])?mapStyle.lines[key]:fallback;
+  if(input.name!==key)input.name=key;
+  if(input.value!==color)input.value=color;
+}
+function linePicker(parent,key,label,fallback,redraw){
+  const input=document.createElement('input');
+  input.type='color';
+  input.title=label+' 선 색상';
+  input.setAttribute('aria-label',input.title);
+  syncLineColor(input,key,fallback);
+  input.oninput=()=>{
+    mapStyle.lines[input.name]=input.value;
+    storeStyle();
+    redraw();
+  };
+  parent.append(input);
+  return input;
+}
+const twrPalette=document.getElementById('twr-palette');
+const redrawTwr=()=>drawTs(firstPositionSeries(positionSeries(sensorFrame)));
+const twrColor=linePicker(twrPalette,'twr','TWR 거리',imuColors[0],redrawTwr);
+const resetTwr=document.createElement('button');
+resetTwr.textContent='위치 색상 사용';
+resetTwr.hidden=true;
+resetTwr.onclick=()=>{
+  delete mapStyle.lines[twrColor.name];
+  storeStyle();
+  redrawTwr();
+};
+twrPalette.append(resetTwr);
+let referenceColor;
+if(trueRange!==null){
+  const label=document.createElement('label');
+  label.textContent='기준선';
+  twrPalette.append(label);
+  referenceColor=linePicker(label,'reference','TWR 기준',chartTheme.reference,redrawTwr);
+}
 const imuSection=document.getElementById('imu');
+const imuSync=document.getElementById('imu-sync');
+const imuColorSync=document.getElementById('imu-color-sync');
+imuColorSync.checked=mapStyle.imuColorSync===true;
+function applyImuColors(panel,mac){
+  panel.mac=mac;
+  const group=imuColorSync.checked?'shared':panel.primary?'tag-'+mac:panel.anchor;
+  panel.colors.forEach((input,i)=>{
+    syncLineColor(input,'imu-'+group+'-'+i,imuColors[i]);
+    panel.outputs[i].parentElement.style.color=input.value;
+  });
+}
+function refreshImuColors(){
+  for(const panel of imuPanels)applyImuColors(panel,sensorFrame.tag_mac??2);
+  drawImuPanels();
+}
+let lastImuView=null;
 const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   const primary=index===0;
   const figure=document.createElement('figure');
   figure.className='graph-panel imu-panel';
   figure.dataset.anchor=primary?'TAG':anchor;
-  const heading=primary?'<h2 id="imu-title">태그 가속도 · mg</h2>':'<h3>'+anchor+' 가속도 · mg</h3>';
+  const heading=primary?'<h3><span class="graph-tag">태그</span> 가속도 · mg</h3>':'<h3>'+anchor+' 가속도 · mg</h3>';
   const values=['x','y','z'].map(axis=>
     '<div class="imu-axis imu-'+axis+'"><b>'+axis.toUpperCase()+'</b>'+
     '<output aria-label="'+axis.toUpperCase()+' 가속도">—</output></div>').join('');
@@ -273,42 +695,97 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
     '<canvas class="imu-chart" width="370" height="110" role="img"></canvas>';
   imuSection.append(figure);
   const canvas=figure.querySelector('canvas');
+  canvas.id='imu-'+figure.dataset.anchor;
   canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
   const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
                meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
-  panel.view=new CanvasView(canvas,()=>drawImu(panel,sensorFrame),{horizontalOnly:true});
+  panel.colors=Array.from(figure.querySelectorAll('.imu-axis b'),(axis,i)=>{
+    const name=(primary?'태그':anchor)+' IMU '+axis.textContent+'축';
+    return linePicker(axis,'imu-'+figure.dataset.anchor+'-'+i,name,imuColors[i],refreshImuColors);
+  });
+  applyImuColors(panel,sensorFrame.tag_mac??2);
+  panel.view=new CanvasView(canvas,()=>{
+    lastImuView=panel.view;
+    if(imuSync.checked)drawImuPanels();
+    else drawImu(panel,sensorFrame);
+  },{horizontalOnly:true});
   return panel;
 });
+imuColorSync.onchange=()=>{
+  mapStyle.imuColorSync=imuColorSync.checked;
+  // 처음 통일할 때만 현재 태그의 축 색상을 복사한다. 개별 설정과 공통 설정은 별도로 보관한다.
+  if(imuColorSync.checked)imuPanels[0].colors.forEach((input,i)=>{
+    const key='imu-shared-'+i;
+    if(!validColor(mapStyle.lines[key]))mapStyle.lines[key]=input.value;
+  });
+  storeStyle();
+  refreshImuColors();
+};
 const cirSection=document.getElementById('cir');
 const cirSync=document.getElementById('cir-sync');
+const cirColorSync=document.getElementById('cir-color-sync');
+cirColorSync.checked=mapStyle.cirColorSync===true;
+function refreshCirColors(){
+  for(const {name,color} of cirPanels)syncLineColor(color,cirColorSync.checked?'cir-shared':'cir-'+name,imuColors[0]);
+  drawCir(sensorFrame.server_time);
+}
 const CIR_MAX_SAMPLES=1016;
 let lastCirView=null;
 const cirPanels=sensorAnchors.map(name=>{
   const panel=document.createElement('figure');
   panel.className='graph-panel cir-panel';
-  panel.innerHTML='<figcaption class="graph-caption"><h3>'+name+'</h3><span class="graph-meta">수신 대기</span>'+
+  panel.innerHTML='<figcaption class="graph-caption"><h3><span><span class="graph-tag">태그</span> → '+name+'</span></h3><span class="graph-meta">수신 대기</span>'+
     '<span class="cir-power">RSL — · FSL —</span></figcaption>'+
     '<div class="cir-plot"><canvas width="380" height="150" role="img" aria-label="'+name+' CIR 그래프"></canvas></div>';
   cirSection.append(panel);
+  const title=panel.querySelector('h3');
+  title.className='line-palette';
+  const color=linePicker(title,cirColorSync.checked?'cir-shared':'cir-'+name,name+' CIR',imuColors[0],refreshCirColors);
   const canvas=panel.querySelector('canvas');
+  canvas.id='cir-'+name;
   const view=new CanvasView(canvas,()=>{
     lastCirView=view;
     drawCir(sensorFrame.server_time);
   },{horizontalOnly:true});
-  return {name,canvas,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
+  return {name,canvas,color,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
           row:null,values:null,peak:0,view};
 });
+cirColorSync.onchange=()=>{
+  mapStyle.cirColorSync=cirColorSync.checked;
+  if(cirColorSync.checked && !validColor(mapStyle.lines['cir-shared']))mapStyle.lines['cir-shared']=cirPanels[0].color.value;
+  storeStyle();
+  refreshCirColors();
+};
+themeSelect.onchange=()=>{
+  try{localStorage.setItem('uwb.theme.v1',themeSelect.value);}catch{}
+  loadTheme();
+  syncTagColors();
+  if(referenceColor)syncLineColor(referenceColor,'reference',chartTheme.reference);
+  imuColorSync.checked=mapStyle.imuColorSync===true;
+  cirColorSync.checked=mapStyle.cirColorSync===true;
+  refreshImuColors();
+  refreshCirColors();
+  drawPositions();
+};
+function linkXAxis(panels,lastView,linked){
+  const shared=(lastView??panels[0].view).transform;
+  for(const {view} of panels)view.transform=linked?shared:{...view.transform};
+}
+imuSync.onchange=()=>{
+  linkXAxis(imuPanels,lastImuView,imuSync.checked);
+  saveChartViews();
+  drawImuPanels();
+};
 cirSync.onchange=()=>{
-  const shared=(lastCirView??cirPanels[0].view).transform;
-  for(const {view} of cirPanels)view.transform=cirSync.checked?shared:{...view.transform};
+  linkXAxis(cirPanels,lastCirView,cirSync.checked);
+  saveChartViews();
   drawCir(sensorFrame.server_time);
 };
-if(cirSync.checked)cirSync.onchange();
 
-function positionSeries(frame){
+function positionSeries(frame,mac=frame.tag_mac??2){
   return [
-    {...predicted,points:frame.pts,rows:frame.rows??0,bad:frame.bad??0},
-    {...unpredicted,points:frame.comparison??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
+    {...predicted,mac,color:tagColor(mac,0),points:frame.pts,twr:frame.twr??[],rows:frame.rows??0,bad:frame.bad??0},
+    {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0}
   ].filter(series=>series.toggle.checked);
 }
 
@@ -327,8 +804,7 @@ function bounds(visible){
   const center=mapOrigin.value==='centroid'?centroid:
     [(Math.min(...ax)+Math.max(...ax))/2,(Math.min(...ay)+Math.max(...ay))/2];
   const [cx0,cy0]=center;
-  let half=SPAN?SPAN/2:null;
-  if(half===null){
+  if(autoScale.checked || mapHalf===null){
     //[1]: 최근 좌표의 거리 분포로 자동 축 범위 계산
     const rec=visible.flatMap(series=>series.points.slice(-Math.max(mapTrail,50)));
     let r=1.5;
@@ -337,9 +813,9 @@ function bounds(visible){
       r=ds[Math.floor(ds.length*0.8)]||1.5;
     }
     if(TRUE) r=Math.max(r,Math.hypot(TRUE[0]-cx0,TRUE[1]-cy0));
-    half=Math.max(1.2,Math.min(visible.some(series=>series.comparison)?30:8,r*1.4));
+    mapHalf=Math.max(1.2,Math.min(visible.some(series=>series.comparison)?30:8,r*1.4));
   }
-  return {center,half};
+  return {center,half:mapHalf};
 }
 function drawMap(visible){
   const b=bounds(visible);
@@ -351,12 +827,22 @@ function drawMap(visible){
   };
   mc.clearRect(0,0,map.width,map.height);
   drawPositionGrid(mc,mapView,P,b,[ox,oy],is3d,!showAxes.checked);
+  if(showArea.checked && boundary.length>=3){
+    mc.save();
+    mc.globalAlpha=mapStyle.alpha;
+    mc.fillStyle=areaColor.value;
+    mc.beginPath();
+    boundary.forEach(([x,y],i)=>i?mc.lineTo(...P(x,y)):mc.moveTo(...P(x,y)));
+    mc.closePath();
+    mc.fill();
+    mc.restore();
+  }
   mc.lineWidth=1;mc.textAlign='left';mc.font='11px system-ui';
   if(showAxes.checked){
     const origin=P(ox,oy);
     const length=b.half*.68;
-    const axes=[['X','#85B7EB',P(ox+length,oy)],['Y','#5DCAA5',P(ox,oy+length)]];
-    if(is3d)axes.push(['Z','#EFBD6C',P(ox,oy,length*.6)]);
+    const axes=[['X',imuColors[0],P(ox+length,oy)],['Y',imuColors[1],P(ox,oy+length)]];
+    if(is3d)axes.push(['Z',imuColors[2],P(ox,oy,length*.6)]);
     for(const [label,color,end] of axes){
       mc.strokeStyle=mc.fillStyle=color;
       line(origin,end);
@@ -366,33 +852,38 @@ function drawMap(visible){
   for(const series of visible){
     const rec=series.points.slice(-mapTrail);
     series.off=0;
+    mc.fillStyle=series.color;
     rec.forEach((p,i)=>{
       const [x,y]=P(p[1],p[2]);
       if(mapOffscreen(x,y)){series.off++;return;}
       const f=rec.length>1?i/(rec.length-1):1;
-      mc.fillStyle='rgba('+series.rgb+','+(0.15+0.75*f)+')';
+      mc.globalAlpha=0.15+0.75*f;
       if(series.comparison)mc.fillRect(x-2,y-2,4,4);
       else{mc.beginPath();mc.arc(x,y,mapTrail<=40?4:2.5,0,7);mc.fill();}
     });
   }
+  mc.globalAlpha=1;
   if(TRUE){
-    mc.strokeStyle='#E24B4A';mc.lineWidth=2;
+    mc.strokeStyle=chartTheme.reference;mc.lineWidth=2;
     const [x,y]=P(...TRUE);
     mc.beginPath();mc.moveTo(x-9,y);mc.lineTo(x+9,y);
     mc.moveTo(x,y-9);mc.lineTo(x,y+9);mc.stroke();
   }
   for(const [name,p] of Object.entries(A)){
     const [x,y]=P(...p);
-    mc.fillStyle='#EF9F27';mc.fillRect(x-5,y-5,10,10);
-    mc.fillStyle='#c9c7bd';mc.font='11px system-ui';
+    mc.fillStyle=chartTheme.anchor;mc.fillRect(x-5,y-5,10,10);
+    mc.fillStyle=chartTheme.secondary;mc.font='11px system-ui';
     mc.textAlign=p[0]<b.center[0]?'right':'left';
     mc.fillText(name,x+(p[0]<b.center[0]?-9:9),y+(p[1]<b.center[1]?12:-6));
   }
   mc.textAlign='left';
+  const labels=[];
   for(const series of visible){
     const last=series.points.at(-1);
     if(!last)continue;
     const [x,y]=P(last[1],last[2]);
+    if(mapOffscreen(x,y))continue;
+    if(showIds.checked)labels.push({x,y,text:tagName(series.mac),color:series.color});
     mc.strokeStyle=series.color;mc.lineWidth=2;
     if(series.comparison)mc.strokeRect(x-7,y-7,14,14);
     else{mc.beginPath();mc.arc(x,y,7,0,7);mc.stroke();}
@@ -400,11 +891,12 @@ function drawMap(visible){
   if(sensorFrame.view?.marker){
     const [x,y,z]=sensorFrame.view.marker;
     const [px,py]=P(x,y,z);
-    mc.strokeStyle='#CF9BEF';mc.lineWidth=2;
+    mc.strokeStyle=chartTheme.marker;mc.lineWidth=2;
     if(is3d && z)line(P(x,y),[px,py]);
     mc.beginPath();mc.moveTo(px,py-8);mc.lineTo(px+8,py);mc.lineTo(px,py+8);
     mc.lineTo(px-8,py);mc.closePath();mc.stroke();
   }
+  if(labels.length)drawTagLabels(mc,labels);
   return P;
 }
 function mapOffscreen(x,y){
@@ -413,36 +905,51 @@ function mapOffscreen(x,y){
 function drawTs(series){
   tc.clearRect(0,0,ts.width,ts.height);
   twrSeries.textContent=series?.label??'';
-  if(!series)return;
-  const rec=series.points.slice(-400).filter(p=>Number.isFinite(p[3]));
-  if(rec.length<2)return;
-  const so=rec.map(p=>p[3]).sort((a,b)=>a-b);
-  let lo=so[Math.floor(so.length*0.02)],hi=so[Math.floor(so.length*0.98)];
+  twrColor.disabled=!series;
+  if(!series){resetTwr.hidden=true;return;}
+  syncLineColor(twrColor,'twr-'+series.mac+'-'+Number(series.comparison),series.color);
+  resetTwr.hidden=!validColor(mapStyle.lines[twrColor.name]);
+  const rec=series.twr, end=sensorFrame.server_time;
+  const so=rec.map(p=>p[1]).sort((a,b)=>a-b);
+  let lo=so[Math.floor(so.length*0.02)]??0,hi=so[Math.floor(so.length*0.98)]??1;
   if(trueRange!==null){lo=Math.min(lo,trueRange);hi=Math.max(hi,trueRange);}
   const m=Math.max(0.05,(hi-lo)*0.15);lo-=m;hi+=m;
-  const end=Math.max(...rec.map(point=>point[0]));
-  const start=Math.min(-.1,...rec.map(point=>point[0]-end));
-  const plot=twrView.chart(58,ts.width-16,12,ts.height-22,start,0,lo,hi);
+  const plot=twrView.chart(58,ts.width-16,12,ts.height-22,-GRAPH_WINDOW,0,lo,hi);
   const {X,Y}=plot;
   drawTimeGrid(tc,plot,y=>y.toFixed(2)+'m');
   clipPlot(tc,plot);
   if(trueRange!==null){
-    tc.strokeStyle='#E24B4A';tc.setLineDash([4,4]);
+    tc.strokeStyle=referenceColor.value;tc.setLineDash([4,4]);
     tc.beginPath();tc.moveTo(plot.left,Y(trueRange));tc.lineTo(plot.right,Y(trueRange));tc.stroke();
     tc.setLineDash([]);
   }
-  tc.strokeStyle=series.color;tc.lineWidth=1.5;tc.beginPath();
-  rec.forEach((p,i)=>i?tc.lineTo(X(p[0]-end),Y(p[3])):tc.moveTo(X(p[0]-end),Y(p[3])));
+  tc.strokeStyle=twrColor.value;tc.lineWidth=1.5;tc.beginPath();
+  rec.forEach(([stamp,d],i)=>i?tc.lineTo(X(stamp-end),Y(d)):tc.moveTo(X(stamp-end),Y(d)));
   tc.stroke();
+  if(rec.length===1){
+    tc.fillStyle=twrColor.value;
+    tc.beginPath();tc.arc(X(rec[0][0]-end),Y(rec[0][1]),2.4,0,2*Math.PI);tc.fill();
+  }
   tc.restore();
 }
 function med(a){const b=[...a].sort((x,y)=>x-y);return b[b.length>>1];}
+function meanPower(frame,key){
+  const values=[];
+  for(const name of sensorAnchors){
+    const signal=frame.signal?.[name];
+    const value=signal?signal[key+'_dbm']:frame.cir?.[name]?.[key+'_cdbm']/100;
+    if(Number.isFinite(value) && value>=-120 && value<0)values.push(value);
+  }
+  if(!values.length)return '—';
+  const mean=values.reduce((sum,value)=>sum+value,0)/values.length;
+  return mean.toFixed(1)+' dBm ('+values.length+'/'+sensorAnchors.length+')';
+}
 function stats(series){
   const rows=[['파일',latestFrame.file||'—'],['좌표 수',series?.rows.toLocaleString()??'—']];
   const rec=series?.points.slice(-400)??[];
   if(rec.length){
     const mx=med(rec.map(p=>p[1])),my=med(rec.map(p=>p[2]));
-    const ds=rec.map(p=>p[3]).filter(Number.isFinite);
+    const ds=series.twr.map(p=>p[1]);
     const spread=rec.map(p=>Math.hypot(p[1]-mx,p[2]-my)).sort((a,b)=>a-b);
     const last=rec.at(-1);
     rows.push([series.label,positionText(last[1],last[2])+'m']);
@@ -454,39 +961,51 @@ function stats(series){
     if(outside===undefined && mapProjection){
       outside=series.points.slice(-mapTrail).filter(point=>mapOffscreen(...mapProjection(point[1],point[2]))).length;
     }
-    const weak=Number.isFinite(last[4]) && last[4]<-70;
     rows.push(['중앙값',positionText(mx,my)+'m'],
               ['TWR 거리',ds.length?med(ds).toFixed(3)+'m':'—'],
               ['산포 중앙',(spread[Math.floor(spread.length*.5)]*100).toFixed(1)+'cm'],
               ['산포 P95',(spread[Math.floor(spread.length*.95)]*100).toFixed(1)+'cm'],
-              ['화면 밖',(outside??0)+' / 제외 '+series.bad],
-              ['RSL',Number.isFinite(last[4])?last[4].toFixed(1)+'dBm'+(weak?' 약함':''):'—',weak]);
+              ['화면 밖',(outside??0)+' / 제외 '+series.bad]);
     if(TRUE){
       const error=Math.hypot(mx-TRUE[0],my-TRUE[1]);
       rows.push(['참값',positionText(...TRUE)+'m'],['편향',(error*100).toFixed(1)+'cm']);
     }
   }else rows.push(['좌표',series?series.label+' 좌표 없음':'표시할 위치를 선택하세요.']);
-  const signal=latestFrame.signal?.[MASTER];
-  const fsl=signal?signal.fsl_dbm:latestFrame.cir?.[MASTER]?.fsl_cdbm/100;
-  rows.push(['FSL · '+MASTER,Number.isFinite(fsl) && fsl<0?fsl.toFixed(1)+' dBm':'—']);
+  rows.push(['RSL 평균',meanPower(latestFrame,'rsl')],['FSL 평균',meanPower(latestFrame,'fsl')]);
 
-  positionValues.replaceChildren(...rows.map(([label,value,weak])=>{
-    const row=document.createElement('tr'), heading=document.createElement('th');
-    heading.scope='row';
-    heading.textContent=label;
-    row.append(heading);
-    const cell=row.insertCell();
-    cell.textContent=value;
-    if(weak)cell.className='warn';
-    return row;
-  }));
+  // 스크롤 중에도 표의 행은 유지하고 달라진 수치만 바꾼다.
+  for(const [i,[label,value]] of rows.entries()){
+    let row=positionValues.rows[i];
+    if(!row){
+      row=positionValues.insertRow();
+      const heading=document.createElement('th');
+      heading.scope='row';
+      row.append(heading);
+      row.insertCell();
+    }
+    const [heading,cell]=row.cells;
+    if(heading.textContent!==label)heading.textContent=label;
+    if(cell.textContent!==value)cell.textContent=value;
+  }
+  while(positionValues.rows.length>rows.length)positionValues.deleteRow(-1);
 }
 function drawPositionSummary(visible){
-  if(positionSummary.open)stats(firstPositionSeries(visible??positionSeries(latestFrame)));
+  if(metricVisible(positionSummary))stats(firstPositionSeries(visible??positionSeries(latestFrame)));
 }
 function drawPositions(){
+  if(positionColumn.hidden){
+    mapProjection=null;
+    drawPositionSummary();
+    return;
+  }
   const visible=positionSeries(sensorFrame);
-  mapProjection=drawMap(visible);
+  const others=[];
+  if(tagSelect.value==='all'){
+    for(const [mac,trail] of Object.entries(sensorFrame.other_trails??{})){
+      others.push(...positionSeries(trail,Number(mac)).filter(s=>s.points.length && sensorFrame.server_time-s.points.at(-1)[0]<=2));
+    }
+  }
+  mapProjection=drawMap(others.concat(visible));
   drawTs(firstPositionSeries(visible));
   drawPositionSummary(sensorFrame===latestFrame?visible:undefined);
   let message='';
@@ -536,6 +1055,7 @@ function showBlink(meta,row,clock,source=''){
   meta.classList.toggle('stale',age>=2);
 }
 function drawCir(clock){
+  if(cirSection.hidden)return;
   const peak=Math.max(10,...cirPanels.map(panel=>panel.peak));
   const top=Math.ceil(peak/10)*10;
   const captureOff=name=>sensorFrame.duration===undefined && deviceState[name]?.cir===false;
@@ -545,7 +1065,7 @@ function drawCir(clock){
   const sharedMin=sharedRelative?Math.min(...sharedStarts):0;
   const sharedMax=sharedRelative?Math.max(...received.map((panel,i)=>sharedStarts[i]+panel.values.length-1)):CIR_MAX_SAMPLES-1;
   const dbm=value=>Number.isFinite(value) && value<0?value.toFixed(2)+' dBm':'—';
-  for(const {name,canvas,meta,power,row,values,view} of cirPanels){
+  for(const {name,canvas,color,meta,power,row,values,view} of cirPanels){
     const ctx=canvas.getContext('2d');
     const cropped=Number.isInteger(row?.fp_index_q6);
     const relative=cirSync.checked?sharedRelative:cropped;
@@ -568,7 +1088,7 @@ function drawCir(clock){
     power.textContent='RSL '+dbm(rsl)+' · FSL '+dbm(fsl)+seq;
     if(off || !values)continue;
     clipPlot(ctx,plot);
-    ctx.strokeStyle='#85B7EB';
+    ctx.strokeStyle=color.value;
     ctx.lineWidth=1.4;
     ctx.beginPath();
     values.forEach((amplitude,index)=>{
@@ -579,37 +1099,44 @@ function drawCir(clock){
     ctx.restore();
   }
 }
+function drawImuPanels(){
+  if(imuSection.hidden)return;
+  for(const panel of imuPanels)drawImu(panel,sensorFrame);
+}
 function drawImu(panel,frame){
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
+  const mac=frame.tag_mac??2;
+  if(primary && panel.mac!==mac)applyImuColors(panel,mac);
   const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
-  const latest=series?.latest, samples=series?.samples??[];
+  const samples=series?.samples??[], latest=samples.at(-1);
   const end=frame.server_time;
-  showBlink(meta,latest,end,primary?anchor+' · ':'');
+  showBlink(meta,latest,end,primary?(latest?.anchor??anchor)+' · ':'');
   if(!primary && !latest && frame.duration!==undefined)meta.textContent='표본 없음';
   outputs.forEach((output,axis)=>{
     const value=latest?.xyz_mg[axis];
     output.textContent=value===undefined?'—':value.toLocaleString('en-US',{signDisplay:'exceptZero'});
   });
 
-  const peak=Math.max(1000,...samples.flatMap(sample=>sample.xyz_mg.map(Math.abs)));
+  let peak=1000;
+  for(const {xyz_mg:[x,y,z]} of samples)peak=Math.max(peak,Math.abs(x),Math.abs(y),Math.abs(z));
   const scale=Math.ceil(peak/500)*500;
-  const window=Math.max(IMU_WINDOW,end-(samples[0]?.wall_s??end));
-  const gaps=samples.slice(1).map((sample,i)=>sample.wall_s-samples[i].wall_s);
-  const gapLimit=gaps.length?Math.max(0.5,1.6*med(gaps)):0.5;
-  const plot=view.chart(58,canvas.width-20,10,canvas.height-22,-window,0,-scale,scale);
+  const plot=view.chart(58,canvas.width-20,10,canvas.height-22,-GRAPH_WINDOW,0,-scale,scale);
   const {X,Y}=plot;
   ctx.clearRect(0,0,canvas.width,canvas.height);
   drawTimeGrid(ctx,plot,y=>Math.round(y).toLocaleString());
   clipPlot(ctx,plot);
-  imuColors.forEach((color,axis)=>{
-    ctx.strokeStyle=color;
-    ctx.fillStyle=color;
+  panel.colors.forEach((input,axis)=>{
+    ctx.strokeStyle=input.value;
+    ctx.fillStyle=input.value;
     ctx.lineWidth=1.5;
     ctx.beginPath();
     let previous=null;
     for(const sample of samples){
       const x=X(sample.wall_s-end),y=Y(sample.xyz_mg[axis]);
-      if(previous===null || sample.wall_s-previous>gapLimit)ctx.moveTo(x,y);
+      if(previous===null || sample.wall_s-previous>0.5){
+        ctx.moveTo(x,y);
+        ctx.fillRect(x-1,y-1,2,2);
+      }
       else ctx.lineTo(x,y);
       previous=sample.wall_s;
     }
@@ -635,7 +1162,7 @@ const cirAfter=document.getElementById('cir-after');
 const windowApply=document.getElementById('apply-cir-window');
 const windowStatus=document.getElementById('cir-window-status');
 const tagForm=document.getElementById('tag-settings');
-const tagTransport=document.getElementById('tag-transport');
+const tagSlots=document.getElementById('tag-slots');
 const tagImu=document.getElementById('tag-imu');
 const tagPeriod=document.getElementById('tag-period');
 const tagApply=document.getElementById('apply-tag');
@@ -676,24 +1203,17 @@ function showDeviceSettings(){
   }
   windowStatus.textContent=confirmed?'':windowsKnown?'앵커별 구간 불일치':anchors.length?'현재 구간 확인 중':'앵커 J20 미연결';
 
-  const direct=deviceState.TAG;
-  const wireless=deviceState.TAG_WIRELESS;
-  const radioReady=Number.isInteger(wireless?.period_ms);
-  tagTransport.options[0].disabled=!radioReady;
-  tagTransport.options[1].disabled=!direct;
-  if(tagTransport.value==='uwb' && !radioReady && direct)tagTransport.value='j20';
-  if(tagTransport.value==='j20' && !direct)tagTransport.value='uwb';
-  const useUwb=tagTransport.value==='uwb';
-  const tag=useUwb?wireless:direct;
-  const busy=pendingControls.has('TAG') || pendingControls.has('TAG_WIRELESS');
-  tagTransport.disabled=busy || (!radioReady && !direct);
-  tagImu.disabled=busy || useUwb || !direct;
-  tagPeriod.disabled=tagApply.disabled=busy || (useUwb?!radioReady:!direct);
-  if(direct?.imu!==undefined && !tagDirty)tagImu.checked=direct.imu;
-  if(Number.isInteger(tag?.period_ms) && !tagDirty)tagPeriod.value=String(tag.period_ms);
-  tagStatus.textContent=useUwb?
-    (radioReady?wireless.anchor+' 경유 · '+wireless.period_ms+'ms':'태그 Blink 수신 대기'):
-    (direct?.period_ms!==undefined?direct.period_ms+'ms':'태그 J20 설정 확인 중');
+  const table=deviceState.SCHEDULE;
+  const busy=pendingControls.has('SCHEDULE');
+  tagSlots.disabled=tagImu.disabled=tagPeriod.disabled=tagApply.disabled=busy || !table;
+  if(table && !tagDirty){
+    tagPeriod.value=table.period_ms;
+    tagImu.value=table.hz;
+    tagSlots.value=Object.entries(table.delays).map(([mac,us])=>mac+':'+us).join(' ');
+  }
+  tagStatus.textContent=!table?'마스터 연결 대기':!table.accepted?'마스터 응답 대기':
+    '버전 '+table.revision+' · '+Object.keys(table.delays).map(mac=>
+    mac+' '+(table.confirmed[mac]===undefined?'Blink 대기':table.confirmed[mac]+' Hz')).join(' / ');
 }
 
 async function refreshDeviceSettings(){
@@ -730,7 +1250,7 @@ async function applyDeviceSettings(role,settings){
       for(const name of sensorAnchors)if(deviceState[name])Object.assign(deviceState[name],state);
     }else{
       deviceState[role]=state;
-      if(role.startsWith('TAG'))tagDirty=false;
+      if(role==='SCHEDULE')tagDirty=false;
     }
     controlsMessage.textContent=label+' 설정 적용';
   }catch(error){
@@ -754,23 +1274,25 @@ windowForm.onsubmit=event=>{
   applyDeviceSettings('CIR_WINDOW',{before,after});
 };
 
-tagTransport.onchange=()=>{tagDirty=false;showDeviceSettings();};
-tagImu.onchange=tagPeriod.oninput=()=>{tagDirty=true;};
+tagSlots.oninput=tagImu.onchange=tagPeriod.oninput=()=>{tagDirty=true;};
 tagForm.onsubmit=event=>{
   event.preventDefault();
-  const value=tagPeriod.value.trim();
-  const period=Number(value);
-  if(!/^\d{1,5}$/.test(value) || period<1 || period>10000){
-    controlsMessage.textContent='송신 주기는 1~10,000ms 정수로 입력하세요.';
-    return;
+  const delays={};
+  for(const pair of tagSlots.value.trim().split(/\s+/)){
+    const match=/^(\d{1,5}):(\d{1,5})$/.exec(pair);
+    if(!match || match[1] in delays){
+      controlsMessage.textContent='중복 없는 MAC:지연 쌍을 공백으로 구분하세요.';
+      return;
+    }
+    delays[match[1]]=Number(match[2]);
   }
-  if(tagTransport.value==='uwb')applyDeviceSettings('TAG_WIRELESS',{period_ms:period});
-  else applyDeviceSettings('TAG',{imu:tagImu.checked,period_ms:period});
+  applyDeviceSettings('SCHEDULE',{period_ms:tagPeriod.valueAsNumber,hz:Number(tagImu.value),delays});
 };
 if(duration===null){
-  refreshDeviceSettings();
-  deviceControls.ontoggle=()=>{if(deviceControls.open)refreshDeviceSettings();};
-  setInterval(()=>{if(deviceControls.open)refreshDeviceSettings();},1500);
+  setupSystemStatus(document.getElementById('system-panel'));
+  if(!sidebar.hidden)refreshDeviceSettings();
+  deviceControls.ontoggle=()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();};
+  setInterval(()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();},1500);
 }
 const selectedId=new URLSearchParams(location.search).get('log');
 const recordings=document.getElementById('recordings');
@@ -842,9 +1364,28 @@ refreshLogs.onclick=scanRecordings;
 const playback=document.getElementById('playback'), seek=document.getElementById('seek');
 const play=document.getElementById('play'), speed=document.getElementById('speed');
 const clock=document.getElementById('clock'), notice=document.getElementById('notice');
-let cursor=0, since=performance.now(), rate=1, playing=false;
-const DATA_INTERVAL_MS=10;
-let timer, request, nextRequestAt=0;
+let cursor=0, since=performance.now(), rate=Number(speed.value), playing=false;
+let timer=null, request, lastRequestAt=-Infinity;
+let dataIntervalMs=10; // 로그 재생은 기존 최소 요청 간격 유지
+if(duration===null){
+  const hz=document.getElementById('refresh-hz');
+  const key='uwb.viewer.refreshHz.v1';
+  try{
+    const saved=localStorage.getItem(key);
+    if(Array.from(hz.options).some(option=>option.value===saved))hz.value=saved;
+  }catch{}
+  dataIntervalMs=1000/Number(hz.value);
+  document.getElementById('live-refresh').hidden=false;
+  hz.onchange=()=>{
+    dataIntervalMs=1000/Number(hz.value);
+    try{localStorage.setItem(key,hz.value);}catch{}
+    // 진행 중인 요청은 끝까지 받고 대기 중인 타이머만 새 간격으로 조정한다.
+    if(timer!==null){
+      clearTimeout(timer);
+      scheduleTick();
+    }
+  };
+}
 let graphRevision=-1, performanceRevision=-1;
 let nextReplayFrame=-Infinity, nextReplayPerformance=-Infinity;
 
@@ -863,7 +1404,8 @@ function showControls(t){
   play.textContent=playing?'일시정지':(duration>0 && t>=duration?'처음부터 재생':'재생');
 }
 function scheduleTick(delay=0){
-  timer=setTimeout(tick,Math.ceil(Math.max(delay,nextRequestAt-performance.now())));
+  const remaining=lastRequestAt+dataIntervalMs-performance.now();
+  timer=setTimeout(tick,Math.ceil(Math.max(delay,remaining)));
 }
 function refresh(){
   clearTimeout(timer);
@@ -872,35 +1414,58 @@ function refresh(){
   nextReplayFrame=nextReplayPerformance=-Infinity;
   scheduleTick();
 }
+function metricVisible(panel){
+  return !panel.closest('[hidden],details:not([open])');
+}
+function needsMetrics(panel){
+  return metricVisible(panel) && (duration!==null || (panel===moduleMetrics?moduleMonitor:performanceEnabled));
+}
 function drawPerformance(snapshot){
   const anchors=Object.keys(A);
   const waiting=duration!==null?'이 시점까지 저장된 성능 지표가 없습니다.'
     :performanceEnabled?'성능 지표 수집 대기':'성능 분석 꺼짐';
-  if(startupPanel.open){
-    if(snapshot)renderStartup(startupPanel,snapshot,anchors);
+  const host=snapshot && (Object.keys(snapshot.elapsed_ms).length || Object.keys(snapshot.durations).length || snapshot.communication);
+  if(metricVisible(startupPanel)){
+    if(host)renderStartup(startupPanel,snapshot,anchors);
     else metricsMessage(startupPanel,waiting);
   }
-  if(runtimePanel.open){
-    if(snapshot)renderRuntime(runtimePanel,snapshot,anchors);
+  if(metricVisible(runtimePanel)){
+    if(host)renderRuntime(runtimePanel,snapshot,anchors);
     else metricsMessage(runtimePanel,waiting);
   }
-  if(communicationPanel.open){
+  if(metricVisible(moduleMetrics)){
+    if(snapshot?.modules)renderModules(moduleMetrics,snapshot.modules);
+    else metricsMessage(moduleMetrics,duration!==null?'이 시점에 기록된 UWB 모듈 계측이 없습니다.':
+      moduleMonitor?'모듈 계측 수신 대기':'모듈 계측이 꺼져 있습니다. run.config에서 uwb_performance_monitor를 true로 설정하고 realtime을 다시 실행하세요.');
+  }
+  if(metricVisible(communicationPanel)){
     if(snapshot?.communication)renderCommunication(communicationPanel,snapshot.communication);
     else metricsMessage(communicationPanel,duration!==null?'이 시점에 기록된 통신 계측이 없습니다.':waiting);
   }
 }
-for(const panel of metricsPanels){
-  panel.ontoggle=()=>{
-    if(!panel.open)return;
-    metricsMessage(panel,'성능 지표 읽는 중');
+function refreshMetrics(){
+  if(metricsPanels.some(needsMetrics)){
     performanceRevision=-1;
     refresh();
+  }else drawPerformance(null);
+}
+for(const panel of metricsPanels){
+  panel.ontoggle=()=>{
+    if(!metricVisible(panel))return;
+    if(needsMetrics(panel))metricsMessage(panel,'성능 지표 읽는 중');
+    refreshMetrics();
   };
 }
+hostMetrics.ontoggle=()=>{
+  if(!metricVisible(hostMetrics))return;
+  drawPositionSummary();
+  if(startupPanel.open || runtimePanel.open)refreshMetrics();
+};
 function resetMap(){
   rotation.yaw=-0.62;
   rotation.pitch=0.88;
   mapView.reset(false);
+  saveChartViews();
   drawPositions();
 }
 function setMapTrail(value){
@@ -908,6 +1473,8 @@ function setMapTrail(value){
   trailSlider.value=trailNumber.value=next;
   if(next===mapTrail)return;
   mapTrail=next;
+  viewOptions.trailDefault=TRAIL_JSON;
+  saveOption('trail',mapTrail);
   drawPositions();
   if(next>(latestFrame.point_limit??0)){
     graphRevision=-1;
@@ -922,40 +1489,45 @@ trailNumber.onkeydown=event=>{
 document.getElementById('reset-map').onclick=resetMap;
 mapMode.onchange=mapOrigin.onchange=resetMap;
 showAxes.onchange=drawPositions;
+autoScale.onchange=()=>{
+  drawPositions();
+  saveOption('scale',{span:SPAN,auto:autoScale.checked,half:mapHalf});
+};
 positionSummary.ontoggle=()=>drawPositionSummary();
 pauseGraphs.onclick=()=>{
   graphsPaused=!graphsPaused;
   pauseGraphs.textContent=graphsPaused?'그래프 재개':'그래프 일시정지';
   if(!graphsPaused)drawLatestGraphs();
 };
-const positionResize=new ResizeObserver(entries=>{
-  let changed=false;
+// 열 너비를 바꿔도 그래프 비율과 연동된 X축 이동량을 유지한다.
+const chartViews=new Map([mapView,twrView,...imuPanels.map(p=>p.view),...cirPanels.map(p=>p.view)]
+                         .map(view=>[view.canvas,view]));
+const saveChartViews=setupChartStorage(chartViews,rotation,viewOptions,saveOption);
+if(imuSync.checked)linkXAxis(imuPanels,null,true);
+if(cirSync.checked)linkXAxis(cirPanels,null,true);
+const chartResize=new ResizeObserver(entries=>{
+  const scaled=new Set();
+  let position=false,imu=false,cir=false;
   for(const {target:canvas,contentRect} of entries){
     const width=Math.round(contentRect.width),height=Math.round(contentRect.height);
     if(width<=0 || height<=0 || (width===canvas.width && height===canvas.height))continue;
-    const view=canvas===map?mapView:twrView;
-    view.transform.dx*=width/canvas.width;
-    view.transform.dy*=height/canvas.height;
+    const {transform}=chartViews.get(canvas);
+    if(!scaled.has(transform)){
+      transform.dx*=width/canvas.width;
+      transform.dy*=height/canvas.height;
+      scaled.add(transform);
+    }
     canvas.width=width;
     canvas.height=height;
-    changed=true;
+    if(canvas===map || canvas===ts)position=true;
+    else if(canvas.classList.contains('imu-chart'))imu=true;
+    else cir=true;
   }
-  if(changed)drawPositions();
+  if(position)drawPositions();
+  if(imu)drawImuPanels();
+  if(cir)drawCir(sensorFrame.server_time);
 });
-positionResize.observe(map);
-positionResize.observe(ts);
-const cirResize=new ResizeObserver(entries=>{
-  let resized=false;
-  for(const {target:canvas,contentRect} of entries){
-    if(contentRect.width<=0)continue;
-    const height=Math.round(contentRect.height*canvas.width/contentRect.width);
-    if(height<=0 || height===canvas.height)continue;
-    canvas.height=height;
-    resized=true;
-  }
-  if(resized)drawCir(sensorFrame.server_time);
-});
-for(const {canvas} of cirPanels)cirResize.observe(canvas);
+for(const canvas of chartViews.keys())chartResize.observe(canvas);
 predicted.toggle.onchange=drawPositions;
 unpredicted.toggle.onchange=()=>{
   drawPositions();
@@ -1001,25 +1573,103 @@ if(duration!==null){
   };
 }
 
+// 열을 다시 열면 일시정지 상태를 유지하고 현재 프레임을 다시 그린다.
+positionColumn.addEventListener('columnopen',drawPositions);
+imuSection.addEventListener('columnopen',drawImuPanels);
+cirSection.addEventListener('columnopen',()=>{
+  updateCir(cirPanels,sensorFrame.cir);
+  drawCir(sensorFrame.server_time);
+});
+sidebar.addEventListener('columnopen',()=>{
+  drawPositionSummary();
+  if(duration===null)refreshDeviceSettings();
+  refreshMetrics();
+});
+const graphTagLabels=document.querySelectorAll('.graph-tag');
 function drawLatestGraphs(){
+  // 선택 직후에는 이전 그래프가 남아 있으므로 새 데이터와 함께 제목을 바꾼다.
+  if(latestFrame.tag_mac!==sensorFrame.tag_mac){
+    const id=tagName(latestFrame.tag_mac);
+    for(const label of graphTagLabels)label.textContent=id;
+  }
   sensorFrame=latestFrame;
   document.getElementById('postprocessing-status').textContent=sensorFrame.view?.status??'';
   drawPositions();
-  for(const panel of imuPanels)drawImu(panel,sensorFrame);
-  updateCir(cirPanels,sensorFrame.cir);
-  drawCir(sensorFrame.server_time);
+  drawImuPanels();
+  if(!cirSection.hidden){
+    updateCir(cirPanels,sensorFrame.cir);
+    drawCir(sensorFrame.server_time);
+  }
 }
 
+// 400 Hz에서도 처음 열거나 탐색할 때만 10초 전체를 받는다.
+// 경계 시각의 표본은 새 응답으로 교체해 같은 시각의 묶음도 중복 없이 유지한다.
+function mergeImu(frame,previous,since){
+  const cutoff=frame.server_time-GRAPH_WINDOW;
+  const merge=(oldRows=[],rows=[])=>oldRows.filter(row=>row.wall_s>=cutoff && row.wall_s<since).concat(rows);
+  frame.imu=merge(previous.imu,frame.imu);
+  for(const [name,series] of Object.entries(frame.anchor_imu??{})){
+    series.samples=merge(previous.anchor_imu?.[name]?.samples,series.samples);
+  }
+}
+
+function mergePositions(frame,previous){
+  for(const name of ['pts','comparison']){
+    if(frame[name])frame[name]=(previous[name]??[]).concat(frame[name]).slice(-frame.point_limit);
+    for(const [mac,trail] of Object.entries(frame.other_trails??{})){
+      if(trail[name])trail[name]=(previous.other_trails?.[mac]?.[name]??[]).concat(trail[name]).slice(-frame.point_limit);
+    }
+  }
+  const cutoff=frame.server_time-GRAPH_WINDOW;
+  for(const name of ['twr','comparison_twr']){
+    if(frame[name])frame[name]=(previous[name]??[]).filter(row=>row[0]>=cutoff).concat(frame[name]);
+  }
+}
+
+let frameClock=0, receivedWall=null;
+function advanceTime(clock){
+  // 새 측정이 없는 구간에서도 그래프 기준 시각은 계속 흘러간다.
+  if(!latestFrame.imu || clock<=frameClock)return;
+  const end=latestFrame.server_time+(clock-frameClock);
+  const recent=point=>point[0]>=end-GRAPH_WINDOW;
+  const samples=rows=>rows.filter(row=>row.wall_s>=end-GRAPH_WINDOW);
+  const anchor_imu={};
+  for(const [name,series] of Object.entries(latestFrame.anchor_imu??{})){
+    anchor_imu[name]={...series,samples:samples(series.samples)};
+  }
+  latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu),
+               twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent)};
+  frameClock=clock;
+  if(graphsPaused)drawPositionSummary();
+  else drawLatestGraphs();
+}
+
+let tagChangePending=false;
+tagSelect.onchange=detailTag.onchange=()=>{
+  preferredTag=detailMac();
+  viewOptions.allTags=tagSelect.value==='all';
+  saveOption('tag',preferredTag);
+  refreshTag();
+};
+function refreshTag(){
+  tagChangePending=true;
+  if(tagSelect.value!=='all')detailTag.value=tagSelect.value;
+  syncTagColors();
+  graphRevision=-1;
+  refresh();
+}
 async function tick(){
+  timer=null;
   //[1]: 재생 중에는 다음 표본까지 재생 위치만 갱신
   const replay=duration!==null;
   const t=replay?elapsed():0;
-  const showMetrics=metricsPanels.some(panel=>panel.open);
+  const showMetrics=metricsPanels.some(needsMetrics);
   const fetchFrame=!replay || t>=nextReplayFrame;
   const fetchMetrics=showMetrics && (!replay || t>=nextReplayPerformance);
   if(replay){
     if(t>=duration){cursor=duration;playing=false;}
     showControls(t);
+    if(!fetchFrame)advanceTime(t);
     if(!fetchFrame && !fetchMetrics){
       const next=Math.min(nextReplayFrame,showMetrics?nextReplayPerformance:Infinity);
       if(playing)scheduleTick(Math.min(250,(next-t)*1000/rate));
@@ -1027,14 +1677,21 @@ async function tick(){
     }
   }
 
-  //[2]: 한 요청의 완료를 기다리고 데이터 요청 사이에 최소 10ms 확보
+  //[2]: 이전 요청이 끝난 뒤 선택한 갱신 간격에 맞춰 다음 요청 시작
   const active=new AbortController();
   request=active;
-  nextRequestAt=performance.now()+DATA_INTERVAL_MS;
+  lastRequestAt=performance.now();
   let retry=false;
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
+    url.searchParams.set('tag',detailMac());
+    if(tagSelect.value==='all')url.searchParams.set('all','1');
+    const incremental=latestFrame.tag_mac===detailMac() &&
+                      (replay?nextReplayFrame!==-Infinity:graphRevision!==-1);
+    // 무수신 중 흘러간 화면 시각 대신 마지막 서버 응답을 기준으로 50ms 겹쳐 받는다.
+    const imuSince=incremental?receivedWall-0.05:null;
+    if(imuSince!==null)url.searchParams.set('imu_since',imuSince);
     url.searchParams.set('points',mapTrail);
     if(unpredicted.toggle.checked)url.searchParams.set('compare','1');
     if(fetchMetrics)url.searchParams.set('performance','1');
@@ -1044,13 +1701,17 @@ async function tick(){
       url.searchParams.set('next_update','1');
     }else{
       url.searchParams.set('after',graphRevision);
+      if(incremental && latestFrame.history)url.searchParams.set('history',latestFrame.history);
       if(fetchMetrics)url.searchParams.set('performance_after',performanceRevision);
     }
     const response=await fetch(url,{cache:'no-store',signal:active.signal});
     if(request!==active)return;
     if(!response.ok)throw new Error(response.status);
     notice.textContent='';
-    if(response.status===204)return;
+    if(response.status===204){
+      advanceTime(performance.now()/1000);
+      return;
+    }
     const j=await response.json();
     if(request!==active)return;
 
@@ -1058,10 +1719,22 @@ async function tick(){
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
+      if(j.tags?.length && j.tags.join()!==Array.from(detailTag.options,o=>o.value).join()){
+        setTagOptions(j.tags);
+        if(detailMac()!==j.tag_mac){refreshTag();return;}
+      }
+      if(j.points_delta)mergePositions(j,latestFrame);
+      if(j.points_delta!==false && imuSince!==null && j.tag_mac===latestFrame.tag_mac && j.server_time>=imuSince){
+        mergeImu(j,latestFrame,imuSince);
+      }
+      receivedWall=j.server_time;
+      frameClock=replay?t:performance.now()/1000;
       latestFrame=j;
-      if(graphsPaused)drawPositionSummary();
+      // 일시정지 중에도 사용자가 바꾼 태그는 한 번 그린 뒤 다시 멈춘다.
+      if(graphsPaused && !tagChangePending)drawPositionSummary();
       else drawLatestGraphs();
-    }
+      tagChangePending=false;
+    }else if(!replay)advanceTime(performance.now()/1000);
     if(replay?fetchMetrics:j.performance_revision!==undefined){
       if(replay)nextReplayPerformance=j.next_performance??Infinity;
       else performanceRevision=j.performance_revision;

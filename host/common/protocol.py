@@ -2,7 +2,9 @@
 
 from math import isfinite
 import re
+import time
 
+from . import telemetry as wire
 from .constants import I_MAC, I_SEQ, I_SSEQ, SEQ_WRAP, SYNC_ID_BYTES, SYNC_MAC, TAG_MAC, WRAP
 
 
@@ -29,7 +31,7 @@ def parse_listener_report(line: str) -> tuple[int, list[int], float, float] | No
     return None
 
 
-def process_position_report(name, line, tracker, *, received_ns=None):
+def process_position_report(name, line, tracker, *, received_ns=None, metrics=None):
     """앵커의 TXTS·LSTN 한 줄을 측위기에 전달하고 LSTN이면 수신 시각, 프레임, RSL과 FSL을 반환한다.
 
     입력
@@ -39,7 +41,12 @@ def process_position_report(name, line, tracker, *, received_ns=None):
         received_ns (int | None) — 호스트 수신 단조 시각 [ns]
     """
     #[1]: 마스터의 Sync 송신 시각
-    match = TXTS_RE.search(line)
+    if isinstance(line, bytes) and line[0] == wire.TX:
+        sync_id, stamp = wire.parse_tx(line)
+        if name == tracker.master:
+            tracker.on_txts(sync_key(sync_id & 255, sync_id), stamp)
+        return None
+    match = TXTS_RE.search(line) if isinstance(line, str) else None
     if match:
         seq = int(match['seq'], 16)
         sync_id = int(match['sync_id'], 16) if match['sync_id'] is not None else None
@@ -48,10 +55,13 @@ def process_position_report(name, line, tracker, *, received_ns=None):
         return None
 
     #[2]: 앵커가 수신한 프레임과 40비트 장치 시각
-    report = parse_listener_report(line)
+    started = time.monotonic_ns() if metrics is not None else None
+    report = wire.parse_rx(line) if isinstance(line, bytes) else parse_listener_report(line)
     if report is None:
         return None
     ts, frame, rsl, _ = report
+    if metrics is not None:
+        metrics.elapsed("parse_us", started, name, frame[I_SEQ])
     observation = dict(name=name, raw=ts, lstn=frame, rsl=rsl)
     if received_ns is not None:
         observation['received_ns'] = received_ns
@@ -77,8 +87,11 @@ def frame_sync_id(frame: bytes | list[int]) -> int | None:
     if len(frame) < 11:
         return None
     mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
-    if mac == SYNC_MAC and len(frame) in (11 + SYNC_ID_BYTES, 19 + SYNC_ID_BYTES):
+    scheduled = 29 <= len(frame) <= 127 and (len(frame)-25) % 4 == 0 and bytes(frame[15:17]) == b'\xa9\x01'
+    if mac == SYNC_MAC and (scheduled or len(frame) in (11 + SYNC_ID_BYTES, 19 + SYNC_ID_BYTES)):
         start, seq = 9, frame[I_SEQ]
+    elif TAG_MAC <= mac < 65535 and wire.blink_header(frame) is not None:
+        start, seq = 21, frame[I_SSEQ]
     elif mac == TAG_MAC and len(frame) in (31 + SYNC_ID_BYTES, 39 + SYNC_ID_BYTES):
         start, seq = len(frame) - 10 - SYNC_ID_BYTES, frame[I_SSEQ]
     else:

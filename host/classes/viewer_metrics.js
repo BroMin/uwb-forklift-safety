@@ -104,6 +104,42 @@ function updateMetricTables(details,tables){
   while(grid.children.length>tables.length)grid.lastElementChild.remove();
 }
 
+function setupSystemStatus(panel){
+  // 그래프 요청 및 계측 설정과 독립적으로 보이는 동안만 1초마다 읽는다.
+  panel.hidden=false;
+  let pending=false, timer;
+  async function poll(){
+    clearTimeout(timer);
+    if(pending || document.hidden || !metricVisible(panel))return;
+    pending=true;
+    try{
+      const response=await fetch('/system',{cache:'no-store',signal:AbortSignal.timeout(3000)});
+      if(!response.ok)throw new Error(response.status);
+      const s=await response.json();
+      const cpu=s.process_cpu_pct===null?'측정 중':metric(s.cpu_pct,'%',1);
+      const temperature=s.cpu_temp_c===null?'미지원':metric(s.cpu_temp_c,' °C',1);
+      const ram=s.ram_total>0 && Number.isFinite(s.ram_used)
+        ?metric(s.ram_used/s.ram_total*100,'%',1)+' · '+(s.ram_used/2**30).toFixed(1)+' / '+(s.ram_total/2**30).toFixed(1)+' GiB'
+        :'—';
+      updateMetricTables(panel,[['시스템 · 1초 간격',['항목','사용량'],[
+        ['CPU 부하',cpu],['CPU 온도',temperature],['RAM',ram],
+        ['프로세스 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
+        ['프로세스 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
+      ],{wide:true},'프로세스 CPU는 코어 1개를 100%로 표시합니다.']]);
+    }catch{
+      metricsMessage(panel,'호스트 상태를 확인할 수 없습니다. 다시 연결하는 중입니다.');
+    }finally{
+      pending=false;
+      if(metricVisible(panel) && !document.hidden)timer=setTimeout(poll,1000);
+    }
+  }
+  panel.closest('aside').addEventListener('columnopen',poll);
+  hostMetrics.addEventListener('toggle',poll);
+  panel.ontoggle=poll;
+  document.addEventListener('visibilitychange',poll);
+  poll();
+}
+
 function metricsMessage(details,message){
   const content=details.querySelector('.metrics-content');
   if(content.firstElementChild?.tagName==='P' && content.textContent===message)return;
@@ -148,7 +184,32 @@ function renderRuntime(details,snapshot,anchors){
   updateMetricTables(details,tables);
 }
 
-//[2]: Pi 수신은 앵커 송신 방향으로 표시
+//[2]: 모듈 시계로 계측한 시간과 누적 건수. 호스트의 J20 통계와 구분한다.
+function renderModules(details,modules){
+  const anchors=Object.keys(modules).filter(name=>name!=='TAG');
+  const tables=[];
+  if(anchors.length){
+    const stages=[['cir_us','CIR 읽기'],['ready_us','수신 재개'],['wait_us','IMU 처리'],
+                  ['queued_us','USB 큐 적재'],['done_us','USB 완료']];
+    for(const [index,stat] of ['평균','P99'].entries()){
+      const rows=stages.map(([key,label])=>[label,...anchors.map(name=>metric(modules[name][key]?.[index],'\u00a0µs'))]);
+      tables.push(['최근 1초 · '+stat,['단계',...anchors],rows,{},
+        index===0?'수신 재개·USB 큐 적재·USB 완료는 수신 인터럽트 처리 시작부터 잰 누적 시간입니다.':undefined]);
+    }
+    const counts=[['records','계측'],['cir_captured','CIR 성공'],['cir_request','CIR 요청'],
+                  ['queue_fail','큐 실패'],['drops','계측 누락']];
+    tables.push(['앵커 누적',['항목',...anchors],
+      counts.map(([key,label])=>[label,...anchors.map(name=>metric(modules[name][key],'건'))])]);
+  }
+  if(modules.TAG){
+    const counts=[['records','계측'],['tx_failed','송신 실패'],['tx_late','시각 경과'],
+                  ['tx_rejected','예약 거절'],['drops','계측 누락']];
+    tables.push(['태그 누적',['항목','TAG'],counts.map(([key,label])=>[label,metric(modules.TAG[key],'건')])]);
+  }
+  updateMetricTables(details,tables);
+}
+
+//[3]: Pi 수신은 앵커 송신 방향으로 표시
 function renderCommunication(details,data){
   const speeds=values=>[1,0,2].map(index=>metric(values?.[index],'KB/s',3));
   const ports=Object.entries(data.ports);

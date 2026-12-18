@@ -19,7 +19,7 @@ from host.classes import realtime_session
 from host.classes.tracker import Tracker
 from host.common import serial as serial_ports
 from host.common.binlog import read_log_header
-from host.common.config import DEFAULT_RUN_CONFIG, load_run_config
+from host.common.config import DEFAULT_RUN_CONFIG, load_run_config, load_startup_config
 from host.common.constants import CNT_M, U, WRAP
 from host.common.positioning import make_xy_solver
 from host.common.protocol import process_position_report, sync_key
@@ -28,12 +28,7 @@ from host.stages.defaults import StatModeCheck, WindowSynchronizer
 
 def run_config(**overrides):
     """overrides에 지정한 값만 바꾼 run.config JSON 시험 입력을 만든다."""
-    data = {"device_group": "PI4",
-            "anchor_positions_m": {"RX1": [0.0, 0.0], "RX2": [0.0, -0.45],
-                                   "RX3": [-0.50, -0.45], "RX4": [-0.50, 0.0]},
-            "master": "RX1", "slaves": ["RX2", "RX3", "RX4"],
-            "ant_delay_m": -0.296, "tag_k_m": -0.643}
-    data.update(overrides)
+    data = DEFAULT_RUN_CONFIG | overrides
     return SimpleNamespace(read_text=lambda **kwargs: json.dumps(data))
 
 
@@ -139,6 +134,63 @@ class J20HostTests(unittest.TestCase):
                     start.assert_called_once()
                     self.assertEqual(start.call_args.args[1].device_group, "PI5")
                     self.assertEqual(json.loads(path.read_text(encoding="utf-8")), edited)
+
+    def test_realtime_upgrades_existing_config_once_and_starts(self):
+        old = dict(device_group="PI5", master="RX3", slaves=["RX4", "RX1", "RX2"],
+                   anchor_positions_m=dict(DEFAULT_RUN_CONFIG["anchor_positions_m"], RX4=[1.5, 0]),
+                   ant_delay_m=-0.35, tag_k_m=-0.7, save_logs=False, custom="보존",
+                   analyze_performance=False, performance_monitor=True,
+                   stages={"positioning": "custom:Positioner"})
+        with (TemporaryDirectory() as directory, patch.object(sys, "argv", ["realtime.py"]),
+              patch.object(realtime, "start_realtime") as start, redirect_stdout(io.StringIO())):
+            path = Path(directory) / "run.config"
+            path.write_text(json.dumps(old), encoding="utf-8-sig")
+            original = path.read_bytes()
+            load_startup_config(path)
+            self.assertEqual(path.read_bytes(), original)
+            with patch.object(realtime, "RUN_CONFIG", path):
+                realtime.main()
+                start.assert_called_once()
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                expected = DEFAULT_RUN_CONFIG | old
+                expected.update(host_performance_monitor=False, uwb_performance_monitor=True,
+                                stages=DEFAULT_RUN_CONFIG["stages"] | old["stages"])
+                self.assertEqual(saved, expected)
+                self.assertEqual(start.call_args.args[1], load_run_config(path))
+                with patch.object(Path, "replace") as replace:
+                    realtime.main()
+                    replace.assert_not_called()
+
+    def test_upgrade_preserves_user_slots_and_prefers_current_monitor_flags(self):
+        old = dict(DEFAULT_RUN_CONFIG, tag_delays_us={"7": 300, "9": 1200}, sync_period_ms=10,
+                   analyze_performance=False, performance_monitor=True)
+        del old["imu_sample_rate_hz"]
+        with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            path = Path(directory) / "run.config"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            config = load_startup_config(path, update_missing=True)
+            self.assertTrue(config.host_performance_monitor)
+            self.assertFalse(config.uwb_performance_monitor)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), dict(old, imu_sample_rate_hz=400))
+
+    def test_upgrade_leaves_invalid_or_unwritable_config_intact(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "run.config"
+            for text in ('{"device_group":"PI4"}', '{"a":1,"a":1}', '{',
+                         json.dumps(dict(DEFAULT_RUN_CONFIG, stages=None))):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_startup_config(path, update_missing=True)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+            old = DEFAULT_RUN_CONFIG.copy()
+            del old["sync_period_ms"]
+            path.write_text(json.dumps(old), encoding="utf-8")
+            with patch.object(Path, "replace", side_effect=PermissionError), redirect_stderr(io.StringIO()) as error:
+                config = load_startup_config(path, update_missing=True)
+            self.assertEqual(config.sync_period_ms, 20)
+            self.assertIn("저장 실패", error.getvalue())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), old)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
 
     def test_run_config_rejects_invalid_settings(self):
         for data in ('{"device_group":" "}', '{"save_logs":true,"save_logs":false,"device_group":"PI4"}'):
@@ -365,7 +417,7 @@ class J20HostTests(unittest.TestCase):
         tracker.on_lstn.assert_called_once()
         self.assertEqual(tracker.on_lstn.call_args.kwargs["raw"], 0x1235)
         port.close.assert_called_once()
-        self.assertEqual([call.args[0] for call in port.write.call_args_list], [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+        self.assertEqual([call.args[0] for call in port.write.call_args_list], [b"PERF 0\r", b"CIR 0\r"])
 
     def test_realtime_records_four_fragmented_j20_reports_for_analysis_by_default(self):
         reports = {"COM1": b"TXTS: 1A 0x0000001234\r\n"}

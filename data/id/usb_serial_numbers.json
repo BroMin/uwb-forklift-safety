@@ -13,6 +13,7 @@
                     "MODE": "LISTENER"},
             "TAG": {"J9":  "760145556",
                     "J20": "C3C960C24C28",
+                    "MAC": 2,
                     "MODE": "SIMPLETX"}
            },
 
@@ -30,6 +31,7 @@
                     "MODE": "LISTENER"},
             "TAG": {"J9":  "760145556",
                     "J20": "-",
+                    "MAC": 2,
                     "MODE": "SIMPLETX"}
            }
 }

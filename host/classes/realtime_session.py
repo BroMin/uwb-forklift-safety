@@ -1,8 +1,8 @@
 """앵커 수신 스레드, 측위 기록, 실시간 웹 뷰어를 한 실행 동안 관리한다."""
 
 from collections import deque
-from contextlib import ExitStack, nullcontext
-from dataclasses import replace
+from contextlib import ExitStack
+from dataclasses import asdict, replace
 import sys
 import threading
 import time
@@ -12,27 +12,34 @@ import numpy as np
 from .communication import CommunicationMonitor, PortMonitor
 from .device_control import DeviceControl
 from .logger import Logger
+from .performance_monitor import MonitorCommand, PerformanceMonitor
 from .tracker import Tracker
 from .web_viewer import WebViewer, normalize_view
 from ..common.config import RunConfig
+from ..common import telemetry as wire
 from ..common.constants import I_MAC, LOG_DIR, PI_GROUPS
 from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
 from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
-from ..common.sensors import TAG_MAC, SensorLog, cir_output, parse_tag_period, serial_report_lines
+from ..common.sensors import TAG_MAC, SensorLog, parse_tag_period, serial_report_lines
 from ..common.serial import find_uwb_ports, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
 
 
-def handle_anchor_report(name: str, line: str, tracker: Tracker,
+CIR_MISSING_S = 2.0
+BLINK_GAP_S = 1.5
+CIR_RETRY_S = 5.0
+
+
+def handle_anchor_report(name: str, line: str | bytes, tracker: Tracker,
                          sensors: SensorLog, logger: Logger | None = None, *, received_ns=None,
-                         monitor: PortMonitor | None = None, controls: DeviceControl | None = None):
-    """앵커 보고 한 줄을 저장하고 CIR·동기 보정·측위·가속도 처리로 연결한다.
+                         monitor: PortMonitor | None = None, controls: DeviceControl | None = None, metrics=None):
+    """보고를 저장하고 CIR 수신 감시에 사용할 'blink', 'cir' 또는 None을 반환한다.
 
     입력
         name (str)            — 보고를 보낸 앵커 이름
-        line (str)            — 줄바꿈을 제거한 J20 수신 보고
+        line (str | bytes)    — 줄바꿈을 제거한 J20 수신 보고 또는 검증된 UW1 패킷
         tracker (Tracker)     — 앵커들이 공유하는 측위기
         sensors (SensorLog)   — CIR과 가속도 처리 및 웹 표시
         logger (Logger | None) — 원시 보고 기록기
@@ -44,17 +51,23 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
         return
     with sensors.lock:
         #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
-        is_cir = line.startswith(('CIR: ', 'CIR2: '))
+        if isinstance(line, bytes) and line[0] in (wire.CIR, wire.ACCEL):
+            if sensors.record_binary(name, line):
+                if monitor is not None:
+                    monitor.cir_report()
+                return 'cir'
+            return
+        is_cir = isinstance(line, str) and line.startswith(('CIR: ', 'CIR2: '))
         if is_cir:
             if line == 'CIR: 1':
                 print(f'[{name}] CIR 수집 켜짐')
             elif sensors.record_cir(name, line):
                 if monitor is not None:
                     monitor.cir_report()
-                return
+                return 'cir'
 
         #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
-        if line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
+        if isinstance(line, str) and line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
             return
 
         #[3]: 원시 보고와 측위 입력의 순서를 맞춰 기록
@@ -64,24 +77,35 @@ def handle_anchor_report(name: str, line: str, tracker: Tracker,
             return
 
         #[4]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
-        received = process_position_report(name, line, tracker, received_ns=received_ns)
+        received = process_position_report(name, line, tracker, received_ns=received_ns, metrics=metrics)
         if received is None:
             return
         ts, frame, rsl, fsl = received
-        if (frame[I_MAC] | (frame[I_MAC + 1] << 8)) != TAG_MAC:
+        mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
+        if not TAG_MAC <= mac < 65535:
             return
+        batch = wire.blink_header(frame)
+        if mac != TAG_MAC and not batch:
+            return
+        if metrics is not None:
+            metrics.blink(name, frame[2], mac)
         primary = name == tracker.master
-        if primary and controls is not None and (period := parse_tag_period(frame)) is not None:
+        if primary and controls is not None and batch:
+            controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
+        elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
             controls.observe_tag_period(*period)
-        sensors.record_signal(name, frame[2], rsl, fsl)
-        has_imu = sensors.record_accel(name, ts, frame, primary=primary)
+        sensors.record_signal(name, frame[2], rsl, fsl, mac)
+        has_imu = sensors.record_accel(name, ts, frame, primary=primary, header=batch)
         if monitor is not None:
             monitor.blink_report(has_imu)
+        if (frame[:2] == [0x41, 0x88] and frame[3:7] == [0x26, 0, 0xff, 0xff]
+                and (len(frame) in (23, 31, 37, 39, 45) or batch)):
+            return 'blink'
 
 
 def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
            sensors: SensorLog, logger: Logger | None = None, performance=None, monitor: PortMonitor | None = None,
-           controls: DeviceControl | None = None):
+           controls: DeviceControl | None = None, metrics=None):
     """J20 앵커 한 대의 보고를 측위기와 센서 처리기에 전달한다.
 
     입력
@@ -105,54 +129,58 @@ def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
 
     #[2]: CIR을 켜고 앵커 보고 수신
     try:
-        board = controls.connect(name, lambda command: request_status(connection, command, monitor=monitor)) if controls else nullcontext()
-        with cir_output(connection, monitor=monitor), board as channel:
-            if channel is not None:
-                channel.send(b'CIRWIN\r')
-            status = None
-            if logger is not None:
-                status = collect_device_status(connection, name, logger, monitor=monitor,
-                                               send=channel.send if channel else None)
+        def send(command):
+            return request_status(connection, command, monitor=monitor)
+
+        controls = controls or DeviceControl()
+        with (controls.connect(name, send, starting=True) as channel,
+              MonitorCommand(name, channel.send, metrics, retries=2) as ack, ExitStack() as cleanup):
+            cleanup.callback(channel.send, b'CIR 0\r')
+            setup = PortSetup(controls, channel, ack, logger, metrics)
             first_report = first_measurement = True
             timing = f'report.{name}'
             sampled = 0
-            for line in serial_report_lines(connection, stop, monitor=monitor):
-                if channel is not None:
-                    channel.observe(line)
+            for line in serial_report_lines(connection, stop, monitor=monitor, metrics=metrics, role=name,
+                                            ack=ack, poll=setup.poll):
+                if isinstance(line, str):
+                    setup.observe(line)
                 if performance is None:
-                    handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor, controls=controls)
+                    event = handle_anchor_report(name, line, tr, sensors, logger, monitor=monitor,
+                                                 controls=controls, metrics=metrics)
                 else:
                     started = time.monotonic_ns()
                     if line and first_report:
                         performance.checkpoint(f'first_report.{name}', started)
                         performance.checkpoint('first_report', started)
                         first_report = False
-                    if first_measurement and ('"LSTN":' in line or
+                    if first_measurement and (isinstance(line, bytes) or '"LSTN":' in line or
                                               (line.startswith(('CIR: ', 'CIR2: ')) and len(line) > 6)):
                         performance.checkpoint(f'first_measurement.{name}', started)
                         performance.checkpoint('first_measurement', started)
                         first_measurement = False
-                    handle_anchor_report(name, line, tr, sensors, logger, received_ns=started,
-                                         monitor=monitor, controls=controls)
+                    event = handle_anchor_report(name, line, tr, sensors, logger, received_ns=started,
+                                                 monitor=monitor, controls=controls, metrics=metrics)
                     sampled = (sampled + 1) % 16
                     if sampled == 1:
                         performance.observe(timing, started, time.monotonic_ns())
-                if status is not None:
-                    status(line)
+                if event:
+                    setup.activity(event)
     except (OSError, ValueError) as error:
         print(f'[{name}] 수신 오류: {error}', file=sys.stderr)
     finally:
         connection.close()
 
 
-def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl):
+def tag_reader(serial, port: str, stop: threading.Event, controls: DeviceControl, metrics=None):
     """등록한 태그의 J20에서 설정 응답을 읽는다. 태그 앱은 실행 중인 상태를 사용한다."""
     try:
         with open_serial_port(serial, port, timeout=0.2, write_timeout=1) as connection:
-            with controls.connect('TAG', lambda command: request_status(connection, command)) as channel:
-                channel.send(b'TAGCFG\r')
-                for line in serial_report_lines(connection, stop):
-                    channel.observe(line)
+            with (controls.connect('TAG', lambda cmd: request_status(connection, cmd), starting=True) as channel,
+                  MonitorCommand('TAG', channel.send, metrics, retries=2) as ack):
+                setup = PortSetup(controls, channel, ack, None, metrics)
+                for line in serial_report_lines(connection, stop, metrics=metrics, role='TAG', ack=ack, poll=setup.poll):
+                    if isinstance(line, str):
+                        setup.observe(line)
     except (serial.SerialException, OSError, ValueError) as error:
         print(f'[TAG] J20 제어 연결 실패 ({port}): {error}', file=sys.stderr)
 
@@ -168,32 +196,105 @@ def request_status(connection, command: bytes, *, monitor: PortMonitor | None = 
         return False
 
 
-def collect_device_status(connection, name: str, logger: Logger, *, monitor: PortMonitor | None = None, send=None):
-    """name 앵커의 버전을 한 번 읽고 LISTENER 수신 카운터를 5초 간격으로 읽는다."""
-    if send is None:
-        def send(command):
-            return request_status(connection, command, monitor=monitor)
+class PortSetup:
+    """한 포트의 수신 루프에서 명령 응답을 확인하며 센서 보고를 계속 처리한다."""
 
-    response = DeviceStatus()
-    deadline = time.monotonic() + 2 if send(b'STAT\r') else 0
-    next_counters = float('inf')
+    def __init__(self, controls, channel, ack, logger, metrics):
+        self.channel = channel
+        self.ack = ack
+        self.logger = logger
+        self.metrics = metrics
+        self.commands = deque(controls.startup_commands(channel.role))
+        if logger is not None or metrics is not None:
+            self.commands.append((b'STAT\r', 'Info', None))
+        self.status = DeviceStatus()
+        self.next_counters = float('inf')
+        self.attempts = 0
+        self.deadline = 0
+        self.missing_since = None
+        self.last_blink = None
+        self.next_recovery = 0
+        self.recovering = False
 
-    def observe(line: str):
-        """측위 입력을 막지 않고 보고 한 줄에서 장치 응답을 확인한다."""
-        nonlocal response, deadline, next_counters
+    def activity(self, event):
+        """앵커별로 유효한 CIR 없이 Blink가 연속 수신되는 시간을 잰다."""
+        if not self.channel.cir_requested:
+            self.missing_since = self.last_blink = None
+            self.recovering = False
+            return
+        if event == 'cir':
+            self.missing_since = None
+            # 응답을 놓쳐도 실제 파형이 도착하면 화면의 꺼짐 표시를 해제한다.
+            if self.channel.state.get('cir') is not True and not self.channel.command_lock.locked():
+                self.channel.observe_state({'cir': True})
+            if self.recovering:
+                print(f'[{self.channel.role}] CIR 수신 복구 확인')
+                self.recovering = False
+            return
         now = time.monotonic()
-        if line and now < deadline and (info := response.feed(line)) is not None:
-            logger.record_device_info(name, info)
-            deadline = 0
-            if info.get('Info', {}).get('Current App') == 'LISTENER':
-                next_counters = now
-        if now >= next_counters:
-            next_counters = now + 5
-            if send(b'LSTAT\r'):
-                response = DeviceStatus()
-                deadline = now + 2
+        if self.missing_since is None or now - self.last_blink > BLINK_GAP_S:
+            self.missing_since = now
+        self.last_blink = now
 
-    return observe
+    def recover_cir(self, now):
+        """같은 USB 청크의 CIR까지 처리한 뒤에도 누락이 이어지면 해당 앵커만 다시 켠다."""
+        if (self.missing_since is None or now < self.next_recovery
+                or self.last_blink - self.missing_since < CIR_MISSING_S or now - self.last_blink > BLINK_GAP_S):
+            return
+        sent = self.channel.retry_cir()
+        if sent is None:
+            return
+        self.recovering = True
+        self.next_recovery = now + CIR_RETRY_S
+        self.next_counters = max(self.next_counters, now + 0.5)
+        result = '재요청' if sent else '재요청 전송 실패'
+        print(f'[{self.channel.role}] Blink 수신 중 CIR 누락 · CIR 1 {result}', file=sys.stderr)
+
+    def poll(self):
+        """USB 청크를 읽기 전, 응답을 확인했거나 제한 시간이 지났을 때만 다음 명령을 보낸다."""
+        if self.ack.pending:
+            return
+        now = time.monotonic()
+        if self.attempts and now < self.deadline:
+            return
+        if self.attempts == 3:
+            command, _, _ = self.commands.popleft()
+            print(f'[{self.channel.role}] {command.decode().strip()} 응답 미확인 (3회 시도)', file=sys.stderr)
+            self.attempts = 0
+        if not self.commands:
+            self.channel.starting = False
+            self.recover_cir(now)
+            if now < self.next_counters or self.channel.command_lock.locked():
+                return
+            self.commands.append((b'LSTAT\r', 'RX Events', None))
+        command, key, _ = self.commands[0]
+        if key == 'RX Events':
+            self.next_counters = now + 5
+        self.attempts += 1
+        self.deadline = now + (2 if key in ('Info', 'RX Events') else 0.5)
+        if not self.channel.send(command):
+            self.deadline = 0
+
+    def observe(self, line):
+        """현재 명령에 해당하는 새 응답만 인정한다. 이전 단계의 에코와 통계는 건너뛴다."""
+        state = self.channel.observe(line)
+        if not self.attempts:
+            return
+        _, key, expected = self.commands[0]
+        if key in ('Info', 'RX Events'):
+            info = self.status.feed(line)
+            if not info or key not in info:
+                return
+            if self.logger is not None:
+                self.logger.record_device_info(self.channel.role, info)
+            if self.metrics is not None:
+                self.metrics.device_info(self.channel.role, info)
+            if info.get('Info', {}).get('Current App') == 'LISTENER':
+                self.next_counters = 0
+        elif not state or key not in state or (expected is not None and state[key] != expected):
+            return
+        self.commands.popleft()
+        self.attempts = 0
 
 
 def discover_anchors(list_ports, group: str, roles: tuple[str, ...]) -> Devices:
@@ -220,22 +321,27 @@ class RealtimeSession:
         self.group   = config.device_group if args.mode is None else PI_GROUPS[args.mode]
         self.quiet   = args.quiet
         self.performance = performance
+        self.metrics = None
         self.communication = None
         self.postprocessor = postprocessor
         self.view = None
+        self.tag_views = {}
         self.postprocessing_error = False
         self.comparison_estimator = comparison_estimator
         self.recording = recording if recording is not None else BinaryRecording()
         self.modes = modes or {}
-        self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs else {}
+        self.save_metrics = config.uwb_performance_monitor and config.save_performance_logs
+        self.device_settings = read_device_metadata(args.device_metadata) if config.save_logs or self.save_metrics else {}
         self.logger  = None
-        self.controls = DeviceControl(config.master)
+        self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls)
         self.stop    = threading.Event()
         self.readers = []
         self.tag_thread = None
         self.recent  = deque(maxlen=400)
+        self.recent_tags = {TAG_MAC: self.recent}
+        self.terminal_fixes = {}
 
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
@@ -268,27 +374,32 @@ class RealtimeSession:
         print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
 
     def publish_fixes(self, show: bool):
-        """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 터미널에도 출력한다."""
+        """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 다음 터미널 출력에 쓸 좌표를 갱신한다."""
         tr = self.tracker
-        for fix, comparison_ranges in tr.drain(with_comparison=True):
+        results = tr.drain_tagged() if isinstance(tr, Tracker) else (
+            (TAG_MAC, fix, ranges) for fix, ranges in tr.drain(with_comparison=True))
+        for mac, fix, comparison_ranges in results:
+            tag = {} if mac == TAG_MAC else dict(tag_mac=mac)
+            self.view = self.tag_views.get(mac)
             wall, seq, x, y, d1, dts, rsls = fix
             comparison = self.estimate_comparison(comparison_ranges)
             if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
-                self.process_position(wall, seq, x, y, d1)
+                self.process_position(wall, seq, x, y, d1, **tag)
+                self.tag_views[mac] = self.view
             if self.logger is not None:
-                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison)
-            self.viewer.publish_fix(wall, x, y, d1, rsls, comparison=comparison, view=self.view)
-            self.recent.append((x, y))
+                self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, comparison=comparison, **tag)
+            self.viewer.publish_fix(wall, x, y, d1, rsls, comparison=comparison, view=self.view, **tag)
+            if mac not in self.recent_tags:
+                self.recent_tags[mac] = deque(maxlen=400)
+            self.recent_tags[mac].append((x, y))
             if show:
-                mx, my = self.config.anchor_positions_m[tr.master]
-                dx, dy = x - mx, y - my
-                print(f'\r({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
-                      f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
-                      f'rsl {min(rsls):6.1f}dBm', end='')
+                self.terminal_fixes[mac] = x, y, d1, rsls
 
-    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float) -> None:
+    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float, *, tag_mac=TAG_MAC) -> None:
         """완성된 좌표로 생성한 표시 상태가 바뀌면 실시간 뷰어와 로그에 전달한다."""
         position = dict(wall_s=wall, blink_seq=seq, x=float(x), y=float(y), master_distance_m=float(d1))
+        if tag_mac != TAG_MAC:
+            position['tag_mac'] = tag_mac
         started = time.monotonic_ns() if self.performance is not None else None
         try:
             view = normalize_view(self.postprocessor.process(position, self.config))
@@ -303,7 +414,10 @@ class RealtimeSession:
         if view != self.view:
             self.view = view
             if self.logger is not None:
-                self.logger.record_view(wall, view)
+                if tag_mac == TAG_MAC:
+                    self.logger.record_view(wall, view)
+                else:
+                    self.logger.record_view(wall, view, tag_mac=tag_mac)
 
     def estimate_comparison(self, ranges: np.ndarray | None) -> tuple[float, float, float] | None:
         """직전 Sync로 구한 ranges [m]에서 비교용 x, y, 마스터 거리 [m]를 계산한다."""
@@ -322,30 +436,61 @@ class RealtimeSession:
         return None
 
     def print_status(self, elapsed: float):
-        """측위 시작 후 elapsed초 동안의 수신 통계, 시계 모델, CIR 건수와 태그 가속도를 출력한다."""
-        #[1]: 좌표 산출과 앵커별 동기 상태
+        """실행 시간 elapsed [s]와 직전 1초의 태그별 최신 좌표, 수신·시스템 상태를 함께 출력한다."""
         tr = self.tracker
         stats = tr.stat
+        lines = [f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
+                 f'태그 {stats["tag"]:,}  좌표 {stats["fix"]:,}  ({stats["fix"] / max(elapsed, 1):.0f}/s)']
+
+        #[1]: 새 좌표만 표시하고 이전 초의 좌표는 반복하지 않는다.
+        for mac, (x, y, d1, rsls) in sorted(self.terminal_fixes.items()):
+            mx, my = self.config.anchor_positions_m[tr.master]
+            dx, dy = x - mx, y - my
+            lines.append(f'TAG {mac} ({x:+7.3f}, {y:+7.3f}) m   TWR {d1:5.2f} m   '
+                         f'해 {np.hypot(dx, dy):5.2f} m   방위 {np.degrees(np.arctan2(dy, dx)):+7.1f}°   '
+                         f'rsl {min(rsls):6.1f}dBm')
+        self.terminal_fixes.clear()
+        if isinstance(tr, Tracker):
+            with tr.lock:
+                for mac, tag in tr.by_mac.items():
+                    if mac != TAG_MAC:
+                        lines.append(f"TAG {mac} Blink 보고 {tag.stat['tag']}  좌표 {tag.stat['fix']}")
         model_sizes = ' '.join(f'{name}:{len(tr.model[name])}' for name in tr.slaves)
-        shifts      = ' '.join(str(tr.shift[name]) for name in tr.slaves)
-        print(f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
-              f'태그 {stats["tag"]:,}  좌표 {stats["fix"]:,}  ({stats["fix"] / max(elapsed, 1):.0f}/s)')
-        print(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
-        print(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
-              f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
+        shifts = ' '.join(str(tr.shift[name]) for name in tr.slaves)
+        lines.append(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
+        lines.append(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
+                     f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
 
         #[2]: CIR 수신 건수와 마지막 태그 가속도
         cir_counts, accel, _ = self.sensors.status()
-        print('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in tr.roles))
+        lines.append('          CIR ' + '  '.join(f'{name}:{cir_counts.get(name, 0):,}' for name in tr.roles))
         if accel is None:
-            print('          태그 가속도 수신 대기')
-            return
-        received, seq, (x_mg, y_mg, z_mg) = accel
-        age = time.monotonic() - received
-        if age < 1.0:
-            print(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+            lines.append('          태그 가속도 수신 대기')
         else:
-            print(f'          마지막 태그 가속도 {age:.1f}초 전')
+            received, seq, (x_mg, y_mg, z_mg) = accel
+            age = time.monotonic() - received
+            if age < 1.0:
+                lines.append(f'          태그 가속도 X {x_mg:+d} Y {y_mg:+d} Z {z_mg:+d} mg (Blink {seq:02X})')
+            else:
+                lines.append(f'          마지막 태그 가속도 {age:.1f}초 전')
+
+        #[3]: 웹과 같은 호스트 측정값을 사용하고 PERF도 한 번에 출력한다.
+        system = self.viewer.system_status.snapshot()
+        cpu = system['cpu_pct']
+        temp = system['cpu_temp_c']
+        total = system['ram_total']
+        load = f'{cpu:.1f}%' if cpu is not None else '—'
+        heat = f'{temp:.1f}°C' if temp is not None else '미지원'
+        ram = f'{system["ram_used"] / total * 100:.1f}%' if total else '—'
+        lines.append(f'          시스템 CPU {load}  RAM {ram}  온도 {heat}')
+        if self.metrics is not None:
+            for name in ('cpu_pct', 'cpu_temp_c', 'ram_used', 'ram_total'):
+                if system[name] is not None:
+                    self.metrics.value('system_' + name, system[name])
+            summary = self.metrics.tick(emit=False)
+            if summary:
+                lines.append(summary)
+        print('\n'.join(lines), flush=True)
 
     def receive(self, serial, ports: dict, tag_port: str | None = None):
         """serial (pyserial)로 ports의 앵커별 수신을 시작하고 좌표와 상태를 주기적으로 갱신한다."""
@@ -355,45 +500,50 @@ class RealtimeSession:
             thread = threading.Thread(
                 target=reader, args=(serial, port, name, self.tracker, self.stop, self.sensors, self.logger,
                                      self.performance, self.communication.ports[name] if self.communication else None,
-                                     self.controls),
+                                     self.controls, self.metrics),
                 daemon=True,
             )
             thread.start()
             self.readers.append(thread)
         if tag_port is not None:
-            self.tag_thread = threading.Thread(target=tag_reader, args=(serial, tag_port, self.stop, self.controls),
+            self.tag_thread = threading.Thread(target=tag_reader, args=(serial, tag_port, self.stop, self.controls, self.metrics),
                                                daemon=True)
             self.tag_thread.start()
 
-        #[2]: 10 ms마다 좌표와 웹 지표를 갱신하고, 0.3초마다 파일과 터미널 상태를 갱신
-        started = last_refresh = time.monotonic()
+        #[2]: 좌표와 웹 갱신, 기록 파일 비우기, 터미널 출력을 독립적으로 실행
+        started = last_flush = last_print = time.monotonic()
         while True:
             time.sleep(0.01)
             self.publish_fixes(show=not self.quiet)
             if not any(thread.is_alive() for thread in self.readers):
                 raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
             now = time.monotonic()
-            if now - last_refresh < 0.3:
+            if now - last_flush >= 0.3:
+                self.save_counters()
+                if self.logger is not None:
+                    self.logger.flush()
+                last_flush = now
+            else:
                 self.publish_performance()
-                continue
-            self.save_counters()
-            if self.logger is not None:
-                self.logger.flush()
-            self.print_status(now - started)
-            last_refresh = now
+            if now - last_print >= 1:
+                self.print_status(now - started)
+                last_print = now
 
     def publish_performance(self, *, measure: bool = False) -> dict | None:
         """웹에 새 성능·통신 집계를 전달한다. measure가 참이면 집계 시간 [ns]도 잰다."""
-        if self.performance is None:
+        modules = self.metrics.module_summary if self.metrics is not None else None
+        if self.performance is None and not modules:
             return None
         started = time.monotonic_ns()
-        snapshot = dict(self.performance.snapshot())
+        snapshot = dict(self.performance.snapshot()) if self.performance is not None else {}
+        if modules:
+            snapshot['modules'] = modules
         if self.communication is not None:
             snapshot['communication'] = self.communication.snapshot(now_ns=started)
             with self.tracker.lock:
                 snapshot['communication']['queues'] = {'blinks': len(self.tracker.ready),
                                                          'fixes': len(self.tracker.fixes)}
-        if measure:
+        if measure and self.performance is not None:
             self.performance.observe('performance.snapshot', started, time.monotonic_ns())
         self.viewer.publish_performance(snapshot)
         return snapshot
@@ -408,6 +558,9 @@ class RealtimeSession:
             tracker = dict(self.tracker.stat)
         cir, _, _ = self.sensors.status()
         counters = {'tracker': tracker, 'cir': cir}
+        if isinstance(self.tracker, Tracker):
+            with self.tracker.lock:
+                counters['tags'] = {mac: dict(tr.stat) for mac, tr in self.tracker.by_mac.items()}
         if snapshot is not None:
             counters['performance'] = snapshot
         self.logger.record_counters(counters)
@@ -439,9 +592,11 @@ class RealtimeSession:
             print(f'저장: {self.logger.path}')
         if self.performance is not None:
             self.print_performance()
-        if self.recent:
-            (mx, my), spread, _ = position_spread(self.recent)
-            print(f'최근 {len(self.recent)}개  중앙값 ({mx:+.3f}, {my:+.3f}) m   산포 {spread * 100:.1f} cm')
+        for mac, recent in self.recent_tags.items():
+            if not recent:
+                continue
+            (mx, my), spread, _ = position_spread(recent)
+            print(f'TAG {mac} 최근 {len(recent)}개  중앙값 ({mx:+.3f}, {my:+.3f}) m   산포 {spread * 100:.1f} cm')
 
     def run(self, devices: Devices | None = None):
         """시리얼 장치와 웹 서버를 열고, 종료나 연결 해제 시 수신 스레드와 기록 파일을 정리한다."""
@@ -459,8 +614,18 @@ class RealtimeSession:
             except OSError as error:
                 raise RuntimeError(f'웹 서버 시작 실패 (포트 {self.viewer.port}): {error}') from error
             resources.callback(self.viewer.close)
-            if self.config.save_logs:
+            if self.config.save_logs or self.save_metrics:
                 metadata = self.recording_metadata(ports, registered, tag_port)
+            if self.config.uwb_performance_monitor:
+                if self.save_metrics:
+                    config = replace(self.config, device_group=self.group, tag_k_m=self.tracker.tag_k,
+                                     ant_delay_m=self.tracker.delta)
+                    self.metrics = PerformanceMonitor(LOG_DIR.parent / 'performance', asdict(config), metadata)
+                else:
+                    self.metrics = PerformanceMonitor()
+                self.tracker.metrics = self.metrics
+                resources.callback(self.metrics.close)
+            if self.config.save_logs:
                 started = time.monotonic_ns() if self.performance is not None else None
                 self.logger = self.recording.open(
                     LOG_DIR, replace(self.config, device_group=self.group,
@@ -470,12 +635,21 @@ class RealtimeSession:
                 )
                 if self.performance is not None:
                     self.performance.observe('logging.open', started, time.monotonic_ns())
+                if self.metrics is not None and isinstance(self.logger, Logger):
+                    self.logger.metrics = self.metrics
                 self.sensors = self.logger
                 self.viewer.filename = self.logger.path.name
             else:
                 self.sensors = SensorLog(on_sensor=self.viewer.publish_sensor)
+            if isinstance(self.sensors, SensorLog):
+                self.sensors.on_anchor_batch = self.viewer.publish_anchor_batch
+                self.sensors.on_tag_batch = self.viewer.publish_tag_batch
+                self.sensors.on_binary_cir = self.viewer.publish_binary_cir
             resources.callback(self.sensors.close)
+            self.viewer.system_status.snapshot()
             self.print_start(registered.get('TAG'), tag_port)
+            if self.metrics is not None and tag_port is None:
+                print('계측 대상은 연결된 앵커입니다. 태그 내부 계측에는 태그 J20 연결이 필요합니다.')
 
             #[2]: 중단 또는 연결 해제 시 마지막 좌표까지 저장
             try:

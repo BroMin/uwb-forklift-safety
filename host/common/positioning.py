@@ -7,6 +7,7 @@
 """
 
 from bisect import bisect_right
+from math import hypot
 from operator import itemgetter
 
 import numpy as np
@@ -91,6 +92,34 @@ def solve_xy(positions, ranges):
     return np.linalg.lstsq(matrix, rhs, rcond=None)[0]
 
 
+def _refine_four(anchors, measured, point, iterations):
+    """앵커 4개의 거리 잔차 [m]를 2차원으로 보정한다. 불안정한 경우 일반 해법에 맡긴다."""
+    x, y = point.tolist()
+    for _ in range(iterations):
+        # 4×2 야코비 행렬을 만들지 않고 JᵀJ와 Jᵀr의 다섯 항만 누적한다.
+        xx = xy = yy = bx = by = 0.0
+        for (ax, ay), distance in zip(anchors, measured):
+            dx, dy = x - ax, y - ay
+            length = hypot(dx, dy)
+            if length < 1e-8:
+                return None
+            u, v = dx / length, dy / length
+            residual = length - distance
+            xx += u*u
+            xy += u*v
+            yy += v*v
+            bx += u*residual
+            by += v*residual
+
+        # 대각합이 4이므로 행렬식이 0.001 이하면 방향이 거의 평행하다.
+        det = xx*yy - xy*xy
+        if not det > 0.001:
+            return None
+        x -= (yy*bx - xy*by) / det
+        y -= (xx*by - xy*bx) / det
+    return np.array((x, y))
+
+
 def make_xy_solver(positions, *, check_rank: bool = True):
     """positions (앵커 좌표 배열 [m])로 반복 측위에 쓸 함수를 만든다.
 
@@ -103,10 +132,17 @@ def make_xy_solver(positions, *, check_rank: bool = True):
         raise ValueError('앵커 배치로 2차원 좌표를 계산할 수 없습니다.')
     projection = np.linalg.inv(matrix.T @ matrix) @ matrix.T
 
+    anchors = positions.tolist()
+
     def estimate_xy(ranges, iterations: int = 6):
         """ranges (앵커별 거리 배열 [m])로 초기 좌표를 구하고 iterations회 반복 보정한다."""
-        #[1-1]: 선형 초기 좌표에서 앵커별 거리 잔차를 반복 보정
         point = projection @ _range_rhs(position_sq_diff, ranges)
+        if len(anchors) == 4 and ranges.shape == (4,) and ranges.dtype == np.float64:
+            result = _refine_four(anchors, ranges.tolist(), point, iterations)
+            if result is not None:
+                return result
+
+        #[1-1]: 다른 앵커 수와 수치적으로 불안정한 입력은 초기점부터 일반 최소제곱으로 보정
         for _ in range(iterations):
             offsets = point - positions
             distances = np.linalg.norm(offsets, axis=1)

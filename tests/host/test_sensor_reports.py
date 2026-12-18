@@ -68,13 +68,15 @@ class SimulatedSerial:
 
 
 class SensorReportTests(unittest.TestCase):
-    def test_imu_history_keeps_recent_slow_samples_without_future_data(self):
+    def test_imu_history_uses_only_last_ten_seconds_without_future_data(self):
         slow = [{'wall_s': time} for time in range(0, 51, 10)]
         history = imu_window(slow, 45)
-        self.assertEqual([sample['wall_s'] for sample in history['samples']], [10, 20, 30, 40])
+        self.assertEqual([sample['wall_s'] for sample in history['samples']], [40])
         self.assertEqual(history['latest']['wall_s'], 40)
         dense = [{'wall_s': time} for time in range(51)]
-        self.assertEqual(imu_window(dense, 45)['samples'], dense[40:46])
+        self.assertEqual(imu_window(dense, 45)['samples'], dense[35:46])
+        for wall, since in ((45, 41), (45, 45), (20, 14), (55, 51), (60, None)):
+            self.assertEqual(imu_window(deque(dense), wall, since), imu_window(dense, wall, since))
 
     def test_legacy_blink_and_non_tag_frame_do_not_report_acceleration(self):
         frame = tag_frame()
@@ -180,6 +182,78 @@ class SensorReportTests(unittest.TestCase):
                 power = state['signal']['RX1']
                 self.assertEqual((power['rsl_dbm'], power['fsl_dbm']), (-73.5, -81.25))
 
+    def test_wait_for_arrival_then_read_whole_chunks_and_keep_partial_lines(self):
+        class BurstPort(SimulatedSerial):
+            ready = False
+
+            @property
+            def in_waiting(self):
+                return super().in_waiting if self.ready else 0
+
+            def read(self, count):
+                self.ready = False
+                if len(self.chunks) == 1:
+                    self.stop.set()
+                return super().read(count)
+
+        stop = Event()
+        chunks = [b'CIR: 1\r\nSY', b'NCM: 1\r\n']
+        port = BurstPort(stop, chunks)
+        monitor = PortMonitor()
+        timeout = True
+
+        def wait():
+            nonlocal timeout
+            port.ready = not timeout
+            timeout = False
+            return port.ready
+
+        with patch('host.common.sensors.packet_waiter', return_value=wait), \
+             patch.object(port, 'read', wraps=port.read) as read:
+            self.assertEqual(list(serial_report_lines(port, stop, monitor=monitor)), ['CIR: 1', 'SYNCM: 1'])
+        self.assertEqual([call.args[0] for call in read.call_args_list], list(map(len, chunks)))
+        self.assertEqual(monitor.sample()[0][0], sum(map(len, chunks)))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 시리얼 이벤트 전용')
+    def test_windows_wait_cancels_timeout_and_reaps_pending_operation(self):
+        from host.common.serial import packet_waiter
+        from serial import win32
+
+        class Port:
+            __module__ = 'serial.serialwin32'
+            timeout = .2
+            _port_handle = 40
+            _overlapped_read = SimpleNamespace(hEvent=41)
+
+        with patch.multiple(win32, SetCommMask=Mock(return_value=True), ResetEvent=Mock(return_value=True),
+                            WaitCommEvent=Mock(side_effect=[False, True]),
+                            GetLastError=Mock(side_effect=[win32.ERROR_IO_PENDING, win32.ERROR_OPERATION_ABORTED]),
+                            WaitForSingleObject=Mock(return_value=258), CancelIoEx=Mock(return_value=True),
+                            GetOverlappedResult=Mock(return_value=False)):
+            wait = packet_waiter(Port())
+            self.assertFalse(wait())
+            self.assertTrue(wait())
+            win32.WaitForSingleObject.assert_called_once_with(41, 200)
+            win32.CancelIoEx.assert_called_once()
+            win32.GetOverlappedResult.assert_called_once()
+            win32.SetCommMask.return_value = False
+            self.assertIsNone(packet_waiter(Port()))
+
+    def test_posix_wait_returns_on_timeout_and_data(self):
+        from host.common.serial import packet_waiter
+
+        class Port:
+            __module__ = 'serial.serialposix'
+            timeout = .2
+
+        port = Port()
+        wait = packet_waiter(port)
+        with patch('select.select', side_effect=[([], [], []), ([port], [], [])]) as poll:
+            self.assertFalse(wait())
+            self.assertTrue(wait())
+            poll.assert_called_with([port], [], [], .2)
+        self.assertIsNone(packet_waiter(SimulatedSerial(Event(), [])))
+
     def test_chunk_reader_recovers_from_oversize_report(self):
         stop = Event()
         line = (cir_line(1016) + "\r\n").encode()
@@ -200,7 +274,7 @@ class SensorReportTests(unittest.TestCase):
             realtime_session.reader(SimpleNamespace(SerialException=OSError), "COM2", "RX2",
                                     tracker, stop, sensors, monitor=monitor)
         counts, buffers = monitor.sample()
-        self.assertEqual(counts[:2], (len(payload), len(b"CIR 1\rCIR 0\r")))
+        self.assertEqual(counts[:2], (len(payload), len(b"PERF 0\rCIR 0\r")))
         self.assertEqual(counts[2:], (1, 1, 1))
         self.assertEqual(buffers, (0, len(payload) - 30, 0, 30))
 
@@ -263,18 +337,19 @@ class SensorReportTests(unittest.TestCase):
                     report = 'JS0000{"LSTN":[%s],"TS40":"0x%010X","O":0,"rsl":-75.0,"fsl":-76.0}' % (
                         ",".join(f"{value:02X}" for value in frame), ts,
                     )
-                    expected_reports.extend(((anchor, 'CIR: 1'), (anchor, report)))
+                    expected_reports.extend(((anchor, 'CIR: 1'), (anchor, 'CIRWIN: 32 128'), (anchor, report)))
                     expected_local_axes[anchor] = [200 + 4 * i, -24, 960]
                     axes = " ".join(map(str, expected_local_axes[anchor]))
                     local = f"ANCHORIMU: 7F {ts:010X} {axes}"
-                    stream = f"CIR: 1\r\n{report}\r\n{local}\r\n{cir_line(1016)}\r\n".encode()
+                    stream = f"{report}\r\n{local}\r\n{cir_line(1016)}\r\n".encode()
                     stop = Event()
-                    connection = SimulatedSerial(stop, [stream[start:start + 251] for start in range(0, len(stream), 251)])
+                    responses = [b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n']
+                    connection = SimulatedSerial(stop, responses + [stream[n:n + 251] for n in range(0, len(stream), 251)])
                     with (patch.object(realtime_session, "open_serial_port", return_value=connection),
                           redirect_stdout(io.StringIO())):
                         realtime_session.reader(serial_api, anchor, anchor, tr, stop, log, log)
                     tr.on_lstn.assert_called_once_with(name=anchor, raw=ts, lstn=list(frame), rsl=-75.0)
-                    self.assertEqual(connection.commands, [b"CIR 1\r", b"STAT\r", b"CIR 0\r"])
+                    self.assertEqual(connection.commands, [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"STAT\r", b"CIR 0\r"])
                     self.assertTrue(connection.closed)
                 counts, accel, latest = log.status()
             with log.path.open("rb") as source:
@@ -331,7 +406,10 @@ class SensorReportTests(unittest.TestCase):
         frame = ",".join(f"{byte:02X}" for byte in tag_frame())
         stream = (f'JS0000{{"LSTN":[{frame}],"TS40":"0x0102030405","O":0,"rsl":-75.0,"fsl":-76.0}}\r\n'
                   + cir_line(1016) + "\r\n").encode()
-        port = SimulatedSerial(session.stop, [stream])
+        port = SimulatedSerial(session.stop, [
+            b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n',
+            b'IMURATE: 400\r\n', stream,
+        ])
         modules = {"serial": SimpleNamespace(SerialException=OSError), "serial.tools": SimpleNamespace(list_ports=None)}
         with TemporaryDirectory() as directory:
             destination = Path(directory) / "uwb_logs"
@@ -349,7 +427,9 @@ class SensorReportTests(unittest.TestCase):
         self.assertEqual(comparison["comparison"], [(100.0, 2.0, 3.0, 4.0, -75.0)])
         self.assertEqual(live["cir"][config.master]["blink_seq"], 0x7F)
         self.assertEqual(live["latest_imu"]["xyz_mg"], [-100, 4, 1000])
-        self.assertEqual(port.commands, [b"CIR 1\r", b"CIRWIN\r", b"CIR 0\r"])
+        self.assertEqual(port.commands[:4], [b"PERF 0\r", b"CIR 1\r", b"CIRWIN\r", b"IMURATE 400\r"])
+        self.assertRegex(port.commands[4], rb"^SCHED [1-9]\d{0,4} 20 400 2:2000\r$")
+        self.assertEqual(port.commands[5:], [b"CIR 0\r"])
 
     def test_reader_records_read_only_status_and_radio_counters_with_position_reports(self):
         cfg = parse_run_config(DEFAULT_RUN_CONFIG)
@@ -360,7 +440,8 @@ class SensorReportTests(unittest.TestCase):
         tx = b'TXTS: 1A 0x0000001234\r\n'
         length_prefixed = b'JS%04X' % len(status)
         lines = status.split(b'\r\n', 1)
-        chunks = [length_prefixed + lines[0] + b'\r\n' + tx + lines[1] + b'\r\n',
+        chunks = [b'PERF: 0 PM2\r\n', b'CIR: 1\r\n', b'CIRWIN: 32 128\r\n',
+                  length_prefixed + lines[0] + b'\r\n' + tx + lines[1] + b'\r\n',
                   b'JS%04X' % len(counters) + counters + b'\r\n']
         port = SimulatedSerial(stop, chunks)
         with TemporaryDirectory() as directory:
@@ -372,7 +453,7 @@ class SensorReportTests(unittest.TestCase):
                 read_header(stream)
                 device = [json.loads(entry.payload) for _, entry in read_records(stream, kinds={'device'})
                           if entry.kind == 'device']
-        self.assertEqual(port.commands, [b'CIR 1\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
+        self.assertEqual(port.commands, [b'PERF 0\r', b'CIR 1\r', b'CIRWIN\r', b'STAT\r', b'LSTAT\r', b'CIR 0\r'])
         tr.on_txts.assert_called_once_with(0x1A, 0x1234)
         self.assertEqual(device[0]['Info']['Version'], '1.1.0')
         self.assertEqual(device[1]['RX Events'], {'CRCG': 51, 'CRCB': 7})

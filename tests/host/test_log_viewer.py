@@ -94,9 +94,14 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual(frame['rows'], 500)
             self.assertEqual(len(frame['pts']), 400)
             self.assertEqual(frame['pts'][0][0], 1)
-            self.assertEqual(len(frame['imu']), 160)
-            self.assertEqual(frame['imu'][0]['wall_s'], 3.40)
-            long_trail = LogPlayback(fix, trail=475).snapshot(5)
+            self.assertEqual(len(frame['imu']), 500)
+            self.assertEqual(len(frame['twr']), 500)
+            self.assertEqual(frame['imu'][0]['wall_s'], 0)
+            playback = LogPlayback(fix, trail=475)
+            update = playback.snapshot(4, imu_since=3.95)
+            self.assertEqual(update['imu'], frame['imu'][395:401])
+            self.assertEqual(playback.snapshot(1, imu_since=3.95)['imu'], frame['imu'][:101])
+            long_trail = playback.snapshot(5)
             self.assertEqual(len(long_trail['pts']), 475)
             self.assertEqual(long_trail['pts'][0][0], 0.25)
 
@@ -109,6 +114,8 @@ class PlaybackTests(unittest.TestCase):
             playback = LogPlayback(log.path)
             for seconds, limit, count in ((2100, 1000, 1000), (2100, 2000, 2000), (400, 2000, 401)):
                 state = playback.snapshot(seconds, point_limit=limit, include_comparison=True)
+                for key in ('twr', 'comparison_twr'):
+                    self.assertEqual([item[0] for item in state[key]], list(range(seconds-10, seconds+1)))
                 for key in ('pts', 'comparison'):
                     self.assertEqual(len(state[key]), count)
                     self.assertEqual(state[key][0][0], seconds - count + 1)
@@ -120,10 +127,10 @@ class PlaybackTests(unittest.TestCase):
             fix.write_text('wall,x,y,d1\n0,0,0,1\n20,0,0,1\n', encoding='utf-8')
             matching_sensor_log(fix).write_text(json.dumps(imu(2, 7)), encoding='utf-8')
             playback = LogPlayback(fix)
-            stale = playback.snapshot(8)
+            stale = playback.snapshot(12.01)
             self.assertEqual(stale['imu'], [])
             self.assertEqual(stale['latest_imu']['blink_seq'], 7)
-            self.assertEqual(playback.snapshot(7)['imu'], [stale['latest_imu']])
+            self.assertEqual(playback.snapshot(12)['imu'], [stale['latest_imu']])
             self.assertIsNone(playback.snapshot(1)['latest_imu'])
 
 

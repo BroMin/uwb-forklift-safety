@@ -14,40 +14,50 @@ import os
 from operator import itemgetter
 import sys
 from pathlib import Path
-from statistics import median
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
+from .system_status import SystemStatus
 from ..common.constants import ANCHOR_ROLES
+from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 
 
 SENSOR_ANCHORS = tuple(sorted(ANCHOR_ROLES))
-IMU_WINDOW_S   = 5
-IMU_HISTORY_S  = 40
-IMU_MIN_POINTS = 4
-IMU_MAX_POINTS = 160
+GRAPH_WINDOW_S = 10
 LIMIT_M        = 30.0
 TRAIL_MAX      = 2000
 POSITION_HISTORY = 400
 
 
-def imu_window(samples: list[dict], wall: float) -> dict:
-    """wall [s]까지 최근 5초의 가속도를 읽고, 드물게 수신하면 최대 40초까지 살핀다."""
+def imu_window(samples, wall: float, since=None) -> dict:
+    """기준 시각까지 10초 안의 가속도와 마지막 수신값을 반환한다. since [s]부터 증분 조회할 수 있다."""
     key = itemgetter('wall_s')
     end = bisect_right(samples, wall, key=key)
-    recent = bisect_left(samples, wall - IMU_WINDOW_S, hi=end, key=key)
-    latest = samples[end - 1] if end else None
-    start = recent
-    if end >= 2 and end - recent < IMU_MIN_POINTS:
-        times = [key(sample) for sample in samples[max(0, end - IMU_MIN_POINTS):end]]
-        interval = median(b - a for a, b in zip(times, times[1:]))
-        if interval > IMU_WINDOW_S / IMU_MIN_POINTS and wall - times[-1] <= 1.6 * interval:
-            oldest = bisect_left(samples, wall - IMU_HISTORY_S, hi=end, key=key)
-            start = max(oldest, end - IMU_MIN_POINTS)
-    return dict(samples=samples[max(start, end - IMU_MAX_POINTS):end], latest=latest)
+    cutoff = wall - GRAPH_WINDOW_S
+    if since is not None and since <= wall:
+        cutoff = max(cutoff, since)
+    start = bisect_left(samples, cutoff, hi=end, key=key)
+    if isinstance(samples, list):
+        rows = samples[start:end]
+    elif start > len(samples) - end:
+        # 증분 조회는 deque의 뒤에서 시작해 이미 보낸 수천 개 표본을 건너뛰지 않는다.
+        rows = list(islice(reversed(samples), len(samples) - end, len(samples) - start))
+        rows.reverse()
+    else:
+        rows = list(islice(samples, start, end))
+    return dict(samples=rows, latest=samples[end - 1] if end else None)
+
+
+def twr_window(points, wall: float) -> list:
+    """지도 궤적 개수와 별개로 현재 시각까지 10초간의 유효한 TWR 거리 [s, m]를 반환한다."""
+    key = itemgetter(0)
+    end = bisect_right(points, wall, key=key)
+    start = bisect_left(points, wall - GRAPH_WINDOW_S, hi=end, key=key)
+    rows = points[start:end] if isinstance(points, list) else islice(points, start, end)
+    return [(row[0], row[3]) for row in rows if row[3] is not None]
 
 
 def add_viewer_options(parser):
@@ -124,6 +134,11 @@ def sensor_record(row):
                 or any(type(axis) is not int or not -32768 <= axis <= 32767 for axis in axes)):
             return None
         record['xyz_mg'] = list(axes)
+        if kind == 'imu' and 'sample_seq' in row:
+            record['anchor'] = anchor
+        for field in ('sample_seq', 'sample_us', 'sample_hz', 'dropped'):
+            if field in row:
+                record[field] = row[field]
     else:
         return None
     return kind, anchor, record
@@ -153,7 +168,7 @@ def normalize_view(view: dict | None) -> dict | None:
 
 
 def performance_record(snapshot: dict | None) -> dict | None:
-    """성능 스냅샷의 시작 지연과 단계별 통계 [ms], 통신 집계를 반환한다."""
+    """호스트 지연 [ms], 모듈 계측 [µs]과 통신 집계를 뷰어에 전달한다."""
     if not isinstance(snapshot, dict):
         return None
 
@@ -183,12 +198,54 @@ def performance_record(snapshot: dict | None) -> dict | None:
                         row[f'{key}_ms'] = value / 1e6
                 durations[name] = row
     communication = communication_record(snapshot.get('communication'))
-    if not elapsed_ms and not durations and communication is None:
+    #[3]: 이전 로그에는 모듈 계측이 없다. 시간은 평균과 P99 순서다.
+    modules = {}
+    source = snapshot.get('modules')
+    if isinstance(source, dict):
+        for role in (*SENSOR_ANCHORS, 'TAG'):
+            row = source.get(role)
+            if not isinstance(row, dict) or type(row.get('records')) is not int or not 0 < row['records'] <= sys.maxsize:
+                continue
+            values = {key: row[key] for key in ('records', 'drops', 'queue_fail', 'cir_captured', 'cir_request',
+                                                'tx_failed', 'tx_late', 'tx_rejected')
+                      if type(row.get(key)) is int and 0 <= row[key] <= sys.maxsize}
+            for key in ('ready_us', 'queued_us', 'done_us', 'cir_us', 'wait_us'):
+                pair = row.get(key)
+                if isinstance(pair, list) and len(pair) == 2 and all(type(v) is int and 0 <= v < 0xffffffff for v in pair):
+                    values[key] = pair
+            modules[role] = values
+    if not elapsed_ms and not durations and communication is None and not modules:
         return None
     record = dict(elapsed_ms=elapsed_ms, durations=durations)
+    if modules:
+        record['modules'] = modules
     if communication is not None:
         record['communication'] = communication
     return record
+
+
+class TagHistory:
+    """태그별 위치와 센서 이력. 앵커 자체 IMU는 모든 태그가 공유한다."""
+
+    def __init__(self, trail):
+        self._trail_limit = max(TRAIL_MAX, trail)
+        self._points = deque()
+        self._comparison = deque()
+        self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
+        self._tag_imu = deque()
+        self._cir     = {}
+        self._signal  = {}
+        self._view    = None
+        self._rows    = 0
+        self._bad     = 0
+        self._comparison_rows = 0
+        self._comparison_bad  = 0
+
+    def append_point(self, points, row):
+        """지도용 개수와 TWR용 시간 범위를 모두 벗어난 좌표만 버린다."""
+        points.append(row)
+        while len(points) > self._trail_limit and points[0][0] < row[0] - GRAPH_WINDOW_S:
+            points.popleft()
 
 
 class WebViewer:
@@ -219,31 +276,25 @@ class WebViewer:
         self.recording_id = recording_id
         self.live = playback is None if live is None else live
         self.controls = controls if self.live else None
+        self.system_status = SystemStatus() if self.live else None
         self.config = config
         self._span    = span
         self._trail   = trail
-        self._points  = deque(maxlen=max(TRAIL_MAX, trail))
-        self._comparison = deque(maxlen=self._points.maxlen)
-        self._imu     = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
-        self._anchor_imu = {anchor: deque(maxlen=IMU_MAX_POINTS) for anchor in SENSOR_ANCHORS}
-        self._cir     = {}
-        self._signal  = {}
+        self._tags = {}
+        self._anchor_imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._performance = None
-        self._view    = None
-        self._rows    = 0
-        self._bad     = 0
-        self._comparison_rows = 0
-        self._comparison_bad  = 0
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
+        self._history_id = revision
         self._server  = None
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'IMU_WINDOW_JSON': IMU_WINDOW_S,
+        settings = {'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
-                    'PERFORMANCE_ENABLED_JSON': getattr(config, 'analyze_performance', True)}
+                    'PERFORMANCE_ENABLED_JSON': getattr(config, 'host_performance_monitor', True),
+                    'MODULE_MONITOR_JSON': getattr(config, 'uwb_performance_monitor', False)}
         html = Path(__file__).with_name('viewer.html').read_text(encoding='utf-8')
         controls = Path(__file__).with_name('viewer_controls.js').read_text(encoding='utf-8')
         metrics = Path(__file__).with_name('viewer_metrics.js').read_text(encoding='utf-8')
@@ -251,7 +302,12 @@ class WebViewer:
             html = html.replace(name, json.dumps(value, allow_nan=False).replace('<', '\\u003c'))
         self._html = html.replace('/* VIEWER_CONTROLS */', controls).replace('/* VIEWER_METRICS */', metrics)
 
-    def publish_fix(self, wall, x, y, d1, rsls, *, comparison: tuple[float, float, float] | None = None,
+    def _history(self, mac):
+        if mac not in self._tags:
+            self._tags[mac] = TagHistory(self._trail)
+        return self._tags[mac]
+
+    def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, comparison: tuple[float, float, float] | None = None,
                     view: dict | None = None):
         """새 좌표를 실시간 궤적에 추가한다.
 
@@ -264,26 +320,63 @@ class WebViewer:
             view (dict | None) — 후속 처리 표시 상태
         """
         with self._updates:
+            tag = self._history(tag_mac)
             self._graph_revision += 1
             self._updates.notify_all()
             if not math.isfinite(wall):
-                self._bad += 1
+                tag._bad += 1
                 return
-            self._view = view
+            tag._view = view
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                self._points.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
-                self._rows += 1
+                tag.append_point(tag._points, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                tag._rows += 1
             else:
-                self._bad += 1
+                tag._bad += 1
             if comparison is not None:
                 x, y, d1 = comparison
                 if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                    self._comparison.append((wall, x, y, d1 if math.isfinite(d1) else None, rsl))
-                    self._comparison_rows += 1
+                    tag.append_point(tag._comparison, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                    tag._comparison_rows += 1
                 else:
-                    self._comparison_bad += 1
+                    tag._comparison_bad += 1
+
+    def publish_anchor_batch(self, anchor: str, samples: list[dict]):
+        """검증된 UW1 앵커 IMU 표본을 한 번에 추가하고 한 번만 갱신을 알린다."""
+        if not samples or anchor not in self._anchor_imu:
+            return
+        with self._updates:
+            series = self._anchor_imu[anchor]
+            series.extend(samples)
+            cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
+            while series and series[0]['wall_s'] < cutoff:
+                series.popleft()
+            self._graph_revision += 1
+            self._updates.notify_all()
+
+    def publish_tag_batch(self, mac: int, anchor: str, samples: list[dict]):
+        """최초 수신한 태그 IMU를 태그와 수신 앵커 이력에 함께 추가한다."""
+        if not samples or anchor not in SENSOR_ANCHORS:
+            return
+        with self._updates:
+            tag = self._history(mac)
+            cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
+            for series in (tag._imu[anchor], tag._tag_imu):
+                series.extend(samples)
+                while series and series[0]['wall_s'] < cutoff:
+                    series.popleft()
+            self._graph_revision += 1
+            self._updates.notify_all()
+
+    def publish_binary_cir(self, mac: int, anchor: str, record: dict):
+        """UW1에서 검증한 CIR은 호스트가 만든 Base64를 다시 풀지 않고 표시한다."""
+        if anchor not in SENSOR_ANCHORS:
+            return
+        with self._updates:
+            self._history(mac)._cir[anchor] = record
+            self._graph_revision += 1
+            self._updates.notify_all()
 
     def publish_sensor(self, row):
         """row (dict)의 CIR 또는 IMU 기록을 실시간 화면에 반영한다."""
@@ -292,14 +385,24 @@ class WebViewer:
             return
         kind, anchor, record = parsed
         with self._updates:
+            if kind != 'anchor_imu':
+                tag = self._history(row.get('tag_mac', 2))
             if kind == 'cir':
-                self._cir[anchor] = record
+                tag._cir[anchor] = record
             elif kind == 'signal':
-                self._signal[anchor] = record
-            elif kind == 'anchor_imu':
-                self._anchor_imu[anchor].append(record)
+                tag._signal[anchor] = record
             else:
-                self._imu[anchor].append(record)
+                if kind == 'anchor_imu':
+                    series = (self._anchor_imu[anchor],)
+                elif 'sample_seq' in record or anchor == self.config.master:
+                    series = (tag._imu[anchor], tag._tag_imu)
+                else:
+                    series = (tag._imu[anchor],)
+                cutoff = record['wall_s'] - GRAPH_WINDOW_S
+                for samples in series:
+                    samples.append(record)
+                    while samples[0]['wall_s'] < cutoff:
+                        samples.popleft()
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -331,9 +434,11 @@ class WebViewer:
         playback = self.selected_recording(query, refresh=True)
         duration = playback.duration if playback is not None else (None if self.live else 0)
         config = getattr(playback, 'config', None) or self.config
+        names = tag_display_names(getattr(config, 'device_group', ''))
         return (self._html.replace('ANCHORS_JSON', json.dumps(config.anchor_positions_m, allow_nan=False))
                 .replace('MASTER_JSON', json.dumps(config.master))
-                .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False)).encode('utf-8'))
+                .replace('PLAYBACK_DURATION_JSON', json.dumps(duration, allow_nan=False))
+                .replace('TAG_NAMES_JSON', json.dumps(names).replace('<', '\\u003c')).encode('utf-8'))
 
     def snapshot(self, seconds=0, *, query=None):
         """query (dict)의 기록에서 seconds (float)초의 상태를 반환한다. 실시간 화면은 최신 표본을 쓴다."""
@@ -347,6 +452,11 @@ class WebViewer:
             if not 1 <= requested <= TRAIL_MAX:
                 raise ValueError('지도 좌표 개수는 1~2000이어야 합니다.')
             options['point_limit'] = max(POSITION_HISTORY, requested)
+        if 'imu_since' in query:
+            since = float(query['imu_since'][0])
+            if not math.isfinite(since):
+                raise ValueError('IMU 시작 시각은 유한한 수여야 합니다.')
+            options['imu_since'] = since
         if query.get('imu') == ['anchors']:
             options['include_anchor_imu'] = True
         elif query.get('imu') == ['local']:
@@ -355,6 +465,10 @@ class WebViewer:
             return self.live_snapshot(query, options)
         if query.get('next_update') == ['1']:
             options['next_update'] = True
+        if 'tag' in query:
+            options['tag_mac'] = int(query['tag'][0])
+        if query.get('all') == ['1']:
+            options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
         if 'include_performance' in options:
             state['performance'] = performance_record(state.get('performance'))
@@ -377,25 +491,77 @@ class WebViewer:
                 return None
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
-                points = list(islice(self._points, max(0, len(self._points) - limit), None))
-                state = dict(pts=points, file=self.filename, rows=self._rows, bad=self._bad,
-                             cir=self._cir.copy(), signal=self._signal.copy(), server_time=now,
+                mac = int(query.get('tag', [2])[0])
+                tag = self._tags.get(mac)
+                if tag is None:
+                    tag = TagHistory(self._trail)
+                # 같은 시각의 좌표와 예측별 제외 건을 구분하도록 유효한 좌표 수를 각각 추적한다.
+                compare = 'include_comparison' in options
+                others = sorted(k for k in self._tags if k != mac) if query.get('all') == ['1'] else []
+                scope = f'{self._history_id}:{mac}:{limit}:{int(compare)}:' + ','.join(map(str, others))
+                history = query.get('history', [''])[0]
+                tracks = [tag] + [self._tags[k] for k in others]
+                counts = [n for h in tracks for n in (h._rows, h._comparison_rows)]
+                delta = [None] * len(counts)
+                if self.live:
+                    state['history'] = scope + '/' + ','.join(map(str, counts))
+                    if history:
+                        key, _, suffix = history.partition('/')
+                        previous = suffix.split(',')
+                        if (key == scope and len(previous) == len(counts)
+                                and all(v.isdecimal() and len(v) <= 18 for v in previous)):
+                            diff = [n - int(old) for n, old in zip(counts, previous)]
+                            if all(0 <= diff[2*i] <= len(h._points) and
+                                   (not compare or 0 <= diff[2*i+1] <= len(h._comparison))
+                                   for i, h in enumerate(tracks)):
+                                delta = diff
+                        state['points_delta'] = delta[0] is not None
+                added, extra = delta[:2]
+
+                # 다른 태그는 지도 좌표만 보낸다. 상세 센서와 TWR은 선택한 태그에 한정한다.
+                if others:
+                    def trail(rows, count):
+                        n = limit if count is None else min(count, limit)
+                        return list(islice(reversed(rows), n))[::-1]
+
+                    state['other_trails'] = {}
+                    for i, k in enumerate(others, 1):
+                        h = tracks[i]
+                        row = dict(pts=trail(h._points, delta[2*i]))
+                        if compare:
+                            row['comparison'] = trail(h._comparison, delta[2*i+1])
+                        state['other_trails'][k] = row
+
+                def series(rows, count):
+                    if count is None:
+                        return list(islice(rows, max(0, len(rows) - limit), None)), twr_window(rows, now)
+                    recent = list(islice(reversed(rows), count))
+                    recent.reverse()
+                    return recent[-limit:], twr_window(recent, now)
+
+                points, twr = series(tag._points, added)
+                since = None if history and added is None else options.get('imu_since')
+                state.update(pts=points, twr=twr, file=self.filename, rows=tag._rows, bad=tag._bad,
+                             cir=tag._cir.copy(), signal=tag._signal.copy(), server_time=now,
                              span=self._span, trail=self._trail, point_limit=limit)
                 if 'include_anchor_imu' in options:
-                    state['imu_by_anchor'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._imu.items()
+                    state['imu_by_anchor'] = {anchor: imu_window(samples, now, since) for anchor, samples in tag._imu.items()
                                               if samples}
                 else:
-                    imu = imu_window(list(self._imu[self.config.master]), now)
+                    imu = imu_window(tag._tag_imu, now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
-                    state['anchor_imu'] = {anchor: imu_window(list(samples), now) for anchor, samples in self._anchor_imu.items()
+                    state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()
                                            if samples}
-                if self._view is not None:
-                    state['view'] = self._view
-                if 'include_comparison' in options:
-                    comparison = list(islice(self._comparison, max(0, len(self._comparison) - limit), None))
-                    state.update(comparison=comparison, comparison_rows=self._comparison_rows,
-                                 comparison_bad=self._comparison_bad)
+                if tag._view is not None:
+                    state['view'] = tag._view
+                if compare:
+                    comparison, distances = series(tag._comparison, extra)
+                    state.update(comparison=comparison, comparison_twr=distances,
+                                 comparison_rows=tag._comparison_rows,
+                                 comparison_bad=tag._comparison_bad)
+                state.update(tag_mac=mac, tags=sorted(self._tags),
+                             latest_tags={k: history._points[-1] for k, history in self._tags.items() if history._points})
                 if incremental:
                     state['graph_revision'] = self._graph_revision
             if include_metrics and metrics_after != self._performance_revision:
@@ -547,6 +713,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                         self.send_header('Cache-Control', 'no-store')
                         self.end_headers()
                         return
+                elif url.path == '/system' and viewer.system_status is not None:
+                    result = viewer.system_status.snapshot()
                 elif url.path == '/controls' and viewer.controls is not None:
                     result = dict(ports=viewer.controls.snapshot(), code_required=self.control_code_required())
                 else:
