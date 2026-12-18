@@ -160,6 +160,15 @@ canvas[tabindex]:active{cursor:grabbing}
 @media(max-width:940px),(min-width:1200px){.metrics-grid{grid-template-columns:minmax(0,1fr)}}
 #imu,#cir{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0;container-type:inline-size}
 #imu{grid-template-rows:auto repeat(5,minmax(0,1fr))}
+#imu.speed-mode{grid-template-rows:auto repeat(2,minmax(0,1fr))}
+#imu [hidden]{display:none}
+#imu-tools{display:flex;align-items:center;flex-wrap:wrap;gap:5px;width:100%;font-size:12px;color:var(--secondary)}
+#imu-tools button,#imu-tools select{font:inherit;cursor:pointer;padding:3px 5px}
+#zero-buttons{display:flex;gap:4px;flex-wrap:wrap}
+#imu-note,#zero-status{width:100%;font-size:12px;color:var(--secondary);word-break:keep-all;overflow-wrap:anywhere}
+#zero-status:empty{display:none}
+.speed-value{font-size:18px;font-variant-numeric:tabular-nums;margin:6px 0}
+.speed-value small{font-size:12px;color:var(--secondary)}
 .imu-panel{display:grid;grid-template-rows:auto auto minmax(0,1fr);grid-template-columns:minmax(0,1fr);min-height:0}
 .imu-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0 4px}
 .imu-axis{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px}
@@ -355,6 +364,19 @@ b{font-weight:500;color:var(--strong)}
         <label title="태그와 모든 앵커의 같은 축에 같은 색을 사용합니다"><input id=imu-color-sync type=checkbox aria-label="IMU 색상 통일"> 색상 통일</label>
         <label><input id=imu-sync type=checkbox> X축 연동</label>
       </div>
+      <div id=imu-tools>
+        <select id=imu-mode aria-label="IMU 표시 데이터">
+          <option value=xyz_mg>원본 가속도</option>
+          <option value=xyz_filtered_mg>필터 가속도</option>
+          <option value=speed_mps>추정 속력</option>
+        </select>
+        <div id=zero-buttons hidden>
+          <button id=zero-tag type=button>선택 태그 영점</button>
+          <button id=zero-board type=button>보드 영점</button>
+        </div>
+      </div>
+      <div id=imu-note hidden>정지 출발 후 최대 3초 · 회전 시 오차 주의</div>
+      <div id=zero-status role=status></div>
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=imu
@@ -487,7 +509,7 @@ const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
 const autoScale=document.getElementById('auto-scale');
 // 화면 설정만 복원한다. J20 제어값이나 재생·일시정지 상태는 저장하지 않는다.
-for(const id of ['map-mode','map-origin','speed']){
+for(const id of ['map-mode','map-origin','speed','imu-mode']){
   const select=document.getElementById(id);
   if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
   select.addEventListener('change',()=>saveOption(id,select.value));
@@ -707,6 +729,7 @@ if(trueRange!==null){
   referenceColor=linePicker(label,'reference','TWR 기준',chartTheme.reference,redrawTwr);
 }
 const imuSection=document.getElementById('imu');
+const imuMode=document.getElementById('imu-mode');
 const imuSync=document.getElementById('imu-sync');
 const imuColorSync=document.getElementById('imu-color-sync');
 imuColorSync.checked=mapStyle.imuColorSync===true;
@@ -723,24 +746,28 @@ function refreshImuColors(){
   drawImuPanels();
 }
 let lastImuView=null;
-const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
+const imuPanels=[MASTER,...sensorAnchors,'BOARD'].map((anchor,index)=>{
   const primary=index===0;
+  const board=anchor==='BOARD';
   const figure=document.createElement('figure');
   figure.className='graph-panel imu-panel';
   figure.dataset.anchor=primary?'TAG':anchor;
-  const heading=primary?'<h3><span class="graph-tag">태그</span> 가속도 · mg</h3>':'<h3>'+anchor+' 가속도 · mg</h3>';
+  const name=primary?'<span class="graph-tag">태그</span>':board?'앵커 보드':anchor;
+  const heading='<h3>'+name+' <span class="imu-unit">가속도 · mg</span></h3>';
   const values=['x','y','z'].map(axis=>
     '<div class="imu-axis imu-'+axis+'"><b>'+axis.toUpperCase()+'</b>'+
     '<output aria-label="'+axis.toUpperCase()+' 가속도">—</output></div>').join('');
   figure.innerHTML='<figcaption class="graph-caption">'+heading+'<span class="graph-meta">수신 대기</span></figcaption>'+
     '<div class="imu-values">'+values+'</div>'+
+    '<div class="speed-value" hidden><output>—</output> <small>m/s</small></div>'+
     '<canvas class="imu-chart" width="370" height="110" role="img"></canvas>';
   imuSection.append(figure);
   const canvas=figure.querySelector('canvas');
   canvas.id='imu-'+figure.dataset.anchor;
   canvas.setAttribute('aria-label',primary?'태그 가속도 (수신 '+anchor+')':anchor+' 자체 가속도');
-  const panel={anchor,primary,canvas,ctx:canvas.getContext('2d'),
-               meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('output')};
+  const panel={anchor,primary,board,figure,canvas,ctx:canvas.getContext('2d'),
+               speed:figure.querySelector('.speed-value output'),
+               meta:figure.querySelector('.graph-meta'),outputs:figure.querySelectorAll('.imu-axis output')};
   panel.colors=Array.from(figure.querySelectorAll('.imu-axis b'),(axis,i)=>{
     const name=(primary?'태그':anchor)+' IMU '+axis.textContent+'축';
     return linePicker(axis,'imu-'+figure.dataset.anchor+'-'+i,name,imuColors[i],refreshImuColors);
@@ -753,6 +780,22 @@ const imuPanels=[MASTER,...sensorAnchors].map((anchor,index)=>{
   },{horizontalOnly:true});
   return panel;
 });
+function setImuMode(){
+  const speed=imuMode.value==='speed_mps';
+  imuSection.classList.toggle('speed-mode',speed);
+  document.getElementById('imu-note').hidden=!speed;
+  imuColorSync.closest('label').hidden=speed;
+  for(const p of imuPanels){
+    p.figure.hidden=speed?!p.primary && !p.board:p.board;
+    p.figure.querySelector('.imu-values').hidden=speed;
+    p.speed.parentElement.hidden=!speed;
+    const label=speed?'추정 속력':imuMode.value==='xyz_mg'?'가속도 · mg':'필터 가속도 · mg';
+    p.figure.querySelector('.imu-unit').textContent=label;
+    p.canvas.setAttribute('aria-label',(p.primary?'태그':p.board?'앵커 보드':p.anchor)+' '+label);
+  }
+}
+setImuMode();
+imuMode.onchange=()=>{setImuMode();drawImuPanels();};
 imuColorSync.onchange=()=>{
   mapStyle.imuColorSync=imuColorSync.checked;
   // 처음 통일할 때만 현재 태그의 축 색상을 복사한다. 개별 설정과 공통 설정은 별도로 보관한다.
@@ -1150,21 +1193,52 @@ function drawImuPanels(){
   for(const panel of imuPanels)drawImu(panel,sensorFrame);
 }
 function drawImu(panel,frame){
+  if(panel.figure.hidden)return;
   const {anchor,primary,canvas,ctx,meta,outputs,view}=panel;
   const mac=frame.tag_mac??2;
   if(primary && panel.mac!==mac)applyImuColors(panel,mac);
-  const series=primary?{latest:frame.latest_imu,samples:frame.imu}:frame.anchor_imu?.[anchor];
+  const series=primary?{samples:frame.imu}:panel.board?{samples:frame.board_speed}:frame.anchor_imu?.[anchor];
   const samples=series?.samples??[], latest=samples.at(-1);
   const end=frame.server_time;
+  const key=imuMode.value;
+  if(key==='speed_mps'){
+    const speed=latest && end-latest.wall_s<=.25?latest.speed_mps:null;
+    const color=imuColors[primary?0:1];
+    panel.speed.textContent=Number.isFinite(speed)?speed.toFixed(3):'—';
+    panel.speed.style.color=color;
+    meta.textContent=Number.isFinite(speed)?(primary?'태그 IMU':'앵커 3대 이상 · 중앙값'):
+      (duration===null?'정지 후 영점·수신 확인':'추정값 없음');
+    let peak=.5;
+    for(const row of samples)if(Number.isFinite(row.speed_mps))peak=Math.max(peak,row.speed_mps);
+    const plot=view.chart(45,canvas.width-18,12,canvas.height-24,-GRAPH_WINDOW,0,0,Math.ceil(peak*2)/2);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    drawTimeGrid(ctx,plot,y=>y.toFixed(2));
+    clipPlot(ctx,plot);
+    ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=1.8;ctx.beginPath();
+    let previous=null;
+    for(const row of samples){
+      if(!Number.isFinite(row.speed_mps)){previous=null;continue;}
+      const x=plot.X(row.wall_s-end),y=plot.Y(row.speed_mps);
+      if(previous===null || row.wall_s-previous>.25){ctx.moveTo(x,y);ctx.fillRect(x-1,y-1,2,2);}
+      else ctx.lineTo(x,y);
+      previous=row.wall_s;
+    }
+    ctx.stroke();ctx.restore();
+    return;
+  }
   showBlink(meta,latest,end,primary?(latest?.anchor??anchor)+' · ':'');
   if(!primary && !latest && frame.duration!==undefined)meta.textContent='표본 없음';
   outputs.forEach((output,axis)=>{
-    const value=latest?.xyz_mg[axis];
+    const value=latest?.[key]?.[axis];
     output.textContent=value===undefined?'—':value.toLocaleString('en-US',{signDisplay:'exceptZero'});
   });
 
   let peak=1000;
-  for(const {xyz_mg:[x,y,z]} of samples)peak=Math.max(peak,Math.abs(x),Math.abs(y),Math.abs(z));
+  for(const sample of samples){
+    if(!sample[key])continue;
+    const [x,y,z]=sample[key];
+    peak=Math.max(peak,Math.abs(x),Math.abs(y),Math.abs(z));
+  }
   const scale=Math.ceil(peak/500)*500;
   const plot=view.chart(58,canvas.width-20,10,canvas.height-22,-GRAPH_WINDOW,0,-scale,scale);
   const {X,Y}=plot;
@@ -1178,7 +1252,8 @@ function drawImu(panel,frame){
     ctx.beginPath();
     let previous=null;
     for(const sample of samples){
-      const x=X(sample.wall_s-end),y=Y(sample.xyz_mg[axis]);
+      if(!sample[key]){previous=null;continue;}
+      const x=X(sample.wall_s-end),y=Y(sample[key][axis]);
       if(previous===null || sample.wall_s-previous>0.5){
         ctx.moveTo(x,y);
         ctx.fillRect(x-1,y-1,2,2);
@@ -1187,10 +1262,10 @@ function drawImu(panel,frame){
       previous=sample.wall_s;
     }
     ctx.stroke();
-    if(samples.length){
+    if(samples.at(-1)?.[key]){
       ctx.beginPath();
       const last=samples.at(-1);
-      ctx.arc(X(last.wall_s-end),Y(last.xyz_mg[axis]),2.4,0,2*Math.PI);
+      ctx.arc(X(last.wall_s-end),Y(last[key][axis]),2.4,0,2*Math.PI);
       ctx.fill();
     }
   });
@@ -1213,6 +1288,29 @@ const filterList=document.getElementById('filter-list');
 const filterAlert=document.getElementById('filter-alert');
 const filterCode=document.getElementById('filter-code');
 const filterCodeRow=document.getElementById('filter-code-row');
+if(duration===null){
+  const buttons=document.getElementById('zero-buttons');
+  const status=document.getElementById('zero-status');
+  buttons.hidden=false;
+  buttons.onclick=async event=>{
+    if(event.target.tagName!=='BUTTON')return;
+    const target=event.target.id==='zero-board'?'board':detailMac();
+    const name=target==='board'?'앵커 보드':tagName(target);
+    const prompt=name+'을 1초 이상 정지시켰나요?\n현재 자세를 기준으로 추정 속력을 0으로 설정합니다.';
+    if(!confirm(prompt))return;
+    for(const button of buttons.children)button.disabled=true;
+    status.textContent=name+' · 정지 표본 확인 중';
+    try{
+      const response=await fetch('/imu-zero',{method:'POST',
+        headers:{'Content-Type':'application/json','X-UWB-Control':controlCode.value||filterCode.value},
+        body:JSON.stringify({target})});
+      const result=await response.json();
+      if(!response.ok)throw Error(result.error||'영점 설정 실패');
+      status.textContent=name+' · 영점 설정 완료 '+new Date(result.wall_s*1000).toLocaleTimeString();
+    }catch(error){status.textContent=name+' · '+error.message;}
+    finally{for(const button of buttons.children)button.disabled=false;}
+  };
+}
 let filterWindow=null, replayFilters=[], filterDirty=false, filterPending=false, filterKey=null, showFilterChange=false;
 recordedButton.hidden=duration===null;
 document.getElementById('filter-help').textContent=duration===null
@@ -1786,6 +1884,7 @@ function mergeImu(frame,previous,since){
   const cutoff=frame.server_time-GRAPH_WINDOW;
   const merge=(oldRows=[],rows=[])=>oldRows.filter(row=>row.wall_s>=cutoff && row.wall_s<since).concat(rows);
   frame.imu=merge(previous.imu,frame.imu);
+  frame.board_speed=merge(previous.board_speed,frame.board_speed);
   for(const [name,series] of Object.entries(frame.anchor_imu??{})){
     series.samples=merge(previous.anchor_imu?.[name]?.samples,series.samples);
   }
@@ -1816,6 +1915,7 @@ function advanceTime(clock){
     anchor_imu[name]={...series,samples:samples(series.samples)};
   }
   latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu),
+               board_speed:samples(latestFrame.board_speed??[]),
                twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent),
                filtered_twr:latestFrame.filtered_twr?.filter(recent)};
   frameClock=clock;
