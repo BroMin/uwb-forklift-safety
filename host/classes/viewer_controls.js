@@ -459,3 +459,124 @@ function setupColumns(wrap){
   });
   columns.forEach(column=>resize.observe(column));
 }
+
+// 같은 처리 단계 안에서만 이동한다. 전체 목록에는 꺼진 필터도 남겨 둔다.
+function setupFilterOrder(list,items,saved,changed){
+  const defaults=items.map(m=>m.key);
+  const groups=new Map();
+  let drag=null;
+  function render(){
+    const counts={solver:0,position:0};
+    for(const m of items){
+      m.name.textContent=(++counts[m.group])+' · '+m.title;
+      groups.get(m.group).append(m.row);
+    }
+  }
+  // 다른 브라우저에서 적용한 순서는 활성 필터의 자리만 갱신한다.
+  function restore(keys){
+    if(!Array.isArray(keys))return;
+    const order=[...new Set(keys)].map(key=>items.find(m=>m.key===key)).filter(Boolean);
+    const next=items.slice();
+    for(const phase of new Set(items.map(m=>m.phase))){
+      const part=order.filter(m=>m.phase===phase);
+      let n=0;
+      items.forEach((m,i)=>{if(part.includes(m))next[i]=part[n++];});
+    }
+    const cir=next.findIndex(m=>m.key==='cir_wls.py');
+    const nn=next.findIndex(m=>m.key==='nlos_wls.py');
+    if(nn>=0 && nn<cir){
+      if(order.includes(next[nn]))next.splice(nn,0,next.splice(cir,1)[0]);
+      else next.splice(cir,0,next.splice(nn,1)[0]);
+    }
+    if(next.some((m,i)=>m!==items[i])){
+      items.splice(0,items.length,...next);
+      render();
+    }
+  }
+  function canMove(m,target){
+    if(!target || m===target || m.phase!==target.phase)return false;
+    const from=items.indexOf(m), to=items.indexOf(target);
+    if(m.key==='cir_wls.py' && items.slice(from+1,to+1).some(v=>v.key==='nlos_wls.py'))return false;
+    if(m.key==='nlos_wls.py' && items.slice(to,from).some(v=>v.key==='cir_wls.py'))return false;
+    return true;
+  }
+  function move(m,target){
+    const to=items.indexOf(target);
+    items.splice(items.indexOf(m),1);
+    items.splice(to,0,m);
+    render();
+    m.handle.focus({preventScroll:true});
+    m.row.scrollIntoView({block:'nearest'});
+    changed();
+  }
+  function finish(commit){
+    if(!drag)return;
+    const {m,target}=drag;
+    drag=null;
+    m.row.classList.remove('moving');
+    target?.row.classList.remove('drop-before','drop-after');
+    if(commit && target)move(m,target);
+  }
+  for(const m of items){
+    if(!groups.has(m.group)){
+      const heading=document.createElement('h3');
+      heading.textContent=m.group==='solver'?'Solver 필터링':'측위 결과에 대한 필터링';
+      const box=document.createElement('div');
+      groups.set(m.group,box);
+      list.append(heading,box);
+    }
+    const row=m.row=document.createElement('div');
+    row.className='filter-row';
+    const label=document.createElement('label');
+    label.title=m.key;
+    m.check=document.createElement('input');
+    m.check.type='checkbox';
+    m.check.value=m.key;
+    m.check.setAttribute('aria-label',m.title);
+    m.name=document.createElement('span');
+    m.time=document.createElement('output');
+    m.time.title='평균 처리 시간';
+    label.append(m.check,m.name,m.time);
+    const movable=items.some(target=>target.phase===m.phase && target!==m &&
+      !(m.key==='cir_wls.py' && target.key==='nlos_wls.py') &&
+      !(m.key==='nlos_wls.py' && target.key==='cir_wls.py'));
+    const handle=m.handle=document.createElement(movable?'button':'span');
+    handle.className='filter-handle';
+    row.append(handle,label);
+    if(!movable){
+      handle.textContent='—';
+      handle.title=m.phase==='signal'?'신호 검사 먼저 실행':m.phase==='solution'?'좌표 계산 후 실행':'순서 고정';
+      continue;
+    }
+    handle.type='button';
+    handle.textContent='⠿';
+    handle.title='드래그 또는 ↑ ↓ 키로 이동';
+    handle.setAttribute('aria-label',m.title+' 순서 변경');
+    handle.onkeydown=e=>{
+      if(e.key==='Escape'){finish(false);return;}
+      if(drag || !['ArrowUp','ArrowDown'].includes(e.key))return;
+      e.preventDefault();
+      const target=items[items.indexOf(m)+(e.key==='ArrowUp'?-1:1)];
+      if(canMove(m,target))move(m,target);
+    };
+    handle.onpointerdown=e=>{
+      if(drag || e.button!==0 || !e.isPrimary)return;
+      handle.setPointerCapture(e.pointerId);
+      drag={id:e.pointerId,m,target:null};
+      row.classList.add('moving');
+    };
+    handle.onpointermove=e=>{
+      if(drag?.id!==e.pointerId)return;
+      const hit=document.elementFromPoint(e.clientX,e.clientY)?.closest('.filter-row');
+      const target=items.find(v=>v.row===hit);
+      drag.target?.row.classList.remove('drop-before','drop-after');
+      drag.target=canMove(m,target)?target:null;
+      if(drag.target)target.row.classList.add(items.indexOf(m)<items.indexOf(target)?'drop-after':'drop-before');
+    };
+    handle.onpointerup=e=>{if(drag?.id===e.pointerId)finish(true);};
+    handle.onlostpointercapture=handle.onpointercancel=()=>finish(false);
+  }
+  render();
+  restore(saved);
+  return {restore,reset(){restore(defaults);changed();}};
+}

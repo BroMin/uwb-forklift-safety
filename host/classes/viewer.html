@@ -307,6 +307,18 @@ b{font-weight:500;color:var(--strong)}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
 #filter-form button[type=submit]{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
+#filter-list .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
+#filter-list .filter-row label{flex:1;min-width:0;margin:0}
+#filter-list .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
+  background:none;border:0;color:var(--muted);font-size:18px;padding:0;user-select:none}
+#filter-list button.filter-handle{cursor:grab;touch-action:none}
+#filter-list button.filter-handle:is(:hover,:focus-visible){background:var(--selected);color:var(--accent)}
+#filter-list .moving button{cursor:grabbing}
+#filter-list .moving label{opacity:.55}
+#filter-list .drop-before::before,#filter-list .drop-after::after{content:"";position:absolute;inset-inline:0;
+  height:3px;background:var(--accent);border-radius:2px;pointer-events:none}
+#filter-list .drop-before::before{top:-4px}
+#filter-list .drop-after::after{bottom:-4px}
 #filter-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
 #filter-message,#filter-error,#filter-alert{display:block;color:var(--message);margin-top:6px}
 #filter-message:empty,#filter-error:empty,#filter-alert:empty{display:none}
@@ -482,11 +494,13 @@ b{font-weight:500;color:var(--strong)}
     <form id=filter-form>
       <header><h2>필터 설정</h2></header>
       <p id=filter-help></p>
+      <p id=order-help>⠿ 드래그 또는 ↑ ↓ 키로 이동 후 적용<br>신호 검사 먼저 · 거리 EKF 마지막 · CIR WLS 다음에 신경망 WLS</p>
       <div id=filter-list></div>
       <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
       <div id=filter-actions>
         <button type=submit>설정 적용</button>
         <button type=button id=filter-reset>모두 해제</button>
+        <button type=button id=order-reset title="run.config의 기본 순서로 정렬">기본 순서</button>
         <button type=button id=filter-recorded hidden>기록 결과 보기</button>
       </div>
       <output id=filter-message role=status></output>
@@ -1658,30 +1672,13 @@ recordedButton.hidden=duration===null;
 document.getElementById('filter-help').textContent=duration===null
   ?'모든 태그에 적용 · 변경 시 필터 이력 초기화'
   :'현재 시각까지 재계산 · 원본 로그 유지';
-let layerIndex=0;
-let lastLayer='';
-for(const item of filterModules){
-  const layer=item.group==='solver'?'Solver 필터링':'측위 결과에 대한 필터링';
-  if(layer!==lastLayer){
-    const heading=document.createElement('h3');
-    heading.textContent=layer;
-    lastLayer=layer;
-    filterList.append(heading);
-    layerIndex=0;
-  }
-  const row=document.createElement('label');
-  item.check=document.createElement('input');
-  item.check.type='checkbox';
-  item.check.value=item.key;
-  item.check.setAttribute('aria-label',item.title);
-  const name=document.createElement('span');
-  row.title=item.key;
-  name.textContent=(++layerIndex)+' · '+item.title;
-  item.time=document.createElement('output');
-  item.time.title='평균 처리 시간';
-  row.append(item.check,name,item.time);
-  filterList.append(row);
+function editFilters(){
+  filterDirty=true;
+  filterMessage.textContent='변경 사항을 적용하세요.';
 }
+const filterOrder=setupFilterOrder(filterList,filterModules,viewOptions.filterOrder,editFilters);
+document.getElementById('order-reset').onclick=filterOrder.reset;
+document.getElementById('order-reset').hidden=document.getElementById('order-help').hidden=filterModules.length<2;
 if(!filterModules.length){
   filterList.textContent='run.config의 filters 목록이 비어 있습니다.';
   filterForm.querySelector('[type=submit]').hidden=true;
@@ -1742,7 +1739,8 @@ function updateFilterPanel(frame){
   if(changed){
     filterKey=key;
     filterState.textContent=current?.recorded?'기록 결과':selection.length+'/'+filterModules.length;
-    if(!filterDirty){
+    if(!filterDirty && !filterPending){
+      filterOrder.restore(selection);
       for(const item of filterModules)item.check.checked=selection.includes(item.key);
     }
   }
@@ -1781,11 +1779,7 @@ function refreshFilterPanel(){
 }
 filterColumn.addEventListener('columnopen',refreshFilterPanel);
 diagnostics.ontoggle=refreshFilterPanel;
-filterForm.onchange=event=>{
-  if(event.target.type!=='checkbox')return;
-  filterDirty=true;
-  filterMessage.textContent='변경 사항을 적용하세요.';
-};
+filterList.onchange=editFilters;
 async function applyFilters(selection){
   if(filterPending)return;
   filterPending=true;
@@ -1801,7 +1795,9 @@ async function applyFilters(selection){
       if(response.status===403)filterCodeRow.hidden=false;
       const result=await response.json();
       if(!response.ok)throw new Error(result.error??'필터 설정 실패');
+      filterOrder.restore(result.selection);
     }else replayFilters=selection;
+    if(Array.isArray(selection))saveOption('filterOrder',filterModules.map(m=>m.key));
     filterDirty=false;
     filterKey=null;
     showFilterChange=true;
