@@ -35,6 +35,9 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #column-tools [hidden],#wrap>[hidden]{display:none}
 #column-toggles,#tag-controls,#graph-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 #graph-actions{margin-left:auto}
+#control-code-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+#control-code{width:17ch;min-width:0}
+#control-code[aria-invalid=true]{border-color:var(--warn);outline-color:var(--warn)}
 #column-toggles label{display:flex;gap:5px;align-items:center;cursor:pointer;padding:5px 8px;
   border:1px solid var(--border);border-radius:5px;color:var(--muted)}
 #column-toggles label:has(:checked){color:var(--text);background:var(--selected);border-color:var(--outline)}
@@ -159,7 +162,7 @@ canvas[tabindex]:active{cursor:grabbing}
 #trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
 #trail-slider{flex:1;min-width:0;max-width:260px;accent-color:var(--accent)}
 #trail-number{width:5em;box-sizing:border-box;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 6px;font:inherit}
-:is(#map-controls,.graph-caption) :is(button,select){background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
+:is(#map-controls,.graph-caption) :is(button,select),#control-code{background:var(--control);border:1px solid var(--outline);border-radius:5px;color:inherit;padding:4px 7px;font:inherit}
 .graph-caption :is(button,select){cursor:pointer}
 #postprocessing-status{display:block;margin:5px 0;color:var(--muted);font-size:12px}
 #postprocessing-status:empty{display:none}
@@ -270,7 +273,7 @@ b{font-weight:500;color:var(--strong)}
 #playback output{font-variant-numeric:tabular-nums}
 #notice:not(:empty){margin:10px 14px 0;color:var(--warn)}
 #device-controls{margin-bottom:14px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
-#device-controls[hidden],#control-code-row[hidden]{display:none}
+#device-controls[hidden]{display:none}
 #device-controls>summary{padding:9px 12px;cursor:pointer;font-weight:600}
 .device-options{display:grid;gap:10px;padding:0 10px 10px;font-size:13px}
 .device-options :is(label,form,fieldset,input){min-width:0;max-width:100%;box-sizing:border-box}
@@ -301,8 +304,7 @@ b{font-weight:500;color:var(--strong)}
 #network-panel{margin-top:16px;border-top:1px solid var(--border)}
 #network-panel h3{margin:12px 0 6px;font-size:13px}
 #network-message{display:block;color:var(--message);margin-top:6px}
-#filter-code{box-sizing:border-box;width:100%;margin-top:5px}
-#filter-form button,#filter-code{font:inherit;color:inherit;background:var(--control);
+#filter-form button{font:inherit;color:inherit;background:var(--control);
   padding:6px 10px;border:1px solid var(--outline);border-radius:5px}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
@@ -359,6 +361,9 @@ b{font-weight:500;color:var(--strong)}
     <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
   </div>
   <div id=graph-actions>
+      <label id=control-code-row hidden title="실행 터미널의 제어 코드를 입력하면 모든 실시간 설정에 사용합니다.">
+        제어 코드 <input id=control-code type=password autocomplete=off spellcheck=false placeholder="터미널 코드">
+      </label>
       <label>테마 <select id=viewer-theme><option value=dark>다크</option><option value=white>화이트</option></select></label>
       <label id=live-refresh hidden title="실시간 화면의 최대 갱신 빈도입니다. 센서 수집과 로그 저장 주기는 그대로 유지됩니다.">화면 갱신
         <select id=refresh-hz>
@@ -497,7 +502,6 @@ b{font-weight:500;color:var(--strong)}
       <p id=filter-help></p>
       <p id=order-help>⠿ 드래그 또는 ↑ ↓ 키로 이동 후 적용<br>신호 검사 먼저 · 거리 EKF 마지막 · CIR WLS 다음에 신경망 WLS</p>
       <div id=filter-list></div>
-      <label id=filter-code-row hidden>제어 코드 <input id=filter-code type=password autocomplete=off></label>
       <div id=filter-actions>
         <button type=submit>측위 적용</button>
         <button type=button id=filter-reset>측위 해제</button>
@@ -554,7 +558,6 @@ b{font-weight:500;color:var(--strong)}
           <small id=delay-help class=graph-meta>0은 준비 즉시 송신 · 양수는 Sync 수신 기준 · 예약 시각을 놓치면 이번 Blink 생략 · 태그 간 및 다음 Sync까지 최소 100µs · 짧은 간격은 충돌 및 누락 가능</small>
           <output id=tag-settings-status class=graph-meta></output>
         </form>
-        <label id=control-code-row hidden>제어 코드 <input id=control-code type=password autocomplete=off></label>
         <output id=control-message role=status></output>
       </div>
     </details>
@@ -1654,8 +1657,22 @@ const diagnostics=document.getElementById('filter-diagnostics');
 const validityText=document.getElementById('signal-validity'),ekfText=document.getElementById('range-ekf');
 const filterList=document.getElementById('filter-list');
 const filterAlert=document.getElementById('filter-alert');
-const filterCode=document.getElementById('filter-code');
-const filterCodeRow=document.getElementById('filter-code-row');
+controlCode.oninput=()=>controlCode.removeAttribute('aria-invalid');
+
+async function postControl(path,body,timeout){
+  const code=controlCode.value.trim();
+  const response=await fetch(path,{method:'POST',
+    headers:{'Content-Type':'application/json','X-UWB-Control':code},
+    body:JSON.stringify(body),signal:timeout?AbortSignal.timeout(timeout):undefined});
+  if(response.status===403 && controlCode.value.trim()===code){
+    controlCodeRow.hidden=false;
+    controlCode.setAttribute('aria-invalid','true');
+    controlCode.focus();
+    controlCode.select();
+  }
+  return response;
+}
+
 if(duration===null){
   const buttons=document.getElementById('zero-buttons');
   const status=document.getElementById('zero-status');
@@ -1669,9 +1686,7 @@ if(duration===null){
     for(const button of buttons.children)button.disabled=true;
     status.textContent=name+' · 정지 표본 확인 중';
     try{
-      const response=await fetch('/imu-zero',{method:'POST',
-        headers:{'Content-Type':'application/json','X-UWB-Control':controlCode.value||filterCode.value},
-        body:JSON.stringify({target})});
+      const response=await postControl('/imu-zero',{target});
       const result=await response.json();
       if(!response.ok)throw Error(result.error||'영점 설정 실패');
       status.textContent=name+' · 영점 설정 완료 '+new Date(result.wall_s*1000).toLocaleTimeString();
@@ -1725,10 +1740,7 @@ async function applyImu(selection){
   imuMessage.textContent='IMU 설정 적용 중';
   try{
     if(duration===null){
-      const response=await fetch('/imu-filters',{method:'POST',
-        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
-        body:JSON.stringify(selection),signal:AbortSignal.timeout(5000)});
-      if(response.status===403)filterCodeRow.hidden=false;
+      const response=await postControl('/imu-filters',selection,5000);
       if(!response.ok)throw new Error((await response.json()).error??'IMU 필터 설정 실패');
     }else replayImu=selection;
     saveOption('imuFilterOrder',imuModules.map(m=>m.key));
@@ -1769,11 +1781,7 @@ if(networkModules.length && duration===null){
     button.disabled=true;
     for(const item of networkModules)item.check.disabled=true;
     try{
-      const response=await fetch('/networks',{method:'POST',
-        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
-        body:JSON.stringify(networkModules.filter(m=>m.check.checked).map(m=>m.key)),
-        signal:AbortSignal.timeout(5000)});
-      if(response.status===403)filterCodeRow.hidden=false;
+      const response=await postControl('/networks',networkModules.filter(m=>m.check.checked).map(m=>m.key),5000);
       const result=await response.json();
       if(!response.ok)throw new Error(result.error??'신경망 설정 실패');
       networkDirty=false;
@@ -1856,11 +1864,8 @@ async function applyFilters(selection){
   filterMessage.textContent='설정 적용 중';
   try{
     if(duration===null){
-      const response=await fetch('/filters',{method:'POST',
-        headers:{'Content-Type':'application/json','X-UWB-Control':filterCode.value||controlCode.value},
-        body:JSON.stringify(selection),signal:AbortSignal.timeout(5000)});
+      const response=await postControl('/filters',selection,5000);
       if(response.status===404)throw new Error('실시간 측위 서버에서만 설정할 수 있습니다.');
-      if(response.status===403)filterCodeRow.hidden=false;
       const result=await response.json();
       if(!response.ok)throw new Error(result.error??'필터 설정 실패');
       filterOrder.restore(result.selection);
@@ -1953,7 +1958,6 @@ async function refreshDeviceSettings(){
     if(poll!==controlPoll)return;
     deviceState=state.ports;
     controlCodeRow.hidden=!state.code_required;
-    filterCodeRow.hidden=!state.code_required;
     deviceControls.hidden=false;
     showDeviceSettings();
   }catch(error){
@@ -1967,10 +1971,7 @@ async function applyDeviceSettings(role,settings){
   const label=role==='CIR_WINDOW'?'CIR 구간':role.startsWith('TAG')?'태그':role;
   controlsMessage.textContent=label+' 응답 확인 중';
   try{
-    const response=await fetch('/controls',{
-      method:'POST',headers:{'Content-Type':'application/json','X-UWB-Control':controlCode.value},
-      body:JSON.stringify({role,...settings})
-    });
+    const response=await postControl('/controls',{role,...settings});
     const state=await response.json();
     if(!response.ok)throw Error(state.error??'설정을 적용하지 못했습니다.');
     ++controlPoll;
@@ -2019,7 +2020,7 @@ tagForm.onsubmit=event=>{
 };
 if(duration===null){
   setupSystemStatus(document.getElementById('system-panel'));
-  if(!sidebar.hidden)refreshDeviceSettings();
+  refreshDeviceSettings();
   deviceControls.ontoggle=()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();};
   setInterval(()=>{if(deviceControls.open && !sidebar.hidden)refreshDeviceSettings();},1500);
 }
