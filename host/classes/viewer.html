@@ -286,6 +286,7 @@ b{font-weight:500;color:var(--strong)}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
+#blink-buffer{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
 #filter-form{overflow-wrap:anywhere;font-size:13px}
 #filter-form h2{margin:0;font-size:14px}
 #filter-form p{color:var(--muted);font-size:12px;line-height:1.5;word-break:keep-all;margin:6px 0}
@@ -309,18 +310,18 @@ b{font-weight:500;color:var(--strong)}
 #filter-form button{cursor:pointer}
 #filter-form button:disabled{opacity:.55}
 #filter-form button[type=submit],#filter-form #imu-apply,#filter-form #network-apply{background:var(--accent);color:var(--page);border-color:transparent;font-weight:600}
-:is(#filter-list,#imu-filter-list) .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
-:is(#filter-list,#imu-filter-list) .filter-row label{flex:1;min-width:0;margin:0}
-:is(#filter-list,#imu-filter-list) .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
+:is(#filter-list,#imu-filter-list,#network-list) .filter-row{display:flex;align-items:stretch;margin-bottom:6px;position:relative}
+:is(#filter-list,#imu-filter-list,#network-list) .filter-row label{flex:1;min-width:0;margin:0}
+:is(#filter-list,#imu-filter-list,#network-list) .filter-handle{display:grid;place-items:center;flex:0 0 25px;box-sizing:border-box;
   background:none;border:0;color:var(--muted);font-size:18px;padding:0;user-select:none}
-:is(#filter-list,#imu-filter-list) button.filter-handle{cursor:grab;touch-action:none}
-:is(#filter-list,#imu-filter-list) button.filter-handle:is(:hover,:focus-visible){background:var(--selected);color:var(--accent)}
-:is(#filter-list,#imu-filter-list) .moving button{cursor:grabbing}
-:is(#filter-list,#imu-filter-list) .moving label{opacity:.55}
-:is(#filter-list,#imu-filter-list) .drop-before::before,:is(#filter-list,#imu-filter-list) .drop-after::after{content:"";position:absolute;inset-inline:0;
+:is(#filter-list,#imu-filter-list,#network-list) button.filter-handle{cursor:grab;touch-action:none}
+:is(#filter-list,#imu-filter-list,#network-list) button.filter-handle:is(:hover,:focus-visible){background:var(--selected);color:var(--accent)}
+:is(#filter-list,#imu-filter-list,#network-list) .moving button{cursor:grabbing}
+:is(#filter-list,#imu-filter-list,#network-list) .moving label{opacity:.55}
+:is(#filter-list,#imu-filter-list,#network-list) .drop-before::before,:is(#filter-list,#imu-filter-list,#network-list) .drop-after::after{content:"";position:absolute;inset-inline:0;
   height:3px;background:var(--accent);border-radius:2px;pointer-events:none}
-:is(#filter-list,#imu-filter-list) .drop-before::before{top:-4px}
-:is(#filter-list,#imu-filter-list) .drop-after::after{bottom:-4px}
+:is(#filter-list,#imu-filter-list,#network-list) .drop-before::before{top:-4px}
+:is(#filter-list,#imu-filter-list,#network-list) .drop-after::after{bottom:-4px}
 #filter-actions,#imu-actions,#network-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
 #imu-filter-panel{margin-top:14px;border-top:1px solid var(--border)}
 #filter-message,#filter-error,#filter-alert,#imu-filter-message,#imu-filter-error{display:block;color:var(--message);margin-top:6px}
@@ -360,6 +361,7 @@ b{font-weight:500;color:var(--strong)}
     <label>태그 <select id=tag-select><option value=all>전체</option></select></label>
     <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
   </div>
+  <output id=blink-buffer hidden title="계산 대기 중인 데이터 세트 수 / 최대 용량 · Blink 1회당 1세트"></output>
   <div id=graph-actions>
       <label id=control-code-row hidden title="실행 터미널의 제어 코드를 입력하면 모든 실시간 설정에 사용합니다.">
         제어 코드 <input id=control-code type=password autocomplete=off spellcheck=false placeholder="터미널 코드">
@@ -520,11 +522,11 @@ b{font-weight:500;color:var(--strong)}
         <output id=imu-filter-error role=status></output>
       </section>
       <section id=network-panel hidden>
-        <h3>CIR 신경망</h3>
-        <p>같은 Blink의 모델 실행을 모두 마친 뒤 다음 Blink 처리</p>
         <div id=network-list></div>
+        <p>CIR 한 건마다 선택한 모델을 위에서부터 순차 실행</p>
         <div id=network-actions>
           <button type=button id=network-apply>신경망 적용</button>
+          <button type=button id=network-order-reset>기본 순서</button>
         </div>
         <output id=network-message role=status></output>
       </section>
@@ -694,6 +696,16 @@ if(mapMode.value==='3d' && Number.isFinite(camera?.yaw) && Number.isFinite(camer
    camera.pitch>=.14 && camera.pitch<=1.55)Object.assign(rotation,{yaw:camera.yaw,pitch:camera.pitch});
 let sensorFrame={pts:[],comparison:[],anchor_imu:{},cir:{},server_time:0};
 let latestFrame=sensorFrame;
+const blinkBuffer=document.getElementById('blink-buffer');
+let lastBuffer='';
+function showBlinkBuffer(values){
+  if(!values)return;
+  const [size,capacity]=values;
+  const text='동기화 완료 버퍼 '+size.toLocaleString('ko-KR')+' / '+capacity.toLocaleString('ko-KR');
+  if(text===lastBuffer)return;
+  blinkBuffer.hidden=false;
+  blinkBuffer.textContent=lastBuffer=text;
+}
 let graphsPaused=false;
 let mapProjection=null;
 const mapView=new CanvasView(map,drawPositions,{
@@ -1754,48 +1766,47 @@ async function applyImu(selection){
     for(const element of controls)element.disabled=false;
   }
 }
-let networkDirty=false;
+let networkDirty=false,networkOrder,networkKey=null;
 if(networkModules.length && duration===null){
   const panel=document.getElementById('network-panel');
   const message=document.getElementById('network-message');
   const button=document.getElementById('network-apply');
   panel.hidden=false;
-  for(const item of networkModules){
-    const row=document.createElement('label');
-    const input=document.createElement('input');
-    input.type='checkbox';
-    input.checked=true;
-    input.onchange=event=>{
-      event.stopPropagation();
-      networkDirty=true;
-      message.textContent='신경망 적용을 눌러 변경하세요.';
-    };
-    item.check=input;
-    row.title=item.key+'.py';
-    row.append(input,document.createTextNode(item.title));
-    document.getElementById('network-list').append(row);
-  }
+  const list=document.getElementById('network-list');
+  const edit=()=>{
+    networkDirty=true;
+    message.textContent='신경망 적용을 눌러 변경하세요.';
+  };
+  for(const item of networkModules)item.group='network';
+  networkOrder=setupFilterOrder(list,networkModules,viewOptions.networkOrder,edit);
+  list.onchange=edit;
+  const reset=document.getElementById('network-order-reset');
+  reset.onclick=networkOrder.reset;
+  reset.hidden=networkModules.length<2;
   button.onclick=async()=>{
-    button.disabled=true;
-    for(const item of networkModules)item.check.disabled=true;
+    const controls=panel.querySelectorAll('button,input');
+    for(const element of controls)element.disabled=true;
     try{
       const response=await postControl('/networks',networkModules.filter(m=>m.check.checked).map(m=>m.key),5000);
       const result=await response.json();
       if(!response.ok)throw new Error(result.error??'신경망 설정 실패');
+      saveOption('networkOrder',networkModules.map(m=>m.key));
       networkDirty=false;
+      networkKey=null;
       message.textContent='실행 중인 모델 '+result.selection.length+'개';
       graphRevision=-1;
       refresh();
     }catch(error){
       message.textContent=error.message;
     }finally{
-      button.disabled=false;
-      for(const item of networkModules)item.check.disabled=false;
+      for(const element of controls)element.disabled=false;
     }
   };
 }
 function updateFilterPanel(frame){
-  if(!networkDirty && frame.active_networks){
+  if(networkOrder && !networkDirty && frame.active_networks && networkKey!==JSON.stringify(frame.active_networks)){
+    networkKey=JSON.stringify(frame.active_networks);
+    networkOrder.restore(frame.active_networks);
     for(const item of networkModules)if(item.check)item.check.checked=frame.active_networks.includes(item.key);
   }
   const imu=frame.imu_filters;
@@ -2460,6 +2471,7 @@ async function tick(){
     if(request!==active)return;
 
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
+    if(!replay)showBlinkBuffer(j.blink_buffer);
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;

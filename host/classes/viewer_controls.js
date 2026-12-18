@@ -466,7 +466,7 @@ function setupFilterOrder(list,items,saved,changed){
   const groups=new Map();
   let drag=null;
   function render(){
-    const counts={solver:0,position:0,imu:0};
+    const counts={solver:0,position:0,imu:0,network:0};
     for(const m of items){
       m.name.textContent=(++counts[m.group])+' · '+m.title;
       groups.get(m.group).append(m.row);
@@ -510,7 +510,7 @@ function setupFilterOrder(list,items,saved,changed){
   for(const m of items){
     if(!groups.has(m.group)){
       const heading=document.createElement('h3');
-      heading.textContent={solver:'Solver 필터링',position:'측위 결과에 대한 필터링',imu:'IMU 필터링'}[m.group];
+      heading.textContent={solver:'Solver 필터링',position:'측위 결과에 대한 필터링',imu:'IMU 필터링',network:'CIR 신경망'}[m.group];
       const box=document.createElement('div');
       groups.set(m.group,box);
       list.append(heading,box);
@@ -518,7 +518,7 @@ function setupFilterOrder(list,items,saved,changed){
     const row=m.row=document.createElement('div');
     row.className='filter-row';
     const label=document.createElement('label');
-    label.title=m.key;
+    label.title=m.group==='network'?m.key+'.py':m.key;
     m.check=document.createElement('input');
     m.check.type='checkbox';
     m.check.value=m.key;
@@ -526,7 +526,8 @@ function setupFilterOrder(list,items,saved,changed){
     m.name=document.createElement('span');
     m.time=document.createElement('output');
     m.time.title='평균 처리 시간';
-    label.append(m.check,m.name,m.time);
+    label.append(m.check,m.name);
+    if(m.group!=='network')label.append(m.time);
     const movable=items.some(target=>canMove(m,target));
     const handle=m.handle=document.createElement(movable?'button':'span');
     handle.className='filter-handle';

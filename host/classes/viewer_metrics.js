@@ -167,7 +167,7 @@ function renderRuntime(details,snapshot,anchors){
     .map(k=>[k,k.slice(prefix.length).replace(/\.py$/,'')]);
   const groups=[
     ['수신 보고 처리',anchors.map(name=>['report.'+name,name])],
-    ['동기화',[['synchronization.match','Sync 매칭'],['synchronization.sensors','원본 센서·추론 매칭']]],
+    ['동기화',[['synchronization.match','Sync 매칭'],['synchronization.clocks','시계 보정값 준비'],['synchronization.sensors','원본 센서·추론 매칭']]],
     ['분석 & 측위',[['positioning.prepare','거리 준비'],['positioning.solve','기본 좌표 계산'],
                   ['positioning.comparison','비교 좌표 계산']]],
     ['Solver 필터링',layerRows('solver.')],
@@ -183,7 +183,7 @@ function renderRuntime(details,snapshot,anchors){
   ];
   const networks=Object.entries(snapshot.networks??{});
   for(const [name] of networks){
-    const labels={queue:'큐 대기',decode:'I/Q 복원',predict:'모델 추론',output:'출력 검증',total:'전체 · 대기 포함'};
+    const labels={queue:'큐 대기',decode:'I/Q 복원',predict:'모델 추론',output:'출력 검증',total:'모델 전체'};
     const steps=layerRows('network.'+name+'.').map(([k,label])=>
       [k,labels[label]??label.replace(/^layer\.(\d+)\./,'전처리 $1 · ')]);
     groups.push(['CIR 신경망 · '+name,steps]);
@@ -193,7 +193,7 @@ function renderRuntime(details,snapshot,anchors){
     tables.push(['신경망 처리 현황',['모델','대기·실행','완료','생략','실패'],
       networks.map(([name,v])=>[name+(v.enabled?'':' · 꺼짐'),
         ...['pending','completed','dropped','failed'].map(key=>metric(v[key],'건'))]),{},
-      '모델별로 받은 표본을 순서대로 처리합니다. 생략 건수에는 이전 버전의 로그도 표시됩니다.']);
+      '한 계산 스레드가 각 표본에 모델을 순차 적용합니다. 생략 건수에는 이전 버전의 로그도 표시됩니다.']);
     for(const [name,v] of networks){
       tables.push(['추론 출력 · '+name,['항목','값'],[
         ['파라미터',metric(Number.isFinite(v.parameter_bytes)?v.parameter_bytes/1e6:null,' MB',2)],
@@ -244,7 +244,7 @@ function renderCommunication(details,data){
   const values=ports.map(([name,port])=>['UWB '+name,...speeds(port.rx),...speeds(port.tx)]);
   values.unshift(['Raspberry Pi',...speeds(data.pi.tx),...speeds(data.pi.rx)]);
   const note=Object.keys(data.queues).length?
-    'Blink 조합 대기 '+metric(data.queues.blinks,'건')+' · 좌표 반영 대기 '+metric(data.queues.fixes,'건'):undefined;
+    'Blink 조합 대기 '+metric(data.queues.assembling??data.queues.blinks,'건')+' · 동기화 완료 버퍼 '+metric(data.queues.work??data.queues.fixes,'건'):undefined;
   const tables=[
     ['송수신 속도 · '+data.window_s+'초 이동 평균',
      ['장치','최소','최근 평균','최대','최소','최근 평균','최대'],values,{wide:true,groups:['송신','수신']}],
@@ -254,6 +254,13 @@ function renderCommunication(details,data){
     ['Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],
      ports.map(([name,port])=>[name,...[0,1,2,3].map(index=>metric(port.buffers?.[index],'B'))]),{},note]
   ];
+  const q=data.queues;
+  if(q.work!=null){
+    tables.push(['Blink 처리',['항목','건수'],[
+      ['조합 대기','assembling'],['동기화 완료 버퍼','work'],['최대 대기','peak'],['BINLOG 쓰기 대기','writer'],
+      ['좌표 완료','complete'],['측위 미결합','unpaired'],['추론 누락으로 제외','rejected']
+    ].map(([label,key])=>[label,metric(q[key],'건')]),{},'계산 중인 관측의 수신 후 경과 시간 '+metric(q.busy_ms,' ms')]);
+  }
   const t=data.timing;
   if(t){
     const us=value=>metric(value,' µs',1);
@@ -272,10 +279,12 @@ function renderCommunication(details,data){
     for(const i of [1,2]){
       tables.push(['수신 처리 · '+(i===1?'평균':'최대'),['단계',...names],
         steps.map(([key,label])=>[label,...names.map(name=>us(t.stages[name]?.[key]?.[i]))]),{wide:true},
-        i===1?'청크 처리는 잠금 대기와 보고 처리를 포함합니다. 단계별 시간은 중복됩니다.':undefined]);
+        i===1?'청크 처리에는 보고 해석과 동기화가 포함됩니다.':undefined]);
     }
     const host=[['synchronization.match','Sync 매칭'],['positioning.prepare','거리 계산'],
-                ['positioning.solve','좌표 계산'],['positioning.chain','측위 필터']];
+                ['positioning.solve','좌표 계산'],['positioning.chain','측위 필터'],
+                ['blink.compute','Blink 계산 전체'],
+                ['blink.receive_to_output','최초 수신 → 처리 종료']];
     tables.push(['동기화·측위 · 직전 집계',['단계','실행','평균'],
       host.map(([key,label])=>{
         const row=t.stages.host?.[key];
