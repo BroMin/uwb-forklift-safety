@@ -231,6 +231,15 @@ canvas[tabindex]:active{cursor:grabbing}
 .cir-plot{position:relative;min-height:0}
 .cir-plot canvas{position:absolute;inset:0;width:100%;height:100%}
 .cir-power{flex-basis:100%;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cir-inference{display:flex;flex:1 0 100%;flex-wrap:wrap;gap:2px 10px;align-items:center;font-size:11px;
+  color:var(--accent);font-variant-numeric:tabular-nums}
+.cir-inference:empty{display:none}
+.cir-inference span{white-space:nowrap}
+.cir-inference .warn{color:var(--warn);font-weight:bold}
+.cir-inference .pad{font-size:10px;color:var(--muted)}
+#cae-control::after{content:"";width:17px;border-top:2px dashed var(--message)}
+#cir header #cae-control[hidden]{display:none}
+#cir .graph-options{flex-wrap:wrap;row-gap:4px}
 .cir-panel .graph-caption,.imu-panel .graph-caption{flex-wrap:wrap;gap:2px 6px}
 .cir-panel h3,.imu-panel h3,#twr-palette{min-width:0;max-width:100%}
 @container (max-width:280px){
@@ -462,6 +471,7 @@ b{font-weight:500;color:var(--strong)}
       <h2 id=cir-title><span class=graph-tag></span> CIR 크기 · 표본 번호</h2>
       <div class=graph-options>
         <label title="모든 앵커의 CIR 선 색상을 통일합니다"><input id=cir-color-sync type=checkbox aria-label="CIR 색상 통일"> 색상 통일</label>
+        <label id=cae-control hidden title="LOS로 학습한 CAE가 복원한 진폭을 원래 크기로 환산한 점선입니다."><input type=checkbox checked id=cae-wave> CAE 복원</label>
         <label><input id=cir-sync type=checkbox> X축 연동</label>
       </div>
     </header>
@@ -608,7 +618,7 @@ for(const id of ['map-mode','map-origin','speed','imu-mode','twr-series','observ
   if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
   select.addEventListener('change',()=>saveOption(id,select.value));
 }
-for(const id of ['show-axes','show-predicted','show-unpredicted','show-filtered','imu-sync','cir-sync','observation-sync']){
+for(const id of ['show-axes','show-predicted','show-unpredicted','show-filtered','imu-sync','cir-sync','cae-wave','observation-sync']){
   const checkbox=document.getElementById(id);
   if(typeof viewOptions[id]==='boolean')checkbox.checked=viewOptions[id];
   checkbox.addEventListener('change',()=>saveOption(id,checkbox.checked));
@@ -989,6 +999,8 @@ imuColorSync.onchange=()=>{
   refreshImuColors();
 };
 const cirSection=document.getElementById('cir');
+const caeWave=document.getElementById('cae-wave');
+caeWave.onchange=()=>drawCir(sensorFrame.server_time);
 const cirSync=document.getElementById('cir-sync');
 const cirColorSync=document.getElementById('cir-color-sync');
 cirColorSync.checked=mapStyle.cirColorSync===true;
@@ -1002,7 +1014,7 @@ const cirPanels=sensorAnchors.map(name=>{
   const panel=document.createElement('figure');
   panel.className='graph-panel cir-panel';
   panel.innerHTML='<figcaption class="graph-caption"><h3><span><span class="graph-tag">태그</span> → '+name+'</span></h3><span class="graph-meta">수신 대기</span>'+
-    '<span class="cir-power">RSL — · FSL —</span></figcaption>'+
+    '<span class="cir-power">RSL — · FSL —</span><span class="cir-inference"></span></figcaption>'+
     '<div class="cir-plot"><canvas width="380" height="150" role="img" aria-label="'+name+' CIR 그래프"></canvas></div>';
   cirSection.append(panel);
   const title=panel.querySelector('h3');
@@ -1014,7 +1026,7 @@ const cirPanels=sensorAnchors.map(name=>{
     lastCirView=view;
     drawCir(sensorFrame.server_time);
   },{horizontalOnly:true});
-  return {name,canvas,color,meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
+  return {name,canvas,color,inference:panel.querySelector('.cir-inference'),meta:panel.querySelector('.graph-meta'),power:panel.querySelector('.cir-power'),
           row:null,values:null,peak:0,view};
 });
 cirColorSync.onchange=()=>{
@@ -1420,6 +1432,29 @@ function showBlink(meta,row,clock,source=''){
   meta.textContent=source+'Blink '+blink+(age>=2?' · '+age.toFixed(1)+'초 전':'');
   meta.classList.toggle('stale',age>=2);
 }
+function drawInference(node,result){
+  const parts=[];
+  if(result?.message)parts.push([result.message,'',false]);
+  else if(result){
+    const p=result.probability;
+    if(Number.isFinite(p)){
+      parts.push(['CNN · NLOS '+(p*100).toFixed(1)+'%','CNN의 NLOS 분류 점수 · 현장 교정 전',p>=.5]);
+    }
+    if(Number.isFinite(result.mae)){
+      parts.push(['CAE MAE · '+result.mae.toFixed(4)+(result.anomaly?' 초과':''),
+        '정규화 진폭 복원 MAE · 공개 LOS 기준 '+result.threshold.toFixed(5)+' · 확률이 아닙니다.',result.anomaly]);
+    }
+    if(!parts.length)parts.push(['추론 대기','',false]);
+    if(result.offset<0)parts.push(['패딩 '+(-result.offset),'첫 경로 앞에서 부족한 표본을 0으로 채운 개수',false,'pad']);
+  }
+  while(node.children.length>parts.length)node.lastChild.remove();
+  parts.forEach(([text,title,warning,cls],i)=>{
+    const label=node.children[i]??node.appendChild(document.createElement('span'));
+    if(label.textContent!==text)label.textContent=text;
+    if(label.title!==title)label.title=title;
+    label.className=warning?'warn':(cls??'');
+  });
+}
 function drawCir(clock){
   if(cirSection.hidden)return;
   const peak=Math.max(10,...cirPanels.map(panel=>panel.peak));
@@ -1431,7 +1466,8 @@ function drawCir(clock){
   const sharedMin=sharedRelative?Math.min(...sharedStarts):0;
   const sharedMax=sharedRelative?Math.max(...received.map((panel,i)=>sharedStarts[i]+panel.values.length-1)):CIR_MAX_SAMPLES-1;
   const dbm=value=>Number.isFinite(value) && value<0?value.toFixed(2)+' dBm':'—';
-  for(const {name,canvas,color,meta,power,row,values,view} of cirPanels){
+  const overlay=getComputedStyle(document.documentElement).getPropertyValue('--message');
+  for(const {name,canvas,color,inference,meta,power,row,values,view} of cirPanels){
     const ctx=canvas.getContext('2d');
     const cropped=Number.isInteger(row?.fp_index_q6);
     const relative=cirSync.checked?sharedRelative:cropped;
@@ -1452,6 +1488,7 @@ function drawCir(clock){
     const different=signal && (off || signal.blink_seq!==row?.blink_seq);
     const seq=different?' · Blink '+signal.blink_seq.toString(16).padStart(2,'0').toUpperCase():'';
     power.textContent='RSL '+dbm(rsl)+' · FSL '+dbm(fsl)+seq;
+    drawInference(inference,off?null:row?.nlos);
     if(off || !values)continue;
     clipPlot(ctx,plot);
     ctx.strokeStyle=color.value;
@@ -1462,6 +1499,24 @@ function drawCir(clock){
       else ctx.moveTo(X(start),Y(amplitude));
     });
     ctx.stroke();
+    const result=row.nlos;
+    if(caeWave.checked && result?.wave){
+      // 첫 경로 기준으로 정렬한 신경망 입력 구간만 역정규화한다. 패딩에는 선을 그리지 않는다.
+      const left=Math.max(0,result.offset);
+      const right=Math.min(values.length,result.offset+result.length);
+      const slice=values.subarray(left,right);
+      const low=Math.min(...slice),scale=Math.max(...slice)-low;
+      ctx.strokeStyle=overlay;
+      ctx.lineWidth=1.7;
+      ctx.setLineDash([5,3]);
+      ctx.beginPath();
+      for(let i=left;i<right;i++){
+        const y=Y(low+scale*result.wave[i-result.offset]);
+        if(i===left)ctx.moveTo(X(start+i),y);
+        else ctx.lineTo(X(start+i),y);
+      }
+      ctx.stroke();
+    }
     ctx.restore();
   }
 }
@@ -1565,6 +1620,7 @@ const filterError=document.getElementById('filter-error');
 const recordedButton=document.getElementById('filter-recorded');
 const filterModules=FILTER_CATALOG_JSON;
 const networkModules=NETWORK_CATALOG_JSON;
+document.getElementById('cae-control').hidden=!networkModules.some(m=>m.key==='cae_nlos');
 const filterColumn=document.getElementById('filters');
 const diagnostics=document.getElementById('filter-diagnostics');
 const validityText=document.getElementById('signal-validity'),ekfText=document.getElementById('range-ekf');
@@ -2300,6 +2356,7 @@ async function tick(){
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
     url.searchParams.set('observations','1');
+    if(networkModules.length)url.searchParams.set('inference','1');
     url.searchParams.set('tag',detailMac());
     if(tagSelect.value==='all')url.searchParams.set('all','1');
     const incremental=latestFrame.tag_mac===detailMac() &&

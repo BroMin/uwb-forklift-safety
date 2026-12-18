@@ -29,6 +29,8 @@ from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payl
 from ..filters import FilterChain, filter_groups, load_filters
 from ..stages.loading import load_stage
 from ..filters.base import CIR_HISTORY, match_cir
+from ..networks import Observation
+from ..networks._nlos import FIRST, LENGTH
 from ..networks.runtime import Networks
 
 
@@ -369,7 +371,16 @@ class WebViewer:
         self.controls = controls if self.live else None
         self.performance = performance
         started = time.monotonic_ns()
-        self.networks = Networks(getattr(config, 'neural_networks', []) if self.live else [], performance)
+        files = getattr(config, 'neural_networks', [])
+        preview = [k for k in files if k in ('cnn_nlos.py', 'cae_nlos.py')]
+        self.networks = Networks(files if self.live else preview, performance)
+        self.preview_models = {key[:-3]: self.networks.runners[key[:-3]] for key in preview}
+        self._waiting = {}
+        self._replay_lock = threading.Lock()
+        self._preview_log = None
+        if self.live:
+            for runner in self.preview_models.values():
+                runner.on_complete = self._preview_ready
         if performance is not None and self.networks.runners:
             performance.observe('startup.networks', started, time.monotonic_ns())
         self.system_status = SystemStatus() if self.live else None
@@ -416,10 +427,62 @@ class WebViewer:
             self._tags[mac] = TagHistory(self._trail, self.performance)
         return self._tags[mac]
 
+    def _preview_ready(self, source):
+        """이미 응답한 프레임의 추론이 늦게 완료되면 다음 조회를 깨운다."""
+        with self._updates:
+            if self._waiting.get((source.mac, source.anchor)) == source:
+                self._graph_revision += 1
+                self._updates.notify_all()
+
+    def _cir_preview(self, state, history=None):
+        """화면용 사본에 동일한 태그·앵커·시각의 추론만 붙인다. 재생할 때만 동기 실행한다."""
+        active = {key: runner for key, runner in self.preview_models.items() if runner.enabled}
+        if not active:
+            return
+        mac = state['tag_mac']
+        for name, row in state['cir'].items():
+            if 'rx_ts40' not in row or 'blink_seq' not in row:
+                continue
+            source = Observation.from_row(mac, name, row)
+            first = row['fp_index_q6']//64-row['sample_start'] if 'fp_index_q6' in row else None
+            if first is None or first < 0 or len(row['iq48_base64'])//8-first < LENGTH-FIRST:
+                state['cir'][name] = dict(row, nlos={'message': '첫 경로 정보와 뒤 100표본 필요'})
+                continue
+            results = {key: runner.lookup(source) for key, runner in active.items()}
+            if history is None:
+                for key, runner in active.items():
+                    if results[key] is None:
+                        results[key] = runner.run(source, row)
+            elif None in results.values():
+                self._waiting[mac, name] = source
+                # 최신 파형에 이전 판정을 붙이지 않는다. 최대 100 ms 내의 완성된 쌍만 함께 표시한다.
+                for old in reversed(history._recent_cir[name]):
+                    if row['wall_s']-old['wall_s'] > .1:
+                        break
+                    if old is row or old['wall_s'] > row['wall_s'] or 'fp_index_q6' not in old:
+                        continue
+                    prev = Observation.from_row(mac, name, old)
+                    ready = {key: runner.lookup(prev) for key, runner in active.items()}
+                    if all(ready.values()):
+                        row, results = old, ready
+                        first = row['fp_index_q6']//64-row['sample_start']
+                        break
+            else:
+                self._waiting.pop((mac, name), None)
+            output = dict(offset=first-FIRST, length=LENGTH)
+            if cnn := results.get('cnn_nlos'):
+                output['probability'] = float(cnn.values['nlos'])
+            if cae := results.get('cae_nlos'):
+                output.update(mae=float(cae.values['mae']), threshold=float(cae.values['threshold']),
+                              anomaly=bool(cae.values['anomaly']),
+                              wave=[round(float(x), 5) for x in cae.values['wave']])
+            state['cir'][name] = dict(row, nlos=output)
+
     def set_networks(self, selection):
         """이미 로드된 모델만 활성화한다. 이전 요청의 늦은 결과는 폐기한다."""
         with self._updates:
             self.networks.select(selection)
+            self._waiting.clear()
             self._graph_revision += 1
             self._updates.notify_all()
             return dict(selection=selection)
@@ -684,6 +747,14 @@ class WebViewer:
         if query.get('all') == ['1']:
             options['all_tags'] = True
         state = playback.snapshot(seconds, **options)
+        if query.get('inference') == ['1'] and self.preview_models:
+            with self._replay_lock:
+                if self._preview_log is not playback:
+                    self._preview_log = playback
+                    for runner in self.preview_models.values():
+                        runner.results.clear()
+                        runner.cached_bytes = 0
+                self._cir_preview(state)
         if 'filters' in query:
             playback.apply_filters(state, json.loads(query['filters'][0]), self.config, self.filter_modules,
                                    solver=self.solver, since=options.get('imu_since'))
@@ -797,6 +868,8 @@ class WebViewer:
                                  comparison_bad=tag._comparison_bad)
                 state.update(tag_mac=mac, tags=sorted(self._tags),
                              latest_tags={k: history._points[-1] for k, history in self._tags.items() if history._points})
+                if query.get('inference') == ['1']:
+                    self._cir_preview(state, tag)
                 if incremental:
                     state['graph_revision'] = self._graph_revision
             if include_metrics and metrics_after != self._performance_revision:

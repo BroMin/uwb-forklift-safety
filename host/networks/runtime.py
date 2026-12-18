@@ -30,6 +30,7 @@ class Runner:
         self.revision = 0
         self.closed = False
         self.thread = None
+        self.on_complete = None
 
     def submit(self, source, row):
         """태그·앵커 조합마다 아직 시작하지 않은 가장 최신 표본 하나만 보관한다."""
@@ -64,7 +65,9 @@ class Runner:
                 if self.closed:
                     return
                 _, (source, row, queued, revision) = self.pending.popitem(last=False)
-            self.run(source, row, queued, revision)
+            result = self.run(source, row, queued, revision)
+            if result is not None and self.on_complete:
+                self.on_complete(source)
 
     def _measure(self, stage, start):
         end = monotonic_ns()
