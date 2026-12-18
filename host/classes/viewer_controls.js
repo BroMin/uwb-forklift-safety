@@ -8,7 +8,9 @@ class CanvasView {
     this.transform={scale:1,dx:0,dy:0};
     this.drag=null;
     canvas.tabIndex=0;
+    canvas.setAttribute('aria-description','클릭 또는 Tab으로 선택한 뒤 휠로 확대·축소합니다. Esc로 선택을 해제합니다.');
     canvas.addEventListener('wheel',event=>{
+      if(document.activeElement!==canvas || !event.deltaY)return;
       event.preventDefault();
       const [x,y]=this.location(event);
       const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?100:1);
@@ -17,6 +19,7 @@ class CanvasView {
     },{passive:false});
     canvas.addEventListener('pointerdown',event=>{
       if(event.button!==0)return;
+      canvas.focus({preventScroll:true});
       this.drag={id:event.pointerId,position:this.location(event)};
       canvas.setPointerCapture(event.pointerId);
     });
@@ -35,6 +38,7 @@ class CanvasView {
     canvas.addEventListener('dblclick',()=>this.reset());
     canvas.addEventListener('keydown',event=>{
       const offsets={ArrowLeft:[-20,0],ArrowRight:[20,0],ArrowUp:[0,-20],ArrowDown:[0,20]};
+      if(event.key==='Escape'){canvas.blur();return;}
       if(event.key==='0')this.reset(false);
       else if(event.key==='+' || event.key==='=' || event.key==='-'){
         this.zoom(canvas.width/2,canvas.height/2,event.key==='-'?1/1.25:1.25);
@@ -107,7 +111,8 @@ function setupChartStorage(views,rotation,options,saveOption){
        saved.scale>=.25 && saved.scale<=32 && Math.abs(saved.x)<=100 && Math.abs(saved.y)<=100){
       view.transform={scale:saved.scale,dx:saved.x*canvas.width,dy:view.horizontalOnly?0:saved.y*canvas.height};
     }
-    canvas.addEventListener('wheel',()=>{
+    canvas.addEventListener('wheel',event=>{
+      if(!event.defaultPrevented)return;
       clearTimeout(timer);
       timer=setTimeout(save,180);
     },{passive:true});
