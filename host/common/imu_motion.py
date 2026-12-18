@@ -11,7 +11,6 @@ from ..filters.imu import ImuFilters
 
 ZERO_SECONDS = .8
 MAX_GAP_S = .25
-MAX_MOTION_S = 3.
 MG_TO_MPS2 = 9.80665 / 1000
 
 
@@ -57,7 +56,7 @@ class ImuMotion:
         self.wall = self.stamp = self.filtered = self.zero = None
         self.calibration = []
         self.elapsed = 0.
-        self.expired = False
+        self.waiting_for_position = False
 
     def set_zero(self, xyz):
         """정지 평균 [mg]을 중력·바이어스 기준으로 삼고 적분 상태를 초기화한다."""
@@ -65,7 +64,7 @@ class ImuMotion:
         self.layers = self.filters.layers(self.zero)
         self.velocity = self.previous = (0., 0., 0.)
         self.moving = self.tilt = self.quiet = 0.
-        self.expired = False
+        self.waiting_for_position = False
         self.calibration.clear()
 
     def update(self, row):
@@ -92,7 +91,7 @@ class ImuMotion:
             self.performance.observe(f'imu.{self.source}.speed', filtered, finished)
 
     def _speed(self, raw, dt):
-        if self.expired:
+        if self.waiting_for_position:
             return None
         if self.zero is None:
             self.elapsed += dt
@@ -107,7 +106,7 @@ class ImuMotion:
             self.set_zero(zero)
             return 0.
 
-        #[2]: 큰 자세 변화나 장시간 적분은 신뢰할 수 없어 새 정지 기준을 기다린다.
+        #[2]: 큰 자세 변화가 감지되면 새 정지 기준을 기다린다.
         x, y, z = self.filtered
         ax, ay, az = x-self.zero[0], y-self.zero[1], z-self.zero[2]
         change = hypot(ax, ay, az)
@@ -119,11 +118,7 @@ class ImuMotion:
             self.moving += dt
         if self.tilt >= (.15 if change > 200 else .75):
             self.zero = None
-            self.expired = self.require_position_after_tilt
-            return None
-        if self.moving > MAX_MOTION_S:
-            # 등속 이동 중인 장치를 정지로 오인하지 않도록 수동 영점을 기다린다.
-            self.expired = True
+            self.waiting_for_position = self.require_position_after_tilt
             return None
 
         #[3]: 사다리꼴 적분. 가속도가 작아도 이미 속력이 있으면 등속 구간을 유지한다.
@@ -172,7 +167,7 @@ class TagMotion(ImuMotion):
         self.recent.append((wall, row['xyz_mg']))
         while self.recent[0][0] < start:
             self.recent.popleft()
-        if not self.expired and (self.zero is None or self.moving < .3):
+        if not self.waiting_for_position and (self.zero is None or self.moving < .3):
             return
         if wall < self.next_check or self.recent[0][0] > start+.11:
             return

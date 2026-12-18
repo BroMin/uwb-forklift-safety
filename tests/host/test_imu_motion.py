@@ -9,7 +9,7 @@ from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
-from host.common.imu_motion import ImuMotion, board_speed
+from host.common.imu_motion import ImuMotion, TagMotion, board_speed
 
 
 CONFIG = parse_run_config(DEFAULT_RUN_CONFIG)
@@ -37,16 +37,22 @@ class ImuTests(unittest.TestCase):
                     self.assertAlmostEqual(row['speed_mps'], .49033, places=3)
             self.assertEqual(row['speed_mps'], 0.)
 
-    def test_long_coast_requires_new_zero(self):
-        motion = ImuMotion()
-        for i in range(280):
-            row = sample(i, 100 if 50 <= i < 75 else 0)
-            motion.update(row)
-        self.assertIsNone(row['speed_mps'])
-        motion.set_zero((0, 0, 1000))
-        row = sample(280)
-        motion.update(row)
-        self.assertEqual(row['speed_mps'], 0.)
+    def test_long_coast_keeps_speed_until_manual_zero(self):
+        for motion in (ImuMotion(), TagMotion()):
+            with self.subTest(sensor=motion.source):
+                # 1초 정지 후 0.5초 동안 650 mg로 가속하고 14.5초 등속 이동한다.
+                for i in range(801):
+                    row = sample(i, 650 if 50 <= i < 75 else 0)
+                    if isinstance(motion, TagMotion):
+                        motion.update_tag(row, [], {})
+                    else:
+                        motion.update(row)
+                    if i >= 100:
+                        self.assertAlmostEqual(row['speed_mps'], 3.187, places=3)
+                motion.set_zero((0, 0, 1000))
+                row = sample(801)
+                motion.update(row)
+                self.assertEqual(row['speed_mps'], 0.)
 
     def test_tilt_and_missing_samples_break_integration(self):
         motion = ImuMotion()
