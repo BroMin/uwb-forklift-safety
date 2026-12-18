@@ -143,11 +143,14 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
             # 시작 전 도착한 바이트도 읽고, 이미 비운 버퍼의 지연 알림은 건너뛴다.
             if not waiting:
                 continue
+        if monitor is not None:
+            read_start = time.monotonic_ns()
         chunk = connection.read(min(waiting or 1, 65536))
+        if monitor is not None:
+            read_end = time.monotonic_ns()
+            monitor.received(len(chunk), waiting, read_start, read_end)
         if metrics is not None:
             metrics.received(role, len(chunk), started)
-        if monitor is not None:
-            monitor.received(len(chunk), waiting)
         if not chunk:
             continue
         *lines, tail = (pending + chunk).split(b"\n")
@@ -177,6 +180,8 @@ def serial_report_lines(connection, stop, *, monitor=None, metrics=None, role=No
             dropping = True
         pending = b"" if dropping else tail
         if monitor is not None:
+            # yield로 넘긴 보고의 처리와 잠금 대기까지 포함한 청크 한 건의 소요 시간.
+            monitor.observe('dispatch', read_end, time.monotonic_ns())
             monitor.assembled(len(pending))
 
 

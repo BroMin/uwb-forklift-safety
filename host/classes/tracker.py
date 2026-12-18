@@ -69,6 +69,7 @@ class Tracker:
         self.tag_clock = None                    # (t4 원시값, 마스터의 Blink 수신 시각, 연속 t4)
         self.tmodel = []
         self.tsync  = deque(maxlen=400)
+        self.sync_peak = 0
 
         #[3]: 태그별 Blink 결합 상태와 측위 결과
         self._init_blinks(scheduled=False)
@@ -126,6 +127,7 @@ class Tracker:
         started = time.monotonic_ns()
         unmatched = self.synchronizer.match(self.tx, pending, model)
         self.performance.observe('synchronization.match', started, time.monotonic_ns())
+        self.sync_peak = max(self.sync_peak, len(unmatched))
         return unmatched
 
     def on_lstn(self, name, raw, lstn, rsl, *, fsl=None, received_ns=None):

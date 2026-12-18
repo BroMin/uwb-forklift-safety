@@ -245,12 +245,42 @@ function renderCommunication(details,data){
   values.unshift(['Raspberry Pi',...speeds(data.pi.tx),...speeds(data.pi.rx)]);
   const note=Object.keys(data.queues).length?
     'Blink 조합 대기 '+metric(data.queues.blinks,'건')+' · 좌표 반영 대기 '+metric(data.queues.fixes,'건'):undefined;
-  updateMetricTables(details,[
+  const tables=[
     ['송수신 속도 · '+data.window_s+'초 이동 평균',
      ['장치','최소','최근 평균','최대','최소','최근 평균','최대'],values,{wide:true,groups:['송신','수신']}],
-    ['수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','측위 보고','IMU 포함 Blink'],
-     ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))])],
+    ['수신 빈도 · 최근 '+data.window_s+'초',['앵커','CIR','Blink 보고','IMU 포함 Blink'],
+     ports.map(([name,port])=>[name,...[0,1,2].map(index=>metric(port.reports?.[index],'건/s',1))]),{},
+     '모든 태그의 보고를 합산합니다. IMU 포함 Blink는 표본 수가 아닌 보고 건수입니다.'],
     ['Pi 수신 버퍼',['앵커','J20 대기','J20 최대','줄 조립','조립 최대'],
      ports.map(([name,port])=>[name,...[0,1,2,3].map(index=>metric(port.buffers?.[index],'B'))]),{},note]
-  ]);
+  ];
+  const t=data.timing;
+  if(t){
+    const us=value=>metric(value,' µs',1);
+    const ms=value=>metric(value/1000,' ms',2);
+    const names=ports.map(([name])=>name);
+    tables.push(['J20 읽기 · 직전 집계',['앵커','읽기','평균 간격','최대 간격'],
+      names.map(name=>{
+        const s=t.stages[name];
+        return [name,metric(s?.read?.[0]??0,'회'),ms(s?.interval?.[1]),ms(s?.interval?.[2])];
+      }),{},'집계 '+metric(t.span_s,'초',2)+' · 데이터가 들어온 읽기 시작 시각 기준, 수신 대기 포함']);
+    if(t.buffers)tables.push(['J20 대기 · 직전 집계',['앵커','4,095B 이상','마지막 읽기 후'],
+      names.map(name=>[name,metric(t.buffers[name]?.[1],'회'),metric(t.buffers[name]?.[2],' ms',1)]),
+      {},'읽기 직전 대기량이 4,095B 이상이었던 횟수입니다.']);
+    const steps=[['read','읽기'],['dispatch','청크 처리'],['lock_wait','잠금 대기'],['lock_hold','잠금 보유'],
+                 ['position','측위 보고'],['cir','CIR'],['anchor_imu','앵커 IMU'],['tag_imu','태그 IMU']];
+    for(const i of [1,2]){
+      tables.push(['수신 처리 · '+(i===1?'평균':'최대'),['단계',...names],
+        steps.map(([key,label])=>[label,...names.map(name=>us(t.stages[name]?.[key]?.[i]))]),{wide:true},
+        i===1?'청크 처리는 잠금 대기와 보고 처리를 포함합니다. 단계별 시간은 중복됩니다.':undefined]);
+    }
+    const host=[['synchronization.match','Sync 매칭'],['positioning.prepare','거리 계산'],
+                ['positioning.solve','좌표 계산'],['positioning.chain','측위 필터']];
+    tables.push(['동기화·측위 · 직전 집계',['단계','실행','평균'],
+      host.map(([key,label])=>{
+        const row=t.stages.host?.[key];
+        return [label,metric(row?.[0]??0,'회'),us(row?.[1])];
+      }),{},'Sync 대기 합계 '+metric(t.sync_pending,'건')+' · 개별 대기열 최대 '+metric(t.sync_peak,'건')]);
+  }
+  updateMetricTables(details,tables);
 }

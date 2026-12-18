@@ -10,6 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -213,6 +214,10 @@ class SensorReportTests(unittest.TestCase):
             self.assertEqual(list(serial_report_lines(port, stop, monitor=monitor)), ['CIR: 1', 'SYNCM: 1'])
         self.assertEqual([call.args[0] for call in read.call_args_list], list(map(len, chunks)))
         self.assertEqual(monitor.sample()[0][0], sum(map(len, chunks)))
+        stages, _ = monitor.take_timing(time.monotonic_ns())
+        self.assertEqual(stages['read'][0], len(chunks))
+        self.assertEqual(stages['dispatch'][0], len(chunks))
+        self.assertEqual(stages['interval'][0], len(chunks)-1)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 시리얼 이벤트 전용')
     def test_windows_wait_cancels_timeout_and_reaps_pending_operation(self):

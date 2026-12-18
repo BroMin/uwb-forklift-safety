@@ -446,6 +446,7 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 - 이전 설정과 BINLOG의 `analyze_performance`, `performance_monitor`도 각각 호스트와 UWB 계측 설정으로 읽는다. 같은 항목의 새 이름이 있으면 새 값을 우선한다.
 - `uwb_performance_monitor`는 기본 꺼짐이다. 켜면 J20으로 연결된 앵커와 선택적 태그에 `PERF 1`을 전송한다. `host_performance_monitor`와 `save_logs`는 독립 설정이다. 종료 시 `PERF 0`을 보낸다.
 - `save_performance_logs`는 기본 `false`다. UWB 계측 중에는 저장을 꺼도 콘솔과 웹에서 1초 단위 통계를 볼 수 있다. `save_logs`가 관리하는 일반 BINLOG와 그 안의 요약 통계는 이 설정의 영향을 받지 않는다.
+- `host_performance_monitor`와 `save_performance_logs`를 켜면 `data/performance/<실행시각>/j20_timing.csv`에 약 1초마다 수신·연산 시간을 기록한다. 호스트만 측정할 때는 `uwb_performance_monitor`를 끈다. 이 경우 모듈 계측 패킷을 보내지 않는다.
 - `uwb_performance_monitor`와 `save_performance_logs`가 모두 `true`일 때만 실시간 실행에서 `data/performance/<실행시각>/`에 설정, 장치 응답, 원본 바이너리 2개를 기록하고 정상 종료 시 CSV와 `report.md`를 생성한다. 앵커의 `queued_us`는 DW 드라이버 ISR 진입부터 해당 Blink의 마지막 보고를 USB 큐에 넣기까지의 시간이다. 안테나 수신 시작이나 Pi 도착 시각과 구분한다.
 - J20의 실시간 데이터는 UW1과 PM2로 전송한다. 상태 조회와 설정 응답은 텍스트다. 기존 로그의 TXTS, LSTN, Base64 CIR은 계속 읽을 수 있다.
 
@@ -504,6 +505,20 @@ RX는 호스트가 받은 바이트, TX는 시리얼 드라이버가 받아들�
 앵커별 수신 빈도에는 유효 CIR, 태그 Blink 보고, 가속도 표본이 포함된 Blink를 표시한다.
 CIR은 같은 Blink 수신에서 만든 별도 J20 보고이며, 가속도 표본은 Blink 안에 들어 있다.
 버퍼 표는 호스트의 J20 수신 대기와 줄 조립에 남은 바이트의 최근 관측값과 최댓값을 보여준다.
+보고 빈도는 모든 태그의 합계다. 예를 들어 Sync 50 ms에서 태그 2대가 매번 응답하면 앵커별로 초당 40건을 받는다.
+
+**통신 · J20** 아래쪽의 읽기·수신 처리·동기화 표와 터미널의 `[J20]` 행은 직전 집계 구간 기준이다.
+구간 길이는 약 1초이며 호스트가 바쁘면 길어질 수 있다. CSV의 `elapsed_s`는 수신 시작부터 경과한 초, `span_s`는 실제 집계 구간이다.
+
+- `read`는 바이트를 받은 읽기 호출만 센다. `interval`은 연속된 두 읽기 시작 시각의 차이로 입력 대기도 포함한다.
+  `waiting_bytes`는 직전 읽기 전 대기량, `reads_ge_4095`는 구간 중 4,095 B 이상 대기한 읽기 횟수다. 마지막 읽기 이후 경과 시간으로 오래된 값을 구분한다.
+- `dispatch`는 읽은 바이트를 나눠 보고를 처리하고 다음 읽기를 준비하기까지의 시간이다.
+  `lock_wait`와 `lock_hold`는 보고별 공통 센서 잠금 대기와 보유 시간이다. 처리 시간은 서로 겹치므로 더하지 않는다.
+- `position`은 TX/RX 등 보고 해석과 측위 처리, `tag_imu`는 중복 확인을 포함한 태그 IMU 처리,
+  `anchor_imu`와 `cir`은 UW1 보고별 처리 시간이다. CIR에는 신경망 입력 등록까지만 포함한다.
+- `sync_pending`은 집계 시점에 남은 Sync 대기 건수 합계, `sync_peak`는 개별 대기열에 매칭 후 남은 건수의 구간 최대다.
+  `host` 행은 Sync 매칭, 거리 계산, 좌표 계산, 필터 실행의 누적 통계 차이로 구한 평균이라 최댓값이 비어 있다.
+  `mean_us`와 `max_us`는 단조 시계로 측정한 경과 시간이며 CPU 점유 시간과 다르다.
 
 후속 처리 구현은 `process(position, config)`에서 `wall_s`, `blink_seq`, `x`, `y`,
 `master_distance_m`을 읽고, 표시 문구 `status`와 보조 위치 `marker`를 선택해 반환한다.

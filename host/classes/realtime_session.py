@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import asdict, replace
+from datetime import datetime
 import sys
 import threading
 import time
@@ -49,58 +50,86 @@ def handle_anchor_report(name: str, line: str | bytes, tracker: Tracker,
     """
     if not line:
         return
+    if monitor is not None:
+        waiting = time.monotonic_ns()
     with sensors.lock:
-        #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
-        if isinstance(line, bytes) and line[0] in (wire.CIR, wire.ACCEL):
-            if sensors.record_binary(name, line):
-                if monitor is not None:
-                    monitor.cir_report()
-                return 'cir'
-            return
-        is_cir = isinstance(line, str) and line.startswith(('CIR: ', 'CIR2: '))
-        if is_cir:
-            if line == 'CIR: 1':
-                print(f'[{name}] CIR 수집 켜짐')
-            elif sensors.record_cir(name, line):
-                if monitor is not None:
-                    monitor.cir_report()
-                return 'cir'
-
-        #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
-        if isinstance(line, str) and line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
-            return
-
-        #[3]: 원시 보고와 측위 입력의 순서를 맞춰 기록
-        if logger is not None:
-            logger.record_raw(name, line)
-        if is_cir:
-            return
-
-        #[4]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
-        received = process_position_report(name, line, tracker, received_ns=received_ns, metrics=metrics)
-        if received is None:
-            return
-        ts, frame, rsl, fsl = received
-        mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
-        if not TAG_MAC <= mac < 65535:
-            return
-        batch = wire.blink_header(frame)
-        if mac != TAG_MAC and not batch:
-            return
-        if metrics is not None:
-            metrics.blink(name, frame[2], mac)
-        primary = name == tracker.master
-        if primary and controls is not None and batch:
-            controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
-        elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
-            controls.observe_tag_period(*period)
-        sensors.record_signal(name, frame[2], rsl, fsl, mac)
-        has_imu = sensors.record_accel(name, ts, frame, primary=primary, header=batch)
         if monitor is not None:
-            monitor.blink_report(has_imu)
-        if (frame[:2] == [0x41, 0x88] and frame[3:7] == [0x26, 0, 0xff, 0xff]
-                and (len(frame) in (23, 31, 37, 39, 45) or batch)):
-            return 'blink'
+            acquired = time.monotonic_ns()
+        try:
+            return _process_report(name, line, tracker, sensors, logger, received_ns, monitor, controls, metrics)
+        finally:
+            if monitor is not None:
+                finished = time.monotonic_ns()
+                monitor.observe('lock_wait', waiting, acquired)
+                monitor.observe('lock_hold', acquired, finished)
+
+
+def _process_report(name, line, tracker, sensors, logger, received_ns, monitor, controls, metrics):
+    """센서 잠금 안에서 J20 보고 한 건을 처리한다. received_ns는 수신 시각 [ns]."""
+    #[1]: 유효한 CIR은 센서 레코드로 한 번만 저장
+    if isinstance(line, bytes) and line[0] in (wire.CIR, wire.ACCEL):
+        if monitor is not None:
+            started = time.monotonic_ns()
+        is_wave = sensors.record_binary(name, line)
+        if monitor is not None:
+            monitor.observe('cir' if line[0] == wire.CIR else 'anchor_imu', started, time.monotonic_ns())
+        if is_wave:
+            if monitor is not None:
+                monitor.cir_report()
+            return 'cir'
+        return
+    is_cir = isinstance(line, str) and line.startswith(('CIR: ', 'CIR2: '))
+    if is_cir:
+        if line == 'CIR: 1':
+            print(f'[{name}] CIR 수집 켜짐')
+        elif sensors.record_cir(name, line):
+            if monitor is not None:
+                monitor.cir_report()
+            return 'cir'
+
+    #[2]: 앵커 자체 가속도는 수신한 태그 가속도와 별도로 기록
+    if isinstance(line, str) and line.startswith('ANCHORIMU: ') and sensors.record_anchor_accel(name, line):
+        return
+
+    #[3]: 원시 보고와 측위 입력의 순서를 맞춰 기록
+    if logger is not None:
+        logger.record_raw(name, line)
+    if is_cir:
+        return
+
+    #[4]: TXTS·LSTN을 측위기에 전달하고 앵커별 태그 가속도를 한 번씩 해석
+    if monitor is not None:
+        started = time.monotonic_ns()
+    received = process_position_report(name, line, tracker, received_ns=received_ns, metrics=metrics)
+    if monitor is not None:
+        monitor.observe('position', started, time.monotonic_ns())
+    if received is None:
+        return
+    ts, frame, rsl, fsl = received
+    mac = frame[I_MAC] | (frame[I_MAC + 1] << 8)
+    if not TAG_MAC <= mac < 65535:
+        return
+    batch = wire.blink_header(frame)
+    if mac != TAG_MAC and not batch:
+        return
+    if metrics is not None:
+        metrics.blink(name, frame[2], mac)
+    primary = name == tracker.master
+    if primary and controls is not None and batch:
+        controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
+    elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
+        controls.observe_tag_period(*period)
+    sensors.record_signal(name, frame[2], rsl, fsl, mac)
+    if monitor is not None:
+        started = time.monotonic_ns()
+    has_imu = sensors.record_accel(name, ts, frame, primary=primary, header=batch)
+    if monitor is not None:
+        if has_imu:
+            monitor.observe('tag_imu', started, time.monotonic_ns())
+        monitor.blink_report(has_imu)
+    if (frame[:2] == [0x41, 0x88] and frame[3:7] == [0x26, 0, 0xff, 0xff]
+            and (len(frame) in (23, 31, 37, 39, 45) or batch)):
+        return 'blink'
 
 
 def reader(serial, port: str, name: str, tr: Tracker, stop: threading.Event,
@@ -324,6 +353,7 @@ class RealtimeSession:
         self.performance = performance
         self.metrics = None
         self.communication = None
+        self.timing_log = None
         self.postprocessor = postprocessor
         self.view = None
         self.tag_views = {}
@@ -497,6 +527,8 @@ class RealtimeSession:
         heat = f'{temp:.1f}°C' if temp is not None else '미지원'
         ram = f'{system["ram_used"] / total * 100:.1f}%' if total else '—'
         lines.append(f'          시스템 CPU {load}  RAM {ram}  온도 {heat}')
+        if self.communication is not None and self.communication.timing:
+            lines.append(self.communication.summary())
         if self.metrics is not None:
             for name in ('cpu_pct', 'cpu_temp_c', 'ram_used', 'ram_total'):
                 if system[name] is not None:
@@ -553,10 +585,25 @@ class RealtimeSession:
         if modules:
             snapshot['modules'] = modules
         if self.communication is not None:
-            snapshot['communication'] = self.communication.snapshot(now_ns=started)
-            with self.tracker.lock:
-                snapshot['communication']['queues'] = {'blinks': len(self.tracker.ready),
-                                                         'fixes': len(self.tracker.fixes)}
+            previous = self.communication.timing
+            snapshot['communication'] = self.communication.snapshot(now_ns=started, durations=snapshot.get('durations'))
+            timing = self.communication.timing
+            tr = self.tracker
+            with tr.lock:
+                tags = tr.by_mac.values()
+                snapshot['communication']['queues'] = dict(blinks=sum(len(tag.ready) for tag in tags),
+                                                           fixes=sum(len(tag.fixes) for tag in tags))
+                if timing is not previous:
+                    timing['sync_pending'] = sum(map(len, tr.psync.values())) + sum(len(tag.tsync) for tag in tags)
+                    timing['sync_peak'] = max(tag.sync_peak for tag in tags)
+                    for tag in tags:
+                        tag.sync_peak = 0
+            if timing is not previous and self.timing_log is not None:
+                try:
+                    self.communication.write_timing(self.timing_log)
+                except OSError as error:
+                    self.timing_log = None
+                    print(f'J20 계측 기록 중단 ({error})', file=sys.stderr)
         if measure and self.performance is not None:
             self.performance.observe('performance.snapshot', started, time.monotonic_ns())
         self.viewer.publish_performance(snapshot)
@@ -639,6 +686,13 @@ class RealtimeSession:
                     self.metrics = PerformanceMonitor()
                 self.tracker.metrics = self.metrics
                 resources.callback(self.metrics.close)
+            if self.performance is not None and self.config.save_performance_logs:
+                directory = (self.metrics.path if self.save_metrics else
+                             LOG_DIR.parent / 'performance' / datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / 'j20_timing.csv'
+                self.timing_log = resources.enter_context(path.open('x', encoding='utf-8', newline=''))
+                print(f'J20 수신 계측 {path}')
             if self.config.save_logs:
                 started = time.monotonic_ns() if self.performance is not None else None
                 self.logger = self.recording.open(
