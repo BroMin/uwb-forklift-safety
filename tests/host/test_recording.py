@@ -34,6 +34,27 @@ from host.stages.defaults import DistanceStatus, NoPostProcessing
 
 
 class SessionLoggerTests(unittest.TestCase):
+    def test_binlog_writer_drains_in_order_and_reports_errors(self):
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                log.start_writer()
+                for i in range(512):
+                    log.record_raw('RX1', str(i))
+                    if i == 250:
+                        log.flush()
+            with log.path.open('rb') as stream:
+                read_log_header(stream)
+                self.assertEqual([int(r.payload) for _, r in read_records(stream)], list(range(512)))
+            log = Logger(directory, config)
+            log.start_writer()
+            log.stream.close()
+            log.record_raw('RX1', 'closed')
+            with self.assertRaises(ValueError):
+                log.flush()
+            with self.assertRaises(ValueError):
+                log.close()
+
     def test_position_postprocessor_reaches_live_view_and_replay(self):
         config = parse_run_config(DEFAULT_RUN_CONFIG)
         tracker = Tracker(0., 0., config, lambda _: (1., 2.))

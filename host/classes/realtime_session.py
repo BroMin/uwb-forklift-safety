@@ -715,6 +715,8 @@ class RealtimeSession:
                 self.sensors.on_tag_batch = self.viewer.publish_tag_batch
                 self.sensors.on_binary_cir = self.viewer.publish_binary_cir
             resources.callback(self.sensors.close)
+            if isinstance(self.logger, Logger):
+                self.logger.start_writer()
             self.viewer.system_status.snapshot()
             self.print_start(registered.get('TAG'), tag_port)
             if self.metrics is not None and tag_port is None:
