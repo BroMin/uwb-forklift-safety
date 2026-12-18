@@ -90,9 +90,9 @@ class SolverFilters(unittest.TestCase):
     def test_two_groups_and_distinct_frames(self):
         modules = load_filters(CFG.filters)
         chain = FilterChain(CFG.filters[::-1], CFG, modules)
-        self.assertEqual(chain.solver_keys, ['signal_quality.py', 'range_kalman.py',
-                                             'range_imu_kalman.py', 'cir_wls.py', 'nlos_wls.py', 'range_ekf.py'])
-        self.assertEqual(chain.position_keys, ['kalman.py', 'imu_kalman.py'])
+        self.assertEqual(chain.solver_keys, ['signal_quality.py', 'cir_wls.py', 'nlos_wls.py',
+                                             'range_imu_kalman.py', 'range_kalman.py', 'range_ekf.py'])
+        self.assertEqual(chain.position_keys, ['imu_kalman.py', 'kalman.py'])
         seen = []
 
         class Ranges(SolverFilter):
@@ -133,7 +133,7 @@ class SolverFilters(unittest.TestCase):
     def test_all_modules_and_replay(self):
         viewer = WebViewer(CFG)
         viewer.set_filters(CFG.filters[::-1])
-        self.assertEqual(viewer.filters.selection, CFG.filters)
+        self.assertEqual(viewer.filters.selection[-2:], ['imu_kalman.py', 'kalman.py'])
         with TemporaryDirectory() as directory:
             with closing(Logger(directory, CFG)) as log:
                 for i in range(10):
@@ -155,7 +155,7 @@ class SolverFilters(unittest.TestCase):
             self.assertEqual(len(live['filtered']), 10)
             replay = WebViewer(CFG, playback=LogPlayback(log.path))
             for t in (1., .025, 1.):
-                state = replay.snapshot(t, query={'filters': [json.dumps(CFG.filters)]})
+                state = replay.snapshot(t, query={'filters': [json.dumps(CFG.filters[::-1])]})
                 self.assertIsNone(state['filters']['error'])
                 n = 2 if t < .1 else 10
                 self.assertEqual(state['blink'], None if n == 2 else live['blink'])

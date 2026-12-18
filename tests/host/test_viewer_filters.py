@@ -20,6 +20,8 @@ from host.classes.web_viewer import WebViewer
 from host.common.config import DEFAULT_RUN_CONFIG, load_startup_config, parse_run_config
 from host.common.constants import CNT_M
 from host.filters import load_filters
+from host.filters.position import PositionFilter
+from host.filters.solver import SolverFilter
 
 
 CONFIG = parse_run_config(DEFAULT_RUN_CONFIG)
@@ -72,7 +74,7 @@ class ViewerFilterTests(unittest.TestCase):
         with patch('host.filters.import_module', side_effect=modules) as loader:
             viewer = WebViewer(config)
             self.assertIn(b'Z module', viewer.page({}))
-            self.assertEqual(viewer.set_filters(['a.py', 'z.py'])['selection'], config.filters)
+            self.assertEqual(viewer.set_filters(['a.py', 'z.py'])['selection'], ['a.py', 'z.py'])
             viewer.set_filters([])
             viewer.set_filters(['z.py'])
             with self.assertRaises(ValueError):
@@ -123,6 +125,56 @@ class ViewerFilterTests(unittest.TestCase):
         self.assertNotIn('filtered', off)
         self.assertEqual((off['rows'], off['comparison_rows']), (4, 4))
 
+    def test_reordering_resets_live_state_and_recomputes_playback(self):
+        class Double(PositionFilter):
+            def process(self, frame):
+                return replace(frame, xy_m=(2*frame.xy_m[0], frame.xy_m[1]))
+
+        modules = dict(self.modules, double=('두 배', Double))
+        first = ['counter.py', 'double']
+        second = first[::-1]
+        with closing(WebViewer(CONFIG, filter_modules=modules)) as live:
+            self.viewer = live
+            live.set_filters(first)
+            self.assertEqual(self.publish()['result'][0], 4)
+            self.assertEqual(self.publish(3)['result'][0], 4)
+            self.assertEqual(live.set_filters(first)['revision'], 1)
+            self.assertEqual(self.publish()['result'][0], 6)
+            self.assertEqual(live.set_filters(second)['revision'], 2)
+            self.assertEqual(self.publish()['result'][0], 3)
+            self.assertEqual(self.publish(3)['result'][0], 3)
+            state = live.snapshot(query={'all': ['1']})
+            self.assertEqual(state['filters']['selection'], second)
+            self.assertEqual((state['rows'], state['filtered_rows']), (3, 1))
+            self.assertEqual(len(state['other_trails'][3]['filtered']), 1)
+
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, CONFIG)) as log:
+                for i in range(2):
+                    log.record_fix(100.+i, i, 1., 2., 3., [0.]*3, [-70.]*4, 0, 0)
+            with closing(WebViewer(CONFIG, playback=LogPlayback(log.path), filter_modules=modules)) as replay:
+                for selection, expected in [(first, [4, 6]), (second, [3, 4]), (first, [4, 6])]:
+                    snapshot = replay.snapshot(1, query={'filters': [json.dumps(selection)]})
+                    self.assertEqual(snapshot['filters']['selection'], selection)
+                    self.assertEqual([p[1] for p in snapshot['filtered']], expected)
+
+    def test_solver_execution_uses_requested_order(self):
+        class Add(SolverFilter):
+            def process(self, frame):
+                return replace(frame, ranges_m=tuple(d+.1 for d in frame.ranges_m))
+
+        class Scale(SolverFilter):
+            def process(self, frame):
+                return replace(frame, ranges_m=tuple(d*2 for d in frame.ranges_m))
+
+        modules = {'add': ('거리 이동', Add), 'scale': ('거리 배율', Scale)}
+        with closing(WebViewer(CONFIG, filter_modules=modules)) as viewer:
+            self.viewer = viewer
+            viewer.set_filters(['add', 'scale'])
+            self.assertAlmostEqual(self.publish()['result'][2], 6.2)
+            viewer.set_filters(['scale', 'add'])
+            self.assertAlmostEqual(self.publish()['result'][2], 6.1)
+
     def test_order_ranges_and_sensor_copies(self):
         seen = []
 
@@ -141,8 +193,8 @@ class ViewerFilterTests(unittest.TestCase):
 
         keys = ['range', 'fusion', 'other', 'position', 'second']
         modules = {key: (key, type('Probe', (Probe,), {'key': key})) for key in keys}
-        self.viewer = WebViewer(CONFIG, filter_modules=modules)
-        self.viewer.set_filters(list(reversed(keys)))
+        self.viewer = WebViewer(CONFIG, filter_modules=dict(reversed(list(modules.items()))))
+        self.viewer.set_filters(keys)
         self.viewer.publish_tag_batch(2, 'RX1', [dict(wall_s=99, xyz_mg=[1, 2, 3]), dict(wall_s=101, xyz_mg=[0]*3)])
         self.viewer.publish_anchor_batch('RX2', [dict(wall_s=99, xyz_mg=[4, 5, 6])])
         self.viewer.publish_binary_cir(2, 'RX2', dict(wall_s=101))

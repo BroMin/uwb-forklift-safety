@@ -26,7 +26,7 @@ from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M,
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, recent_zero
 from ..common.serial import tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
-from ..filters import FilterChain, filter_groups, load_filters
+from ..filters import FilterChain, filter_groups, load_filters, solver_phase
 from ..stages.loading import load_stage
 from ..filters.base import CIR_HISTORY, match_cir
 from ..networks import Observation
@@ -406,7 +406,8 @@ class WebViewer:
         self._thread  = None
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
-        catalog = [dict(key=k, title=self.filter_modules[k][0], group=group)
+        catalog = [dict(key=k, title=self.filter_modules[k][0], group=group,
+                        phase=solver_phase(self.filter_modules[k][1]) if group == 'solver' else 'position')
                    for group, keys in (('solver', solver_keys), ('position', position_keys)) for k in keys]
         settings = {'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,

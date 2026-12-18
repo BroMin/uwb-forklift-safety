@@ -1,4 +1,4 @@
-"""호스트 시작 시 run.config 순서로 모듈을 읽고 실행 중에는 사용 여부만 바꾼다."""
+"""호스트 시작 시 등록한 모듈만 사용하고 적용한 순서대로 각 단계의 필터를 실행한다."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -44,23 +44,28 @@ def load_filters(files):
     return modules
 
 
+def solver_phase(cls):
+    """신호 검사, 거리 처리, 좌표를 요구하는 처리 순서로 분류한다."""
+    if getattr(cls, 'needs_solution', False):
+        return 'solution'
+    return 'signal' if getattr(cls, 'check_signals', False) else 'range'
+
+
 def filter_groups(selection, modules):
     """실시간·로그 재생·설정 창에서 동일한 두 필터 목록을 사용한다."""
     if (not isinstance(selection, list) or any(not isinstance(k, str) or k not in modules for k in selection)
             or len(set(selection)) != len(selection)):
         raise ValueError('시작할 때 불러온 필터만 한 번씩 선택할 수 있습니다.')
-    enabled = set(selection)
     solver, position = [], []
-    for key, (_, cls) in modules.items():
-        if key not in enabled:
-            continue
+    for key in selection:
+        cls = modules[key][1]
         if issubclass(cls, SolverFilter) or getattr(cls, 'solver_input', False):
             solver.append(key)
         else:
             position.append(key)
     # 신호 검증은 거리 갱신 전, 초기 좌표가 필요한 EKF는 거리 갱신 후 실행한다.
-    solver.sort(key=lambda k: (getattr(modules[k][1], 'needs_solution', False),
-                               not getattr(modules[k][1], 'check_signals', False)))
+    phases = ('signal', 'range', 'solution')
+    solver.sort(key=lambda k: phases.index(solver_phase(modules[k][1])))
     # 두 가중치를 결합할 때는 신경망이 기존 CIR 가중치를 낮추는 순서를 유지한다.
     if 'cir_wls.py' in solver and 'nlos_wls.py' in solver and solver.index('nlos_wls.py') < solver.index('cir_wls.py'):
         solver.remove('nlos_wls.py')
