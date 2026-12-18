@@ -358,8 +358,13 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 
 `./realtime.sh` 또는 `./view_log.sh`를 실행하면 저장소 루트의 `run.config`를 읽는다. 파일이 없으면
 [코드에 정의된 기본값](host/common/config.py)으로 생성하고 재실행 안내를 출력한 뒤 종료한다. `run.config`를 확인하고
-다시 실행하면 편집한 설정을 읽는다. `run.config`는 각 기기에만 저장한다. 기존 버전에서 업데이트할 때
-사용 중인 설정값이 있으면 `git pull` 전에 별도로 복사해 둔다.
+다시 실행하면 편집한 설정을 읽는다. `run.config`는 각 기기에만 저장한다.
+
+`git pull` 후 `realtime.py`를 실행하면 기존 설정을 검증한 뒤 빠진 선택 항목과 `stages`의 누락된 단계만
+기본값으로 채워 저장하고 바로 실행한다. 기존 좌표·보정값과 태그별 지연 목록은 유지한다.
+이전 계측 설정 `analyze_performance`와 `performance_monitor`는 각각 `host_performance_monitor`와
+`uwb_performance_monitor`의 초깃값으로 사용한다. 두 이름이 모두 있으면 새 이름의 값이 우선한다.
+`view_log.py`는 기존 설정 파일을 갱신하지 않는다.
 
 기본 설정의 주요 항목은 다음과 같다.
 

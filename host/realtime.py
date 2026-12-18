@@ -41,7 +41,7 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     try:
-        config = load_startup_config(RUN_CONFIG)
+        config = load_startup_config(RUN_CONFIG, update_missing=True)
     except (OSError, ValueError, np.linalg.LinAlgError) as error:
         parser.exit(1, f'실행 설정 읽기 실패 ({RUN_CONFIG}): {error}\n')
     if config is None:

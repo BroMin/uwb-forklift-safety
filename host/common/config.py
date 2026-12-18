@@ -4,6 +4,9 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
 
 from .constants import ANCHOR_ROLES
 from .serial import unique_json_keys
@@ -83,20 +86,50 @@ def load_run_config(path: Path | None = None) -> RunConfig:
     return parse_run_config(config)
 
 
-def load_startup_config(path: Path) -> RunConfig | None:
-    """path의 실행 설정을 읽는다. 파일을 새로 만들면 재실행을 안내하고 None을 반환한다."""
+def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfig | None:
+    """실행 설정을 읽고 요청 시 누락된 선택 항목을 보충한다. 최초 생성 시에는 재실행을 안내한다."""
     try:
-        return load_run_config(path)
+        source = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         default = json.dumps(DEFAULT_RUN_CONFIG, ensure_ascii=False, indent=4) + "\n"
+        try:
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(default)
+        except FileExistsError:
+            return load_run_config(path)
+        print(f"기본 실행 설정을 생성했습니다 ({path}). 설정을 확인한 뒤 프로그램을 다시 실행하세요.")
+        return None
 
+    # 필수 배치와 보정값을 먼저 검증하고, 이전 계측 키의 값도 그대로 이어받는다.
+    raw = json.loads(source, object_pairs_hook=unique_json_keys)
+    config = parse_run_config(raw)
+    if not update_missing:
+        return config
+    updated = DEFAULT_RUN_CONFIG | raw
+    updated["host_performance_monitor"] = config.host_performance_monitor
+    updated["uwb_performance_monitor"] = config.uwb_performance_monitor
+    # stages는 단계별로 보충한다. tag_delays_us는 사용자가 지정한 태그 목록을 유지한다.
+    updated["stages"] = DEFAULT_RUN_CONFIG["stages"] | config.stages
+    if updated == raw:
+        return config
+    config = parse_run_config(updated)
+    content = json.dumps(updated, ensure_ascii=False, indent=4, allow_nan=False) + "\n"
+
+    # 같은 파일시스템에서 쓰기를 마친 뒤 교체해 저장 실패 시에도 원본을 유지한다.
+    target = path.resolve()
     try:
-        with path.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(default)
-    except FileExistsError:
-        return load_run_config(path)
-    print(f"기본 실행 설정을 생성했습니다 ({path}). 설정을 확인한 뒤 프로그램을 다시 실행하세요.")
-    return None
+        with TemporaryDirectory(dir=target.parent, prefix=".run.config.") as directory:
+            temporary = Path(directory) / target.name
+            temporary.write_text(content, encoding="utf-8")
+            shutil.copymode(target, temporary)
+            if target.read_text(encoding="utf-8-sig") != source:
+                raise ValueError("실행 중 설정 파일이 변경됐습니다. 다시 실행하세요.")
+            temporary.replace(target)
+    except OSError as error:
+        print(f"누락된 설정을 이번 실행에만 적용합니다. 저장 실패 ({path}) {error}", file=sys.stderr)
+    else:
+        print(f"누락된 실행 설정을 추가했습니다 ({path}).")
+    return config
 
 
 def parse_run_config(config: dict) -> RunConfig:
