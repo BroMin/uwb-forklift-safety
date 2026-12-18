@@ -83,9 +83,9 @@ canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background
 canvas[tabindex]{touch-action:none;cursor:grab}
 canvas[tabindex]:focus{outline:2px solid var(--accent);outline-offset:-2px}
 canvas[tabindex]:active{cursor:grabbing}
-#map,#ts{width:100%}
+#map,.observation-chart{width:100%}
 #map{flex:3 1 0;min-height:0}
-#ts,.imu-chart{height:100%;min-height:0}
+.observation-chart,.imu-chart{height:100%;min-height:0}
 .graph-caption{display:flex;align-items:baseline;justify-content:space-between;gap:4px 10px;min-width:0}
 .graph-caption :is(h2,h3){font-size:14px;font-weight:600;margin:0}
 .graph-tag{color:var(--accent);overflow-wrap:anywhere}
@@ -95,7 +95,8 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-panel canvas{border:0;border-radius:0}
 #position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
 #position-title{margin-right:auto}
-#timing{display:grid;min-width:0;grid-template-rows:auto auto minmax(150px,1fr);gap:8px}
+#timing{display:grid;min-width:0;grid-template-rows:auto auto minmax(440px,1fr) auto;gap:8px;overflow-y:auto;
+  scrollbar-width:thin;scrollbar-color:var(--outline) transparent;container-type:inline-size}
 #timing .graph-caption{flex-wrap:wrap}
 #blink-panel{font-size:13px;font-variant-numeric:tabular-nums}
 #blink-times{display:grid;grid-template-columns:auto 1fr;gap:9px 4px;margin:12px 0;padding:10px 0;
@@ -104,9 +105,25 @@ canvas[tabindex]:active{cursor:grabbing}
 #blink-times dd{text-align:right;margin:0;font:13px ui-monospace,monospace}
 #blink-distance{font-size:18px;color:var(--accent)}
 #blink-note{display:block;margin-top:6px;color:var(--muted);white-space:pre-line;line-height:16px;min-height:32px}
-#twr-series{max-width:100%;font-size:12px}
-#twr-panel{min-width:0;display:grid;grid-template-rows:auto minmax(0,1fr)}
-#twr-panel .line-palette{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+#blink-panel summary{display:flex;justify-content:space-between;gap:4px;align-items:center;cursor:pointer}
+#blink-panel summary::before{content:'▸';color:var(--muted)}
+#blink-panel[open] summary::before{content:'▾'}
+#blink-panel summary strong{margin-right:auto}
+#observation-tools{display:flex;gap:5px;align-items:center;font-size:12px;flex-wrap:wrap}
+#observation-tools select{min-width:0;flex:auto;cursor:pointer;padding:4px}
+#observation-tools label{display:flex;align-items:center;gap:4px;color:var(--secondary)}
+#observation-tools input{margin:0;accent-color:var(--accent)}
+#observation-tools [hidden]{display:none}
+#observation-tools #twr-series{width:100%}
+#observation-hint{color:var(--muted);font-size:11px;line-height:15px;width:100%;word-break:keep-all}
+#twr-palette:has(>button[hidden]):not(:has(>label:not([hidden]))){display:none}
+#observation-graphs{display:grid;grid-template-rows:repeat(4,minmax(0,1fr));gap:8px;min-height:0}
+.observation-panel{display:grid;min-height:0;grid-template-rows:auto minmax(0,1fr);gap:3px}
+.observation-panel output{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.observation-panel .graph-caption{align-items:center;gap:2px 6px}
+.observation-panel .graph-caption h3{font-size:12px}
+.observation-panel .graph-caption .line-palette{gap:4px}
+#timing:has(#twr-series option[value=raw]:checked) .observation-panel output{font-size:12px}
 #position-series{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px}
 #position-series label{display:flex;align-items:center;gap:5px;cursor:pointer}
 #position-series input{margin:0;accent-color:currentColor}
@@ -305,7 +322,7 @@ b{font-weight:500;color:var(--strong)}
 <div id=column-tools class=graph-caption>
   <div id=column-toggles role=group aria-label="표시할 열">
     <label><input type=checkbox checked aria-controls=position>위치</label>
-    <label><input type=checkbox checked aria-controls=timing>TX/RX·TWR</label>
+    <label><input type=checkbox checked aria-controls=timing>측위 관측값</label>
     <label><input type=checkbox checked aria-controls=imu>IMU</label>
     <label><input type=checkbox checked aria-controls=cir>CIR</label>
     <label><input type=checkbox checked id=toggle-filters aria-controls=filters>필터 설정 <span id=filter-state></span></label>
@@ -382,24 +399,34 @@ b{font-weight:500;color:var(--strong)}
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position
        aria-label="위치와 TX/RX 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <section id=timing aria-labelledby=timing-title>
-    <header class=graph-caption><h2 id=timing-title><span class=graph-tag></span> TX/RX · TWR</h2></header>
-    <div id=blink-panel class=graph-panel>
-      <div class=graph-caption><strong>원시 시각</strong><span id=blink-id class=graph-meta>대기 중</span></div>
+    <header class=graph-caption><h2 id=timing-title><span class=graph-tag></span> 관측값 · 최근 GRAPH_WINDOW_JSON초</h2></header>
+    <div id=observation-tools class=graph-caption>
+      <select id=twr-series aria-label="관측값 보정 단계">
+        <option value="raw">원시 시간차</option>
+        <option value="1">드리프트 보정 미적용</option>
+        <option value="0" selected>드리프트 보정 적용</option>
+        <option value="2">Solver 필터 적용</option>
+      </select>
+      <select id=observation-mode aria-label="관측값 표시 모드">
+        <option value=distance>거리</option><option value=time>시간</option>
+      </select>
+      <select id=distance-unit aria-label="거리 단위">
+        <option>mm</option><option>cm</option><option selected>m</option>
+      </select>
+      <select id=time-unit aria-label="시간 단위" hidden>
+        <option>count</option><option>ps</option><option selected>ns</option>
+      </select>
+      <label><input type=checkbox id=observation-sync>X축 연동</label>
+      <div id=observation-hint></div>
+      <div id=twr-palette class=line-palette></div>
+    </div>
+    <div id=observation-graphs></div>
+    <details id=blink-panel class=graph-panel>
+      <summary><strong>원시 시각</strong><span id=blink-id class=graph-meta>대기 중</span></summary>
       <dl id=blink-times></dl>
       <div class=graph-caption><span id=blink-master>마스터 TWR</span><strong id=blink-distance>—</strong></div>
       <small id=blink-note>장치별 40비트 카운터 · 시계 보정 전</small>
-    </div>
-    <figure id=twr-panel class=graph-panel>
-      <figcaption class=graph-caption>
-        <div class=line-palette id=twr-palette><h2>TWR 거리 · 최근 GRAPH_WINDOW_JSON초</h2></div>
-        <select id=twr-series aria-label="TWR 그래프 거리 선택">
-          <option value="0">드리프트 보정 적용</option>
-          <option value="1">드리프트 보정 미적용</option>
-          <option value="2">필터 적용</option>
-        </select>
-      </figcaption>
-      <canvas id=ts width=780 height=200 aria-label="TWR 거리 그래프"></canvas>
-    </figure>
+    </details>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=timing
        aria-label="TX/RX와 IMU 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
@@ -531,7 +558,11 @@ setupColumns(document.getElementById('wrap'));
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');
-const ts=document.getElementById('ts'), tc=ts.getContext('2d');
+const anchors=[MASTER,...SLAVES_JSON];
+const tickSeconds=TICK_SECONDS_JSON,tickMeters=TICK_METERS_JSON;
+const observationMode=document.getElementById('observation-mode');
+const observationSync=document.getElementById('observation-sync');
+const timeUnit=document.getElementById('time-unit'),distanceUnit=document.getElementById('distance-unit');
 const twrSeries=document.getElementById('twr-series');
 const positionSummary=document.getElementById('position-summary');
 const positionValues=document.getElementById('position-values');
@@ -562,17 +593,17 @@ const mapOrigin=document.getElementById('map-origin');
 const showAxes=document.getElementById('show-axes');
 const autoScale=document.getElementById('auto-scale');
 // 화면 설정만 복원한다. J20 제어값이나 재생·일시정지 상태는 저장하지 않는다.
-for(const id of ['map-mode','map-origin','speed','imu-mode','twr-series']){
+for(const id of ['map-mode','map-origin','speed','imu-mode','twr-series','observation-mode','time-unit','distance-unit']){
   const select=document.getElementById(id);
   if(Array.from(select.options).some(option=>option.value===viewOptions[id]))select.value=viewOptions[id];
   select.addEventListener('change',()=>saveOption(id,select.value));
 }
-for(const id of ['show-axes','show-predicted','show-unpredicted','show-filtered','imu-sync','cir-sync']){
+for(const id of ['show-axes','show-predicted','show-unpredicted','show-filtered','imu-sync','cir-sync','observation-sync']){
   const checkbox=document.getElementById(id);
   if(typeof viewOptions[id]==='boolean')checkbox.checked=viewOptions[id];
   checkbox.addEventListener('change',()=>saveOption(id,checkbox.checked));
 }
-for(const panel of sidebar.querySelectorAll('details[id]')){
+for(const panel of document.querySelectorAll('#sidebar details[id],#blink-panel')){
   if(typeof viewOptions[panel.id]==='boolean')panel.open=viewOptions[panel.id];
   panel.addEventListener('toggle',()=>{
     if(panel.open!==viewOptions[panel.id])saveOption(panel.id,panel.open);
@@ -623,7 +654,6 @@ const mapView=new CanvasView(map,drawPositions,{
     return true;
   }
 });
-const twrView=new CanvasView(ts,redrawTwr,{horizontalOnly:true});
 const predicted={toggle:document.getElementById('show-predicted'),label:'드리프트 보정 적용',index:0};
 const unpredicted={toggle:document.getElementById('show-unpredicted'),label:'드리프트 보정 미적용',index:1,comparison:true};
 const filtered={toggle:document.getElementById('show-filtered'),label:'필터 적용',index:2};
@@ -811,21 +841,16 @@ function redrawTwr(){
   blinkDistance.textContent=distance==null?'—':distance.toFixed(3)+' m';
   blinkNote.textContent=b?'시계 보정 전 · 40비트 카운트\n'+(b.sync_id==null?'':'Sync '+b.sync_id):
     (duration===null?'측위 시각 수신 대기':'이 시점에 원시 시각 기록 없음');
-  drawTs(positionSeries(sensorFrame,undefined,true).find(s=>s.index===Number(twrSeries.value)));
+  drawObservations();
 }
-twrSeries.onchange=()=>{
-  redrawTwr();
-  graphRevision=-1;
-  refresh();
-};
-const twrColor=linePicker(twrPalette,'twr','TWR 거리',imuColors[0],redrawTwr);
+const observationHint=document.getElementById('observation-hint');
 const resetTwr=document.createElement('button');
 resetTwr.textContent='위치 색상 사용';
 resetTwr.hidden=true;
 resetTwr.onclick=()=>{
-  delete mapStyle.lines[twrColor.name];
+  for(const panel of observationPanels)delete mapStyle.lines[panel.color.name];
   storeStyle();
-  redrawTwr();
+  drawObservations();
 };
 twrPalette.append(resetTwr);
 let referenceColor;
@@ -835,6 +860,46 @@ if(trueRange!==null){
   twrPalette.append(label);
   referenceColor=linePicker(label,'reference','TWR 기준',chartTheme.reference,redrawTwr);
 }
+let lastObservationView=null;
+const observationPanels=anchors.map((anchor,i)=>{
+  const figure=document.createElement('figure');
+  figure.className='graph-panel observation-panel';
+  const caption=document.createElement('figcaption'),palette=document.createElement('div');
+  caption.className='graph-caption';
+  palette.className='line-palette';
+  const title=document.createElement('h3'),value=document.createElement('output');
+  palette.append(title);
+  const color=linePicker(palette,'twr-'+anchor,anchor+' 관측값',imuColors[0],drawObservations);
+  caption.append(palette,value);
+  const canvas=document.createElement('canvas');
+  canvas.id=i?'ts-'+anchor:'ts';
+  canvas.className='observation-chart';
+  canvas.setAttribute('aria-label',anchor+' 관측값 그래프');
+  figure.append(caption,canvas);
+  document.getElementById('observation-graphs').append(figure);
+  const view=new CanvasView(canvas,()=>{
+    lastObservationView=view;
+    drawObservations();
+  },{horizontalOnly:true});
+  return {anchor,view,title,value,color,ctx:canvas.getContext('2d')};
+});
+function setObservationMode(){
+  const raw=twrSeries.value==='raw';
+  observationMode.value=raw?'time':viewOptions['observation-mode']??'distance';
+  if(!observationMode.value)observationMode.value='distance';
+  observationMode.disabled=raw;
+  distanceUnit.hidden=observationMode.value==='time';
+  timeUnit.hidden=!distanceUnit.hidden;
+  if(referenceColor)referenceColor.parentElement.hidden=distanceUnit.hidden;
+  drawObservations();
+}
+for(const select of [twrSeries,observationMode,timeUnit,distanceUnit])select.onchange=setObservationMode;
+observationSync.onchange=()=>{
+  linkXAxis(observationPanels,lastObservationView,observationSync.checked);
+  saveChartViews();
+  drawObservations();
+};
+setObservationMode();
 const imuSection=document.getElementById('imu');
 const imuMode=document.getElementById('imu-mode');
 const imuSync=document.getElementById('imu-sync');
@@ -974,7 +1039,7 @@ cirSync.onchange=()=>{
   drawCir(sensorFrame.server_time);
 };
 
-function positionSeries(frame,mac=frame.tag_mac??2,includeHidden=false){
+function positionSeries(frame,mac=frame.tag_mac??2){
   const bypass=frame.filtered===undefined;
   return [
     {...unpredicted,mac,color:tagColor(mac,1),points:frame.comparison??[],twr:frame.comparison_twr??[],rows:frame.comparison_rows??0,bad:frame.comparison_bad??0},
@@ -982,7 +1047,7 @@ function positionSeries(frame,mac=frame.tag_mac??2,includeHidden=false){
     {...filtered,mac,color:tagColor(mac,2),points:bypass?frame.pts:frame.filtered,
      twr:(bypass?frame.twr:frame.filtered_twr)??[],rows:(bypass?frame.rows:frame.filtered_rows)??0,
      bad:(bypass?frame.bad:frame.filtered_bad)??0}
-  ].filter(series=>includeHidden || series.toggle.checked);
+  ].filter(series=>series.toggle.checked);
 }
 
 function firstPositionSeries(visible){
@@ -1143,34 +1208,86 @@ function drawMap(visible){
 function mapOffscreen(x,y){
   return x<0 || x>map.width || y<0 || y>map.height;
 }
-function drawTs(series){
-  tc.clearRect(0,0,ts.width,ts.height);
-  twrColor.disabled=!series;
-  if(!series){resetTwr.hidden=true;return;}
-  syncLineColor(twrColor,'twr-'+series.mac+'-'+series.index,series.color);
-  resetTwr.hidden=!validColor(mapStyle.lines[twrColor.name]);
-  const rec=series.twr, end=sensorFrame.server_time;
-  const so=rec.map(p=>p[1]).sort((a,b)=>a-b);
-  let lo=so[Math.floor(so.length*0.02)]??0,hi=so[Math.floor(so.length*0.98)]??1;
-  if(trueRange!==null){lo=Math.min(lo,trueRange);hi=Math.max(hi,trueRange);}
-  const m=Math.max(0.05,(hi-lo)*0.15);lo-=m;hi+=m;
-  const plot=twrView.chart(58,ts.width-16,12,ts.height-22,-GRAPH_WINDOW,0,lo,hi);
-  const {X,Y}=plot;
-  drawTimeGrid(tc,plot,y=>y.toFixed(2)+'m');
-  clipPlot(tc,plot);
-  if(trueRange!==null){
-    tc.strokeStyle=referenceColor.value;tc.setLineDash([4,4]);
-    tc.beginPath();tc.moveTo(plot.left,Y(trueRange));tc.lineTo(plot.right,Y(trueRange));tc.stroke();
-    tc.setLineDash([]);
+// [호스트 시각, 태그 보정값, 앵커 보정값, 보정 거리, 직전 Sync 거리, 원시 카운트]
+function observationValue(row,i,source,time){
+  if(source==='raw')return row[5]?.[i]??null;
+  const ranges=row[source==='1'?4:3],d=ranges?.[i];
+  if(!time || d==null)return d??null;
+  // 마스터는 편도 거리에서 왕복량으로, 슬레이브는 마스터와의 도착 시간차로 되돌린다.
+  if(i===0)return row[1]==null?null:(2*d+row[1])/tickMeters;
+  return ranges[0]==null || row[2]==null?null:(d-ranges[0]-row[2])/tickMeters;
+}
+function drawObservations(){
+  if(timingColumn.hidden)return;
+  const source=twrSeries.value,raw=source==='raw',solver=source==='2';
+  const time=observationMode.value==='time',unit=time?timeUnit.value:distanceUnit.value;
+  const factor={count:1,ns:tickSeconds*1e9,ps:tickSeconds*1e12,m:1,cm:100,mm:1000}[unit];
+  const precision={count:raw?0:2,ns:3,ps:1,m:3,cm:1,mm:0}[unit];
+  const mac=sensorFrame.tag_mac??2,end=sensorFrame.server_time;
+  const bypass=solver && sensorFrame.solver_observations===undefined;
+  let rows=(solver && !bypass?sensorFrame.solver_observations:sensorFrame.observations)??[];
+  // 시각·거리차 없이 마스터 거리만 저장한 CSV도 재생한다.
+  if(!rows.length && !time && !raw && (!solver || bypass)){
+    const history=source==='1'?sensorFrame.comparison_twr:sensorFrame.twr;
+    rows=(history??[]).map(([stamp,d])=>[stamp,null,null,[d],[d]]);
   }
-  tc.strokeStyle=twrColor.value;tc.lineWidth=1.5;tc.beginPath();
-  rec.forEach(([stamp,d],i)=>i?tc.lineTo(X(stamp-end),Y(d)):tc.moveTo(X(stamp-end),Y(d)));
-  tc.stroke();
-  if(rec.length===1){
-    tc.fillStyle=twrColor.value;
-    tc.beginPath();tc.arc(X(rec[0][0]-end),Y(rec[0][1]),2.4,0,2*Math.PI);tc.fill();
+  const note=raw?'RX − 태그 TX · Y 눈금은 첫 값 대비':
+    bypass?'Solver 필터 꺼짐 · 보정값 표시':
+    time?(solver?'필터 거리에서 환산한 시각차':'고정 거리 보정값 적용 전 · 음수 가능'):
+    solver?'Solver에 사용한 앵커별 거리':'마스터 TWR · 나머지 TDoA 환산 거리';
+  if(observationHint.textContent!==note)observationHint.textContent=note;
+  const index=raw?0:Number(source);
+  let custom=false;
+  for(const [i,panel] of observationPanels.entries()){
+    const {anchor,view,title,value,color,ctx}=panel;
+    const key='twr-'+mac+'-'+source+(i?'-'+anchor:'');
+    syncLineColor(color,key,tagColor(mac,index));
+    custom ||= validColor(mapStyle.lines[key]);
+    const label=anchor+' · '+(raw?'RX−TX':time?(i?'도착 시간차':'왕복 시간차'):i?'TDoA':'TWR');
+    if(title.textContent!==label)title.textContent=label;
+    const {width,height}=view.canvas;
+    ctx.clearRect(0,0,width,height);
+    const data=new Float64Array(rows.length);
+    let lo=Infinity,hi=-Infinity,first=null;
+    for(let n=0;n<rows.length;n++){
+      const v=observationValue(rows[n],i,source,time);
+      if(!Number.isFinite(v)){data[n]=NaN;continue;}
+      first??=v;
+      const y=(raw?v-first:v)*factor;
+      data[n]=y;
+      lo=Math.min(lo,y);hi=Math.max(hi,y);
+    }
+    const last=rows.length?observationValue(rows.at(-1),i,source,time):null;
+    const text=Number.isFinite(last)?(last*factor).toFixed(precision)+' '+unit:
+      solver && !bypass && rows.length?'관측 제외':first==null?'데이터 없음':'관측 누락';
+    if(value.textContent!==text)value.textContent=text;
+    value.style.color=last==null?'var(--muted)':color.value;
+    if(first==null || width<90 || height<40)continue;
+    const reference=!i && !time && trueRange!==null?trueRange*factor:null;
+    if(reference!==null){lo=Math.min(lo,reference);hi=Math.max(hi,reference);}
+    const margin=Math.max((time?1:.005)*factor,(hi-lo)*.12);
+    const plot=view.chart(55,width-15,10,height-21,-GRAPH_WINDOW,0,lo-margin,hi+margin);
+    const digits=Math.min(precision+1,Math.max(0,Math.ceil(-Math.log10(hi-lo+2*margin))+1));
+    drawTimeGrid(ctx,plot,y=>Math.abs(y)>=1e5?y.toExponential(1):y.toFixed(digits));
+    clipPlot(ctx,plot);
+    if(reference!==null){
+      ctx.strokeStyle=referenceColor.value;ctx.setLineDash([4,4]);
+      ctx.beginPath();ctx.moveTo(plot.left,plot.Y(reference));ctx.lineTo(plot.right,plot.Y(reference));ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.strokeStyle=color.value;ctx.lineWidth=1.5;ctx.lineCap='round';ctx.beginPath();
+    let connected=false;
+    for(let n=0;n<data.length;n++){
+      if(!Number.isFinite(data[n])){connected=false;continue;}
+      const x=plot.X(rows[n][0]-end),y=plot.Y(data[n]);
+      if(!connected || rows[n][0]-rows[n-1][0]>.5)ctx.moveTo(x-.1,y);
+      ctx.lineTo(x,y);
+      connected=true;
+    }
+    ctx.stroke();
+    ctx.restore();
   }
-  tc.restore();
+  resetTwr.hidden=!custom;
 }
 function med(a){const b=[...a].sort((x,y)=>x-y);return b[b.length>>1];}
 function meanPower(frame,key){
@@ -1927,9 +2044,10 @@ pauseGraphs.onclick=()=>{
   if(!graphsPaused)drawLatestGraphs();
 };
 // 열 너비를 바꿔도 그래프 비율과 연동된 X축 이동량을 유지한다.
-const chartViews=new Map([mapView,twrView,...imuPanels.map(p=>p.view),...cirPanels.map(p=>p.view)]
+const chartViews=new Map([mapView,...observationPanels.map(p=>p.view),...imuPanels.map(p=>p.view),...cirPanels.map(p=>p.view)]
                          .map(view=>[view.canvas,view]));
 const saveChartViews=setupChartStorage(chartViews,rotation,viewOptions,saveOption);
+if(observationSync.checked)linkXAxis(observationPanels,null,true);
 if(imuSync.checked)linkXAxis(imuPanels,null,true);
 if(cirSync.checked)linkXAxis(cirPanels,null,true);
 const chartResize=new ResizeObserver(entries=>{
@@ -1946,7 +2064,7 @@ const chartResize=new ResizeObserver(entries=>{
     }
     canvas.width=width;
     canvas.height=height;
-    if(canvas===map || canvas===ts)position=true;
+    if(canvas===map || canvas.classList.contains('observation-chart'))position=true;
     else if(canvas.classList.contains('imu-chart'))imu=true;
     else cir=true;
   }
@@ -2036,6 +2154,10 @@ function drawLatestGraphs(){
 function mergeImu(frame,previous,since){
   const cutoff=frame.server_time-GRAPH_WINDOW;
   const merge=(oldRows=[],rows=[])=>oldRows.filter(row=>row.wall_s>=cutoff && row.wall_s<since).concat(rows);
+  for(const name of ['observations','solver_observations']){
+    if(!frame[name] || (name==='solver_observations' && previous.solver_revision!==frame.solver_revision))continue;
+    frame[name]=(previous[name]??[]).filter(row=>row[0]>=cutoff && row[0]<since).concat(frame[name]);
+  }
   frame.imu=merge(previous.imu,frame.imu);
   frame.board_speed=merge(previous.board_speed,frame.board_speed);
   for(const [name,series] of Object.entries(frame.anchor_imu??{})){
@@ -2069,6 +2191,8 @@ function advanceTime(clock){
   }
   latestFrame={...latestFrame,server_time:end,anchor_imu,imu:samples(latestFrame.imu),
                board_speed:samples(latestFrame.board_speed??[]),
+               observations:latestFrame.observations?.filter(recent),
+               solver_observations:latestFrame.solver_observations?.filter(recent),
                twr:latestFrame.twr.filter(recent),comparison_twr:latestFrame.comparison_twr?.filter(recent),
                filtered_twr:latestFrame.filtered_twr?.filter(recent)};
   frameClock=clock;
@@ -2117,6 +2241,7 @@ async function tick(){
   try{
     const url=new URL('/data',location.href);
     url.searchParams.set('imu','local');
+    url.searchParams.set('observations','1');
     url.searchParams.set('tag',detailMac());
     if(tagSelect.value==='all')url.searchParams.set('all','1');
     const incremental=latestFrame.tag_mac===detailMac() &&
