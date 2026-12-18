@@ -637,20 +637,62 @@ Solver 필터는 `SolverFilter`를 상속하고 `SolverFrame`의 `ranges_m`과 `
 `timing`이 있으면 `tx`, `rx`, `offsets`(태그·슬레이브 순), `sync_id`, `fsl_dbm`을 읽을 수 있다. 시각과 오프셋은 장치 카운트 단위다.
 
 센서가 필요하면 `Filter` 클래스에 `sensors = True`를 지정한다. `frame.sensors`의 `imu`와 `anchor_imu`는
-이전 관측 이후 최대 10초의 가속도(mg)를 담는다. `cir`은 관측 시각까지 확보한 최근 파형이다.
-같은 Blink의 파형은 `needs_cir = True`로 요청하고 `frame.sensors["blink_cir"]`에서 읽는다. 누락된 앵커는 `None`이다.
+이전 관측 이후 최대 10초의 원본 가속도 `xyz_mg`를 담는다. IMU 열의 저역통과 결과와 추정 속력은
+측위 필터 입력에서 제외한다. 거리와 좌표용 적응형 칼만은 각각 태그·앵커별로 별도의 전처리 이력을 유지한다.
+한 레이어의 센서 사본을 수정해도 다른 레이어의 입력은 바뀌지 않는다.
 
-각 모듈에서 원본과 저역통과 결과를 따로 선택해 읽을 수 있다. 뷰어 표시 선택은 필터 입력에 영향을 주지 않는다.
+`cir`에는 같은 Blink에서 일치한 앵커의 원본 파형만 들어간다. CIR만 필요하면 `needs_cir = True`를 선언하고
+`frame.sensors["blink_cir"]`에서 읽는다. 누락된 앵커는 `None`이다. 수신 시각이 있으면 40비트 카운트까지
+대조하고, 시각이 없는 기존 로그에서는 Blink 번호·시각 범위·RSL로 대조한다.
+
+#### CIR 신경망 모듈
+
+`run.config`의 기본 목록은 `"neural_networks": ["dummy_mlp.py"]`다. 비우면 모델을 로드하지 않는다.
+`host/networks/`에 모델 파일을 추가한 뒤 같은 목록에 파일명을 이어 적고 프로그램을 다시 시작한다.
+실시간 **필터 설정 → CIR 신경망**에서 시작 시 등록한 모델을 선택하고 **신경망 적용**을 누른다.
+체크 상태는 실행 중에만 유지된다. 측위 필터의 **모두 해제**는 신경망에 영향을 주지 않는다.
+
+- 기본 모델은 `dummy_mlp.npz`의 float32 파라미터 10,004,256바이트를 읽는다. 첫 경로 기준 128개 복소 표본을 정규화해
+  256 → 2,048 → 960 → 8 순으로 계산한다. 출력은 부하 시험용이며 기본 측위나 구역 판정에 사용하지 않는다.
+- 파일 상단에 `MODEL_NAME`을 두고 인자 없는 `Model` 클래스를 정의한다. 파일명에서 `.py`를 뺀 값이 모델 ID다.
+  `layers`의 첫 함수는 `CirInput`을 받고 이후 함수와 `predict`는 앞 단계의 반환값을 받는다.
+  전처리 함수가 없으면 `layers = ()`로 두고 `predict`가 직접 입력을 받는다.
+- 모델별 작업 스레드가 태그와 앵커를 공유한다. 시계열 상태가 필요한 모델은 `frame.source.mac`과
+  `frame.source.anchor`별로 이력을 관리한다. 대기 중인 같은 태그·앵커의 표본은 최신값으로 교체한다.
+- 아래 예시는 생성 파형과 점수를 함께 반환하는 **입출력 예시**다. 실제 생성기 대신 입력을 복사한다.
 
 ```python
-for sample in frame.sensors["imu"]:
-    raw = sample["xyz_mg"]
-    smooth = sample["xyz_filtered_mg"]
-    tag_speed = sample["speed_mps"]
-board_speed = frame.sensors["board_speed_mps"]
+MODEL_NAME = "CIR 파형 출력 예시"
+
+from . import Output
+
+class Model:
+    layers = ()
+    outputs = {"wave": Output("cir_iq", (None, 2)), "score": Output("probability", ())}
+
+    def predict(self, frame):
+        return {"wave": frame.iq.copy(), "score": 0.5}
 ```
 
-`frame.sensors["anchor_imu"]["RX1"]` 등에도 같은 표본 필드가 있다. 속력 단위는 m/s이며 추정할 수 없으면 `None`이다.
+`Output(kind, shape, unit)`에서 `()`는 스칼라, `(8,)`은 벡터, `(None, 2)`는 가변 길이 I/Q 파형이다.
+출력은 이름별로 유한한 숫자 배열이어야 하고 각각 최대 1 MiB다. 결과는 모델별로 최근 256개, 최대 16 MiB까지 보관한다.
+생성 파형은 원본을 덮어쓰지 않는다.
+
+Solver와 측위 결과 필터 양쪽에서 `needs_inference = True`를 선언하면 다음과 같이 읽을 수 있다.
+
+```python
+result = frame.inference.get("dummy_mlp", {}).get("RX1")
+if result is not None:
+    features = result.values["embedding"]
+```
+
+실시간 측위는 추론을 기다리지 않는다. 비활성화·지연·누락 시 해당 결과가 없을 수 있으므로 필터에서 처리한다.
+BINLOG 재계산 시에는 추론을 요청한 필터에 한해 현재 PC의 모델로 해당 CIR을 동기 실행한다.
+실시간 추론 완료 여부와 출력 텐서는 기록하지 않으므로 재계산 결과와 실시간 결과는 다를 수 있다.
+
+`host_performance_monitor`를 켜면 **성능 지표 → 호스트 → 런타임**에서 센서 매칭, 필터별 시간,
+거리 기반 재계산, IMU 처리, 모델별 큐 대기·전처리·추론·출력 검증과 생략·실패 건수를 볼 수 있다.
+필터 전체 시간에는 재계산이, 모델 전체 시간에는 큐 대기가 포함된다. 병렬 구간은 단순 합산하지 않는다.
 
 #### IMU와 단기 속력
 
