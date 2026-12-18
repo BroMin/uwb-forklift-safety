@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from host import scan_update_modules as diagnose
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 
 
 class UsbPort(SimpleNamespace):
@@ -30,6 +31,7 @@ class MockBoard:
         self.ignore_sync = False
         self.tag_mac = 300
         self.ignore_tag_write = False
+        self.wrong_reply = {}
         self.output = b""
 
     @property
@@ -75,6 +77,13 @@ class MockBoard:
             if self.app != "NONE":
                 raise AssertionError("App start sent before confirming idle")
             self.pending = command
+        elif command.startswith(("IMURATE ", "SCHED ")) and self.app == "LISTENER":
+            if data.count(b"\r") != 1:
+                raise AssertionError("Expected one command terminator")
+            key, value, *_ = command.split()
+            if key == "SCHED" and not self.ignore_sync:
+                self.sync_master = True
+            self.output += f"{command}\r{key}: {self.wrong_reply.get(key, value)}\r\n".encode()
         elif command.startswith("SYNCM"):
             if self.app != "LISTENER":
                 raise AssertionError("SYNCM sent before confirming LISTENER")
@@ -204,18 +213,21 @@ class ModeChangeTests(unittest.TestCase):
         self.assertTrue(any("서로 다른 MODE" in warning for warning in scan.warnings))
 
         report = Mock()
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
         with (patch("builtins.input", side_effect=["all", "5"]),
+              patch.object(diagnose, "load_run_config", return_value=config) as load,
               patch.object(diagnose, "set_mode") as set_mode, redirect_stdout(io.StringIO())):
             status = diagnose.configure_modules(serial, ports, scan.results, args,
                                                 registered_modes=scan.registered_modes, report=report)
 
         self.assertEqual(status, 0)
         self.assertEqual(set_mode.call_args_list, [
-            call(serial, results[0], ("LISTENER", True), args),
-            call(serial, results[1], ("LISTENER", False), args),
+            call(serial, results[0], ("LISTENER", True), args, config=config),
+            call(serial, results[1], ("LISTENER", False), args, config=config),
         ])
-        self.assertEqual(report.call_args_list, [call(f"[{index}] COM{index} | 적용 가능한 등록 MODE 없음")
-                                                 for index in (3, 4)])
+        load.assert_called_once_with()
+        report.assert_has_calls([call(f"[{index}] COM{index} | 적용 가능한 등록 MODE 없음")
+                                 for index in (3, 4)])
 
     def test_scan_only_prints_one_line_per_module_and_skips_the_prompt(self):
         list_ports = SimpleNamespace(comports=lambda: [UsbPort("COM3"), UsbPort("COM4"), UsbPort("COM5")])
@@ -353,6 +365,74 @@ class ModeChangeTests(unittest.TestCase):
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[1]))
         self.assertEqual(separator_positions(rows[0]), separator_positions(rows[2]))
         self.assertEqual(separator_positions(confirmed_rows[0]), separator_positions(confirmed_rows[1]))
+
+
+class AnchorSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.config = dict(DEFAULT_RUN_CONFIG, sync_period_ms=10, imu_sample_rate_hz=50,
+                           tag_delays_us={"3": 4000, "2": 1000})
+        self.rows = [diagnose.Result("COM1", "C9271905EE87", app="LISTENER"),
+                     diagnose.Result("COM2", "EE6079B561E6", app="LISTENER"),
+                     diagnose.Result("COM3", "C3460AB0BB49", app="SIMPLETX", tag_mac=3, registered_mac=3)]
+        self.boards = {row.port: MockBoard(row.app) for row in self.rows}
+        self.master = self.boards["COM1"]
+        self.slave = self.boards["COM2"]
+        self.modes = {row.serial_number: diagnose.MODE_CHOICES[str(i)] for row, i in zip(self.rows, (2, 1, 3))}
+
+    def configure(self, target="1", choice="2"):
+        args = SimpleNamespace(baud=230400, timeout=0.5, seconds=0)
+        serial = SimpleNamespace(SerialException=OSError)
+        ports = SimpleNamespace(comports=lambda: [UsbPort(row.port, row.serial_number) for row in self.rows])
+        source = SimpleNamespace(read_text=lambda **kw: json.dumps(self.config))
+        with (patch("host.common.config.RUN_CONFIG", source),
+              patch.object(diagnose.secrets, "randbelow", return_value=122),
+              patch.object(diagnose, "open_serial_port", side_effect=lambda _, port, **kw: self.boards[port]),
+              patch("builtins.input", side_effect=[target, choice]), patch.object(diagnose, "sleep"),
+              redirect_stdout(io.StringIO()) as output):
+            result = diagnose.configure_modules(serial, ports, self.rows, args, registered_modes=self.modes)
+        return result, output.getvalue()
+
+    def test_registered_batch_configures_master_slave_and_tag(self):
+        self.slave.sync_master = True
+        status, text = self.configure("all", "5")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.master.commands, ["STAT", "IMURATE 50", "SCHED 123 10 50 2:1000 3:4000", "SYNCM"])
+        self.assertEqual(self.slave.commands, ["STAT", "SYNCM", "SYNCM 0", "SYNCM", "IMURATE 50"])
+        self.assertEqual(self.boards["COM3"].commands, ["STAT", "TAGID 3", "TAGID"])
+        self.assertIn("Sync 10 ms", text)
+        self.assertIn("3:4000", text)
+
+    def test_direct_master_reloads_config_and_warns_for_missing_slot(self):
+        self.master.app = "NONE"
+        self.config.update(imu_sample_rate_hz=0, tag_delays_us={"2": 0})
+        status, text = self.configure()
+        self.assertEqual(status, 0)
+        self.assertIn("LISTENER", self.master.commands)
+        self.assertIn("SCHED 123 10 0 2:0", self.master.commands)
+        self.assertIn("MAC 3 송신 슬롯 없음", text)
+        self.config.update(imu_sample_rate_hz=100, tag_delays_us={"2": 1000, "3": 3000})
+        self.assertEqual(self.configure()[0], 0)
+        self.assertEqual(self.master.commands[-3:], ["IMURATE 100", "SCHED 123 10 100 2:1000 3:3000", "SYNCM"])
+        self.assertFalse(self.slave.commands or self.boards["COM3"].commands)
+
+    def test_invalid_schedule_aborts_before_writing_any_board(self):
+        self.config["tag_delays_us"] = {"2": 1000, "3": 1000}
+        status, text = self.configure("all", "5")
+        self.assertEqual(status, 1)
+        self.assertIn("run.config 확인 실패", text)
+        self.assertFalse(any(board.commands for board in self.boards.values()))
+        self.assertEqual(self.configure("3", "3")[0], 0)
+
+    def test_wrong_reply_or_disabled_master_cannot_report_success(self):
+        for command, error in (("IMURATE", "IMU 50 Hz"), ("SCHED", "시간표 응답"), ("SYNCM", "마스터 활성화")):
+            with self.subTest(command=command):
+                self.master.sync_master = False
+                self.master.ignore_sync = command == "SYNCM"
+                self.master.wrong_reply = {command: 42}
+                status, text = self.configure()
+                self.assertEqual(status, 1)
+                self.assertIn(error, text)
+                self.assertNotIn("설정 응답 확인", text)
 
 
 class TagDiagnosticsTests(unittest.TestCase):

@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 from time import monotonic, sleep
 from unicodedata import category, east_asian_width
@@ -20,8 +21,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.common import telemetry as wire
+from host.common.config import load_run_config
 from host.common.constants import BAUD, TAG_MAC
 from host.common.protocol import frame_sync_id
+from host.common.schedule import schedule_command
 from host.common.serial import (
     SERIAL_MAP, is_j9, is_j20, j9_serial_number, j20_serial_number, load_serial_map, open_serial_port,
 )
@@ -43,6 +46,8 @@ REGISTERED_MODES = {
 STATUS = re.compile(rb'JS([0-9a-fA-F]{4})(?=\{"(?:Info|RX Events)":\{)')
 SYNCM = re.compile(rb'(?:^|\r)SYNCM:\s*([01])\r?$')
 TAGID = re.compile(rb'(?:^|\r)TAGID:\s*([0-9]{1,5})\r?$')
+IMURATE = re.compile(rb'(?:^|\r)IMURATE:\s*([0-9]{1,3})\r?$')
+SCHED = re.compile(rb'(?:^|\r)SCHED:\s*([0-9]{1,5})\r?$')
 TXTS = re.compile(rb'(?:^|\r)TXTS:\s*(?:[0-9a-fA-F]{2} 0x[0-9a-fA-F]{10}(?: ID=[0-9a-fA-F]{8})?|(TIMEOUT))\r?$')
 LSTN = re.compile(
     rb'JS(?P<length>[0-9a-fA-F]{4})(?P<payload>\{"LSTN":\['
@@ -92,6 +97,8 @@ class SerialReader:
         self.lstat = None
         self.sync_master = None
         self.tag_mac = None
+        self.imu_hz = None
+        self.schedule_revision = None
         self.traffic = Traffic()
 
     @property
@@ -149,6 +156,12 @@ class SerialReader:
             return
         if match := SYNCM.search(line):
             self.sync_master = match[1] == b"1"
+            return
+        if match := IMURATE.search(line):
+            self.imu_hz = int(match[1])
+            return
+        if match := SCHED.search(line):
+            self.schedule_revision = int(match[1])
             return
         if match := TAGID.search(line):
             mac = int(match[1])
@@ -389,8 +402,27 @@ def apply_mode(reader, mode, timeout):
                 raise ModeChangeError("LISTENER 확인, 동기 마스터 설정 확인 실패")
 
 
-def set_mode(serial, module, mode, args):
-    """선택한 모드를 확인한 뒤 태그의 휘발성 MAC을 등록값으로 설정하고 재조회한다."""
+def apply_anchor_settings(reader, config, master, timeout):
+    """앵커 IMU 주파수(Hz)와 마스터의 Sync 주기(ms)·태그 지연(µs)을 설정하고 응답을 확인한다."""
+    hz = config.imu_sample_rate_hz
+    command = f"IMURATE {hz}".encode("ascii")
+    if not query_with_retry(reader, command, "imu_hz", timeout) or reader.imu_hz != hz:
+        raise ModeChangeError(f"IMU {hz} Hz 설정 응답 미확인")
+    if not master:
+        return
+
+    # SCHED 자체가 마스터를 활성화한다. SerialReader.send가 CR을 붙인다.
+    revision = secrets.randbelow(65535) + 1
+    command = schedule_command(revision, config.sync_period_ms, hz, config.tag_delays_us)
+    if (not query_with_retry(reader, command.removesuffix(b"\r"), "schedule_revision", timeout)
+            or reader.schedule_revision != revision):
+        raise ModeChangeError(f"Sync 시간표 응답 미확인 (요청 버전 {revision}, 응답 {reader.schedule_revision})")
+    if not query_with_retry(reader, b"SYNCM", "sync_master", timeout) or not reader.sync_master:
+        raise ModeChangeError("시간표 수락 후 동기 마스터 활성화 미확인")
+
+
+def set_mode(serial, module, mode, args, *, config=None):
+    """선택한 모드를 적용하고 앵커 설정 또는 태그의 휘발성 MAC을 확인한다."""
     if mode[0] == "SIMPLETX" and module.mac_problem:
         raise ModeChangeError(module.mac_problem)
     with open_reader(serial, module.port, args) as reader:
@@ -403,6 +435,11 @@ def set_mode(serial, module, mode, args):
         if "DWM3001CDK" not in device.upper() or (module.device and device != module.device):
             raise ModeChangeError("전환 전 장치 확인 실패")
 
+        if mode[0] == "LISTENER" and config is not None:
+            # 기존 시간표로 송신을 시작하지 않도록 마스터는 SCHED로 켠다.
+            apply_mode(reader, ("LISTENER", None) if mode[1] else mode, args.timeout)
+            apply_anchor_settings(reader, config, mode[1], args.timeout)
+            return
         apply_mode(reader, mode, args.timeout)
         if mode[0] == "SIMPLETX" and module.registered_mac is not None:
             mac = module.registered_mac
@@ -514,6 +551,15 @@ def configure_modules(serial, list_ports, results, args, *, registered_modes=Non
         plans = [(index, module, mode) for index, module in selected]
         progress = f"{mode_label(*mode)}로 변경 중..."
 
+    # 일괄 전환 도중 설정 오류로 일부 보드만 바뀌지 않도록 먼저 한 번 검증한다.
+    config = None
+    if any(mode[0] == "LISTENER" for _, _, mode in plans):
+        try:
+            config = load_run_config()
+        except (OSError, ValueError) as error:
+            report(f"run.config 확인 실패 ({error}) · 모드 변경 취소")
+            return 1
+
     if redraw is not None:
         redraw()
         print(f"\n{progress}", flush=True)
@@ -544,6 +590,17 @@ def configure_modules(serial, list_ports, results, args, *, registered_modes=Non
                     raise ModeChangeError("같은 J20 일련번호의 포트가 여러 개 감지됐습니다.")
             if mac is not None and final_macs[mac] > 1:
                 raise ModeChangeError(f"전환 후 태그 MAC {mac} 중복")
+            if mode[0] == "LISTENER":
+                set_mode(serial, module, mode, args, config=config)
+                summary = f"IMU {config.imu_sample_rate_hz} Hz"
+                if mode[1]:
+                    slots = " ".join(f"{key}:{delay}" for key, delay in config.tag_delays_us.items())
+                    summary += f" · Sync {config.sync_period_ms} ms · MAC별 지연(µs) {slots}"
+                    for address in final_macs:
+                        if address is not None and str(address) not in config.tag_delays_us:
+                            report(f"{label} | MAC {address} 송신 슬롯 없음 · run.config의 tag_delays_us 확인")
+                report(f"{label} | {summary} 설정 응답 확인")
+                continue
             set_mode(serial, module, mode, args)
             if mac is not None:
                 report(f"{label} | 태그 MAC {mac} 적용 확인")
