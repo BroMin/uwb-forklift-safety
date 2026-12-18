@@ -2,7 +2,7 @@
 const startupSteps=[
   ['startup.options_and_modules','옵션·모듈 로딩'],['startup.discover','J20 장치 탐색'],
   ['startup.mode_setup','모드 설정'],['startup.mode_check','모드 확인'],
-  ['startup.anchor_layout','앵커 배치 확인'],['logging.open','로그 열기']
+  ['startup.anchor_layout','앵커 배치 확인'],['startup.networks','신경망 로딩'],['logging.open','로그 열기']
 ];
 const timingHeader=['단계','최소','평균','최대','건수'];
 const endToEnd='blink.first_receive_to_fix';
@@ -163,16 +163,42 @@ function renderStartup(details,snapshot,anchors){
 
 function renderRuntime(details,snapshot,anchors){
   const stages=snapshot.durations;
+  const layerRows=prefix=>Object.keys(stages).filter(k=>k.startsWith(prefix))
+    .map(k=>[k,k.slice(prefix.length).replace(/\.py$/,'')]);
   const groups=[
     ['수신 보고 처리',anchors.map(name=>['report.'+name,name])],
-    ['동기화',[['synchronization.match','Sync 매칭']]],
+    ['동기화',[['synchronization.match','Sync 매칭'],['synchronization.sensors','원본 센서·추론 매칭']]],
     ['분석 & 측위',[['positioning.prepare','거리 준비'],['positioning.solve','기본 좌표 계산'],
                   ['positioning.comparison','비교 좌표 계산']]],
+    ['Solver 필터링',layerRows('solver.')],
+    ['측위 결과 필터링',layerRows('post.')],
+    ['필터 적용 좌표',[['positioning.filtered','거리 기반 재계산'],['positioning.chain','필터 전체 · 재계산 포함']]],
+    ['IMU · 표본당',[['imu.anchor.filter','앵커 저역통과'],['imu.anchor.speed','앵커 속력 추정'],
+      ['imu.tag.filter','태그 저역통과'],['imu.tag.speed','태그 속력 추정'],['imu.tag.zero','자동 영점 검사']]],
     ['후속 처리',[['postprocessing.process','UI 상태 계산']]],
     ['성능 분석',[['performance.observe_sample','성능 집계 갱신'],['performance.snapshot','성능 스냅샷']]],
     ['저장',[['logging.write_sample','로그 버퍼 쓰기'],['logging.flush','로그 버퍼 비우기']]]
   ];
-  const tables=groups.map(([title,steps])=>timingTable(title,steps,stages));
+  const networks=Object.entries(snapshot.networks??{});
+  for(const [name] of networks){
+    const labels={queue:'큐 대기',decode:'I/Q 복원',predict:'모델 추론',output:'출력 검증',total:'전체 · 대기 포함'};
+    const steps=layerRows('network.'+name+'.').map(([k,label])=>
+      [k,labels[label]??label.replace(/^layer\.(\d+)\./,'전처리 $1 · ')]);
+    groups.push(['CIR 신경망 · '+name,steps]);
+  }
+  const tables=groups.filter(([,steps])=>steps.length).map(([title,steps])=>timingTable(title,steps,stages));
+  if(networks.length){
+    tables.push(['신경망 처리 현황',['모델','대기','완료','생략','실패'],
+      networks.map(([name,v])=>[name+(v.enabled?'':' · 꺼짐'),
+        ...['pending','completed','dropped','failed'].map(key=>metric(v[key],'건'))]),{},
+      '생략은 처리 대기 중 새 CIR로 교체되거나 큐 한도를 넘은 건수입니다.']);
+    for(const [name,v] of networks){
+      tables.push(['추론 출력 · '+name,['항목','값'],[
+        ['파라미터',metric(Number.isFinite(v.parameter_bytes)?v.parameter_bytes/1e6:null,' MB',2)],
+        ['MAC · 앵커 · Blink',v.source||'—'],['출력 형식',v.outputs||'—'],['최근 오류',v.error||'—']
+      ],{wide:true}]);
+    }
+  }
   const known=new Set([...startupSteps,...groups.flatMap(group=>group[1])].map(step=>step[0]));
   known.add(endToEnd);
   const custom=Object.keys(stages).filter(key=>!known.has(key)).map(key=>[key,key]);

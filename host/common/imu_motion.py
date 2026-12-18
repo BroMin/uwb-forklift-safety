@@ -5,6 +5,7 @@ from collections import deque
 from math import ceil, exp, hypot, pi
 from operator import itemgetter
 from statistics import median
+from time import monotonic_ns
 
 
 CUTOFF_HZ = 5.
@@ -56,7 +57,9 @@ class ImuMotion:
 
     require_position_after_tilt = False
 
-    def __init__(self):
+    def __init__(self, performance=None):
+        self.performance = performance
+        self.source = "tag" if self.require_position_after_tilt else "anchor"
         self.wall = self.stamp = self.filtered = self.zero = None
         self.calibration = []
         self.elapsed = 0.
@@ -77,13 +80,21 @@ class ImuMotion:
         if self.stamp is not None and type(stamp) is int and 0 <= dt <= MAX_GAP_S:
             dt = ((stamp - self.stamp) & 0xffffffff) / 1e6
         if self.wall is not None and not 0 <= dt <= MAX_GAP_S:
-            self.__init__()
+            self.__init__(self.performance)
             dt = 0.
         self.wall, self.stamp = wall, stamp if type(stamp) is int else None
 
+        if self.performance is not None:
+            started = monotonic_ns()
         self.filtered = low_pass(self.filtered, raw, dt)
         row['xyz_filtered_mg'] = tuple(round(v, 1) for v in self.filtered)
+        if self.performance is not None:
+            filtered = monotonic_ns()
         row['speed_mps'] = self._speed(raw, dt)
+        if self.performance is not None:
+            finished = monotonic_ns()
+            self.performance.observe(f'imu.{self.source}.filter', started, filtered)
+            self.performance.observe(f'imu.{self.source}.speed', filtered, finished)
 
     def _speed(self, raw, dt):
         if self.expired:
@@ -140,8 +151,8 @@ class TagMotion(ImuMotion):
 
     require_position_after_tilt = True
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, performance=None):
+        super().__init__(performance)
         self.recent = deque()
         self.next_check = 0.
 
@@ -152,6 +163,13 @@ class TagMotion(ImuMotion):
     def update_tag(self, row, points, anchors):
         """이 표본의 호스트 시각 [s]까지 확보한 보정 좌표 [m]와 앵커 IMU만 참조한다."""
         self.update(row)
+        if self.performance is None:
+            return self._auto_zero(row, points, anchors)
+        started = monotonic_ns()
+        self._auto_zero(row, points, anchors)
+        self.performance.observe('imu.tag.zero', started, monotonic_ns())
+
+    def _auto_zero(self, row, points, anchors):
         wall = row['wall_s']
         # 10 Hz에서도 정지 판정에 필요한 8개 이상의 표본을 모은다.
         span = .85 if row.get('sample_hz') == 10 else .55

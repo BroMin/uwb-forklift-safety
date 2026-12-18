@@ -73,7 +73,8 @@ def validate(selection, modules):
 class FilterChain:
     """한 설정의 태그별 모듈과 호출 통계를 관리한다. 기본 측위 결과는 변경하지 않는다."""
 
-    def __init__(self, selection, config, modules, *, solver=None):
+    def __init__(self, selection, config, modules, *, solver=None, performance=None):
+        self.performance = performance
         self.solver_keys, self.position_keys = filter_groups(selection, modules)
         self.selection = self.solver_keys + self.position_keys
         self.modules = modules
@@ -109,6 +110,7 @@ class FilterChain:
         """한 필터의 입력·출력 형식과 관측 식별자를 확인하고 처리 시간을 기록한다."""
         modules = self.instances[frame.tag_mac]
         started = perf_counter_ns()
+        finished = None
         try:
             # 각 레이어의 전처리는 원본과 다음 레이어에 영향을 주지 않는다.
             layer = modules[stage]
@@ -147,13 +149,23 @@ class FilterChain:
                 elif result.xy_m != frame.xy_m:
                     raise ValueError('거리 처리 중 좌표 변경 오류')
                 if stage == self.solve_after:
-                    result, reason = self.solve(result)
+                    finished = perf_counter_ns()
+                    try:
+                        result, reason = self.solve(result)
+                    finally:
+                        if self.performance is not None:
+                            self.performance.observe('positioning.filtered', finished, perf_counter_ns())
                     wls = modules.get('cir_wls.py')
                     if reason and wls and wls.status:
                         wls.status = dict(wls.status, fallback=reason)
             return result
         finally:
-            self.times[stage][0] += perf_counter_ns() - started
+            if finished is None:
+                finished = perf_counter_ns()
+            if self.performance is not None:
+                group = 'solver' if stage in self.solver_keys else 'post'
+                self.performance.observe(f'{group}.{stage}', started, finished)
+            self.times[stage][0] += finished - started
             self.times[stage][1] += 1
 
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None, *,

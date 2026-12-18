@@ -277,6 +277,11 @@ def performance_record(snapshot: dict | None) -> dict | None:
     if not elapsed_ms and not durations and communication is None and not modules:
         return None
     record = dict(elapsed_ms=elapsed_ms, durations=durations)
+    networks = snapshot.get('networks')
+    if isinstance(networks, dict):
+        record['networks'] = {name: row for name, row in networks.items()
+                              if isinstance(name, str) and isinstance(row, dict)
+                              and all(type(row.get(k)) is int for k in ('completed', 'failed', 'dropped', 'pending'))}
     if modules:
         record['modules'] = modules
     if communication is not None:
@@ -287,7 +292,7 @@ def performance_record(snapshot: dict | None) -> dict | None:
 class TagHistory:
     """태그별 위치와 센서 이력. 앵커 자체 IMU는 모든 태그가 공유한다."""
 
-    def __init__(self, trail):
+    def __init__(self, trail, performance=None):
         self._trail_limit = max(TRAIL_MAX, trail)
         self._points = deque()
         self._blink = None
@@ -295,7 +300,7 @@ class TagHistory:
         self._comparison = deque()
         self._imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
         self._tag_imu = deque()
-        self.motion = TagMotion()
+        self.motion = TagMotion(performance)
         self._cir     = {}
         self._recent_cir = {anchor: deque(maxlen=CIR_HISTORY) for anchor in SENSOR_ANCHORS}
         self._signal  = {}
@@ -363,14 +368,17 @@ class WebViewer:
         self.live = playback is None if live is None else live
         self.controls = controls if self.live else None
         self.performance = performance
+        started = time.monotonic_ns()
         self.networks = Networks(getattr(config, 'neural_networks', []) if self.live else [], performance)
+        if performance is not None and self.networks.runners:
+            performance.observe('startup.networks', started, time.monotonic_ns())
         self.system_status = SystemStatus() if self.live else None
         self.config = config
         self._span    = span
         self._trail   = trail
         self._tags = {}
         self._anchor_imu = {anchor: deque() for anchor in SENSOR_ANCHORS}
-        self.anchor_motion = {anchor: ImuMotion() for anchor in SENSOR_ANCHORS}
+        self.anchor_motion = {anchor: ImuMotion(performance) for anchor in SENSOR_ANCHORS}
         self.record_zero = None
         self._performance = None
         self._updates = threading.Condition()
@@ -405,7 +413,7 @@ class WebViewer:
 
     def _history(self, mac):
         if mac not in self._tags:
-            self._tags[mac] = TagHistory(self._trail)
+            self._tags[mac] = TagHistory(self._trail, self.performance)
         return self._tags[mac]
 
     def set_networks(self, selection):
@@ -418,7 +426,7 @@ class WebViewer:
 
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
-        chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver)
+        chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver, performance=self.performance)
         with self._updates:
             if (self.filters.selection if self.filters else []) == chain.selection:
                 return dict(selection=chain.selection, revision=self.filter_revision)
@@ -450,6 +458,8 @@ class WebViewer:
         k = getattr(self.config, 'tag_k_m', None) if tag_k is None else tag_k
         row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
         if chain and math.isfinite(wall):
+            if self.performance is not None:
+                started = time.monotonic_ns()
             sensors = inference = None
             if chain.needs_sensors or chain.needs_cir:
                 with self._updates:
@@ -466,8 +476,13 @@ class WebViewer:
                             sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
                 if chain.needs_inference:
                     inference = self.networks.match(tag_mac, sensors['blink_cir'])
+            if self.performance is not None:
+                matched = time.monotonic_ns()
+                self.performance.observe('synchronization.sensors', started, matched)
             result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
                                timing=timing, tag_k=tag_k, comparison=comparison, inference=inference)
+            if self.performance is not None:
+                self.performance.observe('positioning.chain', matched, time.monotonic_ns())
         with self._updates:
             tag = self._history(tag_mac)
             self._graph_revision += 1
@@ -602,7 +617,9 @@ class WebViewer:
             self._updates.notify_all()
 
     def publish_performance(self, snapshot: dict) -> None:
-        """snapshot (dict)의 최신 누적 성능 집계를 뷰어에 전달한다."""
+        """웹과 BINLOG가 같은 시점의 모델 처리 건수를 받도록 집계에 추가한다."""
+        if self.performance is not None and self.networks.runners:
+            snapshot['networks'] = self.networks.status()
         with self._updates:
             if self._performance == snapshot:
                 return

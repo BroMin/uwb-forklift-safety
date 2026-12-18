@@ -1,11 +1,16 @@
 """분류·생성 모델의 공통 인터페이스와 실시간 격리를 검증한다."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from contextlib import closing
+from dataclasses import replace
+from tempfile import TemporaryDirectory
 from threading import Event
 import time
 import unittest
 
-from host.classes.web_viewer import WebViewer
+from host.classes.logger import Logger
+from host.classes.log_library import LogPlayback
+from host.classes.web_viewer import WebViewer, performance_record
 from host.common.positioning import BlinkTiming
 from host.filters.position import PositionFilter
 from host.filters.solver import SolverFilter
@@ -142,3 +147,44 @@ class TestNetworks(unittest.TestCase):
             self.assertFalse(viewer.networks.match(2, {'RX1': sample()})['dummy_mlp'])
         finally:
             viewer.close()
+
+    def test_replay_uses_local_model_and_recorded_cir(self):
+        seen = []
+
+        class Reader(PositionFilter):
+            needs_inference = True
+
+            def process(self, frame):
+                seen.append(frame.inference['dummy_mlp']['RX1'].source)
+                return frame
+
+        cfg = parse_run_config(DEFAULT_RUN_CONFIG)
+        with TemporaryDirectory() as directory:
+            other = replace(cfg, neural_networks=['not_installed.py'])
+            with closing(Logger(directory, other)) as log:
+                row = dict(sample(), tag_mac=3, kind='cir', anchor='RX1')
+                log.save_sensor(row, b64decode(row['iq48_base64']))
+                log.record_fix(100.02, 7, 1., 1., 1., [0.]*3, [-62.]*4, 0, 0, tag_mac=3)
+            viewer = WebViewer(cfg, playback=LogPlayback(log.path), filter_modules={'read': ('read', Reader)})
+            state = viewer.snapshot(.02, query={'tag': ['3'], 'filters': ['["read"]']})
+            self.assertIsNone(state['filters']['error'])
+            self.assertEqual(seen, [Observation.from_row(3, 'RX1', row)])
+
+    def test_runtime_tables_receive_disjoint_stages(self):
+        cfg = parse_run_config(DEFAULT_RUN_CONFIG)
+        perf = ReportLatency()
+        with closing(WebViewer(cfg, performance=perf)) as v:
+            v.set_filters(['range_kalman.py', 'kalman.py'])
+            v.publish_tag_batch(2, 'RX1', [dict(wall_s=100., xyz_mg=[0, 0, 1000])])
+            v.publish_anchor_batch('RX1', [dict(wall_s=100., xyz_mg=[0, 0, 1000])])
+            v.publish_fix(100.01, 1, 1, 1, [-62]*4, seq=7, dts=[1, 2, 3])
+            v.networks.match(2, {'RX1': sample()}, replay=True)
+            snapshot = perf.snapshot()
+            v.publish_performance(snapshot)
+            record = performance_record(snapshot)
+            for key in ('startup.networks', 'synchronization.sensors', 'imu.tag.filter', 'imu.anchor.speed',
+                        'imu.tag.speed', 'imu.tag.zero', 'solver.range_kalman.py', 'positioning.filtered',
+                        'post.kalman.py', 'positioning.chain', 'network.dummy_mlp.predict',
+                        'network.dummy_mlp.layer.1.first_path', 'network.dummy_mlp.output'):
+                self.assertEqual(record['durations'][key]['count'], 1, key)
+            self.assertEqual(record['networks']['dummy_mlp']['completed'], 1)
