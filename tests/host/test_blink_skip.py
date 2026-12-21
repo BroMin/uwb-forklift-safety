@@ -16,7 +16,8 @@ from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 class BlinkSkipTests(unittest.TestCase):
     def test_default_and_configuration_validation(self):
         policy = BlinkSkip()
-        self.assertEqual(policy.snapshot(), dict(enabled=False, skip_count=0, period=0, skipped=0, revision=0))
+        self.assertEqual(policy.snapshot(), dict(enabled=True, skip_count=0, period=0, skipped=0, revision=0))
+        policy.configure({"enabled": False})
         self.assertFalse(policy.decide(2, 20, 0))
         response = policy.configure({"enabled": True})
         self.assertEqual(response, {"blink_skip": policy.snapshot()})
@@ -58,17 +59,19 @@ class BlinkSkipTests(unittest.TestCase):
 
 class BlinkSkipIntegrationTests(unittest.TestCase):
     def test_control_and_live_cadence(self):
-        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[]))
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[], auto_skip=False))
         with closing(WebViewer(config, port=0, controls=SimpleNamespace(access_code='test'))) as viewer:
-            pipeline = BlinkPipeline(SimpleNamespace(viewer=viewer, sensors=SimpleNamespace(),
+            pipeline = BlinkPipeline(SimpleNamespace(config=config, viewer=viewer, sensors=SimpleNamespace(),
                                                      tracker=SimpleNamespace(by_mac={})))
             pipeline.bind()
+            self.assertFalse(viewer.blink_status()['blink_skip']['enabled'])
             viewer.start()
             url = f'http://127.0.0.1:{viewer.port}'
             command = Request(url + '/blink-skip', b'{"enabled":true}',
                               headers={'Origin': url, 'Content-Type': 'application/json'})
             with urlopen(command, timeout=3) as response:
                 self.assertTrue(json.load(response)['blink_skip']['enabled'])
+            self.assertFalse(config.auto_skip)  # 웹 변경은 이번 실행에만 적용한다.
             pipeline.skip.decide(3, 10, 0)
             for i in range(4):
                 pipeline.skip.decide(3, 11, 500_000_000+i)
@@ -83,9 +86,11 @@ class BlinkSkipIntegrationTests(unittest.TestCase):
 
     def test_skipped_blink_keeps_imu_and_cir_without_solving(self):
         viewer = Mock()
-        session = SimpleNamespace(viewer=viewer, performance=None, quiet=False, safety=Mock(),
+        session = SimpleNamespace(config=parse_run_config(DEFAULT_RUN_CONFIG), viewer=viewer,
+                                  performance=None, quiet=False, safety=Mock(),
                                   tracker=Mock(), publish_one=Mock())
         pipeline = BlinkPipeline(session)
+        self.assertTrue(pipeline.skip.snapshot()['enabled'])
         pipeline.pending = 10
         pipeline.skip = Mock()
         pipeline.skip.decide.return_value = True

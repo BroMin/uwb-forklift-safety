@@ -16,6 +16,7 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "multi_processing": True,
+    "auto_skip": True,
     "led_matrix": False,
     "save_logs": True,
     "print_log_console": True,
@@ -77,6 +78,7 @@ class RunConfig:
     multi_processing: bool = True
     led_matrix: bool = False
     print_log_console: bool = True
+    auto_skip: bool = True
 
 
 def finite_number(value):
@@ -167,6 +169,9 @@ def parse_run_config(config: dict) -> RunConfig:
         if execution not in ("threads", "processes"):
             raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
         multi_processing = execution == "processes"
+    auto_skip = config.get("auto_skip", DEFAULT_RUN_CONFIG["auto_skip"])
+    if type(auto_skip) is not bool:
+        raise ValueError("auto_skip에는 true 또는 false를 지정하세요.")
     led_matrix = config.get("led_matrix", False)
     if type(led_matrix) is not bool:
         raise ValueError("led_matrix에는 true 또는 false를 지정하세요.")
@@ -249,4 +254,5 @@ def parse_run_config(config: dict) -> RunConfig:
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      print_log_console=print_log_console, save_performance_logs=save_performance_logs,
                      filters=filters, neural_networks=list(networks),
-                     imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix)
+                     imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix,
+                     auto_skip=auto_skip)

@@ -11,6 +11,37 @@ from host import realtime
 
 
 class ExecutionConfigTests(unittest.TestCase):
+    def test_auto_skip_default_and_boolean_validation(self):
+        raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+        self.assertIs(raw.pop("auto_skip"), True)
+        self.assertIs(parse_run_config(raw).auto_skip, True)
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertIs(parse_run_config(raw | {"auto_skip": value}).auto_skip, value)
+        for value in (None, 0, 1, 0.0, 1.0, "true", "false", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "auto_skip"):
+                parse_run_config(raw | {"auto_skip": value})
+
+    def test_auto_skip_startup_migration_preserves_custom_and_false(self):
+        for configured in (None, False, True):
+            raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+            raw.pop("auto_skip")
+            if configured is not None:
+                raw["auto_skip"] = configured
+            raw["tag_k_m"] = 1.234
+            raw["custom_setting"] = {"keep": [1, 2, 3]}
+            expected = True if configured is None else configured
+            with self.subTest(configured=configured), TemporaryDirectory() as directory:
+                path = Path(directory) / "run.config"
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                config = load_startup_config(path, update_missing=True)
+                self.assertIs(config.auto_skip, expected)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved, raw | {"auto_skip": expected})
+                self.assertIs(saved["auto_skip"], expected)
+                self.assertIs(load_startup_config(path, update_missing=True).auto_skip, expected)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
+
     def test_led_matrix_default_and_validation(self):
         raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
         self.assertIs(raw.pop("led_matrix"), False)

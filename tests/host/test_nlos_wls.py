@@ -138,7 +138,7 @@ class NeuralWlsTests(unittest.TestCase):
 
     def test_blink_status_separates_usb_age_from_unfinished_work(self):
         with closing(WebViewer(CFG)) as viewer, patch('host.classes.blink_pipeline.monotonic_ns') as now:
-            pipe = BlinkPipeline(SimpleNamespace(viewer=viewer, tracker=SimpleNamespace(roles=NAMES)))
+            pipe = BlinkPipeline(SimpleNamespace(config=CFG, viewer=viewer, tracker=SimpleNamespace(roles=NAMES)))
             viewer.blink_status = pipe.status
             self.assertIsNone(viewer.snapshot()['blink_timing']['last_ms'])
             now.return_value = 1_000_000_000

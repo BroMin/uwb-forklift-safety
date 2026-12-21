@@ -20,7 +20,7 @@ class ComputeProcessTests(unittest.TestCase):
         self.addCleanup(ring.unlink)
         self.addCleanup(ring.close)
         cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), neural_networks=[], filters=['kalman.py'],
-                      save_logs=False, uwb_performance_monitor=True)
+                      save_logs=False, uwb_performance_monitor=True, auto_skip=False)
         args = build_parser().parse_args(['--execution', 'processes'])
         reader, sender = ctx.Pipe(False)
         commands, settings = ctx.Pipe()
@@ -52,6 +52,8 @@ class ComputeProcessTests(unittest.TestCase):
                 if kind == 'done':
                     break
                 if kind == 'reply':
+                    if not replies:
+                        self.assertFalse(data[2]['blink_skip']['enabled'])
                     replies.append(data[0])
                 if kind == 'rows':
                     results.extend(data[0])

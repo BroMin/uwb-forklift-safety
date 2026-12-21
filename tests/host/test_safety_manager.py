@@ -40,7 +40,7 @@ class SafetyTests(unittest.TestCase):
             viewer.networks = network
             manager = Mock()
             manager.evaluate.return_value = FIXED_PATTERN
-            session = SimpleNamespace(viewer=viewer, safety=manager, quiet=True, performance=None,
+            session = SimpleNamespace(config=CONFIG, viewer=viewer, safety=manager, quiet=True, performance=None,
                                       publish_one=Mock(side_effect=[{'result': (.1, .2, .3)}, {'result': None}]))
             pipe = BlinkPipeline(session)
             for anchor, speed in zip(('RX1', 'RX2', 'RX3'), (1., 3., 2.)):

@@ -35,9 +35,9 @@ class BlinkSkip:
     MIN_PENDING = 4
     RATES = ((0, 0), (1, 4), (1, 3), (1, 2), (2, 3), (3, 4))
 
-    def __init__(self):
+    def __init__(self, enabled=True):
         self.lock = Lock()
-        self.enabled = False
+        self.enabled = enabled
         self.skipped = self.revision = 0
         self._reset()
 
@@ -108,7 +108,7 @@ class BlinkPipeline:
         self.work = deque()
         self.outbox = []
         self.pending = self.peak = 0
-        self.skip = BlinkSkip()
+        self.skip = BlinkSkip(enabled=session.config.auto_skip)
         self.closed = False
         self.error = None
         self.completed = self.unpaired = self.rejected = 0
