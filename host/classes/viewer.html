@@ -309,6 +309,9 @@ b{font-weight:500;color:var(--strong)}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
+#blink-skip{min-width:15em;text-align:center;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:var(--text);padding:3px 7px;font:inherit;cursor:pointer}
+#blink-skip[hidden]{display:none}
+#blink-skip[aria-pressed=true]{border-color:var(--accent)}
 #blink-buffer,#blink-delay{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
 /* 자릿수와 ‘이상’ 표시가 바뀌어도 제어 도구가 다음 줄로 밀리지 않게 한다. */
 #blink-status{display:flex;align-items:baseline;gap:.35em;max-width:100%;flex-wrap:wrap}
@@ -392,6 +395,7 @@ b{font-weight:500;color:var(--strong)}
   </div>
   <div id=blink-status>
     <output id=blink-buffer hidden title="계산 대기 중인 데이터 세트 수 / 최대 용량 · Blink 1회당 1세트"></output>
+    <button id=blink-skip type=button hidden aria-pressed=false></button>
     <output id=blink-delay hidden title="최근 좌표의 동기화 완료부터 처리 종료까지 · 더 오래 걸리는 세트가 있으면 경과 시간 표시"></output>
   </div>
   <div id=graph-actions>
@@ -820,7 +824,38 @@ const blinkBuffer=document.getElementById('blink-buffer');
 const blinkDelay=document.getElementById('blink-delay');
 const staleMs=2000;
 let lastBuffer='';
-function showBlinkBuffer(values,timing){
+const blinkSkip=document.getElementById('blink-skip');
+let skipState=null, skipRevision=-1, skipPending=false, skipError='';
+function renderBlinkSkip(){
+  if(!skipState){blinkSkip.hidden=true;return;}
+  blinkSkip.hidden=false;
+  blinkSkip.disabled=skipPending;
+  blinkSkip.setAttribute('aria-pressed',String(skipState.enabled));
+  const cadence=skipState.skip_count>0 && skipState.period>0?skipState.period+'건 중 '+skipState.skip_count+'건 스킵':'대기';
+  blinkSkip.textContent='자동 스킵 '+(skipState.enabled?'켜짐 · '+cadence:'꺼짐');
+  blinkSkip.title=skipError || '태그별 적용 · 누적 스킵 '+(skipState.skipped??0).toLocaleString('ko-KR')+'건 · IMU와 원본 기록 유지';
+  blinkSkip.setAttribute('aria-label',blinkSkip.textContent+(skipError?' · '+skipError:''));
+}
+function updateBlinkSkip(value){
+  if(!value){skipState=null;renderBlinkSkip();return;}
+  if(skipState && Number.isInteger(value.revision) && value.revision<=skipRevision)return;
+  if(Number.isInteger(value.revision))skipRevision=value.revision;
+  skipState=value;renderBlinkSkip();
+}
+blinkSkip.onclick=async()=>{
+  if(!skipState || skipPending)return;
+  const enabled=!skipState.enabled;
+  skipPending=true;skipError='';renderBlinkSkip();
+  try{
+    const response=await postControl('/blink-skip',{enabled},5000);
+    const result=await response.json();
+    if(!response.ok || result.ok===false)throw new Error(result.error || '요청에 실패했습니다.');
+    if(result.blink_skip)updateBlinkSkip(result.blink_skip);
+  }catch(error){skipError=error.message || '요청에 실패했습니다.';}
+  finally{skipPending=false;renderBlinkSkip();}
+};
+function showBlinkBuffer(values,timing,skip){
+  updateBlinkSkip(skip);
   if(!values)return;
   const [size,capacity]=values;
   const text='동기화 완료 버퍼 '+size.toLocaleString('ko-KR')+' / '+capacity.toLocaleString('ko-KR');
@@ -2653,7 +2688,7 @@ async function tick(){
     if(request!==active)return;
 
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
-    if(!replay){showBlinkBuffer(j.blink_buffer,j.blink_timing);updateMatrix(j.led_matrix);}
+    if(!replay){showBlinkBuffer(j.blink_buffer,j.blink_timing,j.blink_skip);updateMatrix(j.led_matrix);}
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;

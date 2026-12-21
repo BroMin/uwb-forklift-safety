@@ -300,7 +300,7 @@ function renderCommunication(details,data){
   if(q.work!=null){
     tables.push(['Blink 처리',['항목','건수'],[
       ['조합 대기','assembling'],['동기화 완료 버퍼','work'],['최대 대기','peak'],['BINLOG 쓰기 대기','writer'],
-      ['좌표 완료','complete'],['측위 미결합','unpaired'],['추론 누락으로 제외','rejected']
+      ['좌표 완료','complete'],['자동 스킵','skipped'],['측위 미결합','unpaired'],['추론 누락으로 제외','rejected']
     ].map(([label,key])=>[label,metric(q[key],'건')]),{},'계산 중인 관측의 수신 후 경과 시간 '+metric(q.busy_ms,' ms')]);
   }
   const t=data.timing;
