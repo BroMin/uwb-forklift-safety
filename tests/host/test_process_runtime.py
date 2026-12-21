@@ -73,7 +73,9 @@ class ComputeProcessTests(unittest.TestCase):
         self.assertTrue(replies[5][3]['blink_skip']['enabled'])
         self.assertIsInstance(replies[6][-1], ValueError)
         self.assertFalse(replies[7][3]['blink_skip']['enabled'])
-        self.assertEqual([row[1] for row in results if row[0] == 'matrix'], [('unknown',) * 6])
+        detections = [row[1] for row in results if row[0] == 'detection']
+        self.assertEqual([mac for mac, _, _ in detections], [3, 2, 3, 2])
+        self.assertTrue(all(point is not None for _, _, point in detections))
         results = [row for row in results if row[0] == 'fix']
         self.assertEqual([row[1] for row in results], [3, 2, 3, 2])
         self.assertTrue(all(row[-1][-1]['selection'] == ['kalman.py'] for row in results))

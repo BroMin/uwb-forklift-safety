@@ -369,7 +369,7 @@ class BlinkPipeline:
             speed, valid_until = board_motion(viewer._anchor_imu, group.wall)
             inference = viewer.networks.match(group.mac, dict(group.cir)) if viewer.networks.runners else {}
             frame = SafetyInput(group.mac, group.seq, group.wall, position, inference, tag_speed, speed, valid_until)
-            self.viewer.publish_matrix(self.session.safety.evaluate(frame))
+            self.viewer.publish_detection(self.session.safety.locate(frame))
         if result:
             self.completed += 1
             finished = monotonic_ns()

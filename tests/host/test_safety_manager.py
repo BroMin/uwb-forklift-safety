@@ -3,7 +3,9 @@
 from collections import deque
 from contextlib import closing, redirect_stderr
 from io import StringIO
+from math import cos, sin, radians
 import json
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +18,7 @@ from host.classes.blink_pipeline import Blink, BlinkPipeline
 from host.classes.process_runtime import ProcessRuntime
 from host.classes.safety_manager import SafetyInput, SafetyManager
 from host.classes.web_viewer import WebViewer
+from host.classes.zone import zone_state
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 
 
@@ -23,13 +26,51 @@ CONFIG = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[]))
 
 
 class SafetyTests(unittest.TestCase):
-    def test_placeholder_never_implies_safe(self):
-        manager = SafetyManager()
-        for mac, xy in ((2, (1., 0.)), (3, None), (2, (float('nan'), 1.))):
-            frame = SafetyInput(mac, 7, 3., xy, {}, None, 2., 3.2)
-            self.assertEqual(manager.evaluate(frame), UNKNOWN)
-            self.assertEqual(manager.validate(frame), mac == 2 and xy[0] == 1.)
-            self.assertGreater(manager.zones(frame)['axes_m'][0][0], 6.)
+    def test_rotated_board_center_and_sectors(self):
+        # Rotate the default board by +90 degrees and translate its center to (10, 20).
+        board = {name: (10 - (y + .225), 20 + (x + .25))
+                 for name, (x, y) in CONFIG.anchor_positions_m.items()}
+        for angle, sector in ((0, 1), (60, 0), (120, 3), (180, 4), (-120, 5), (-60, 2)):
+            with self.subTest(angle=angle):
+                manager = SafetyManager(board)
+                theta = radians(angle)
+                frame = SafetyInput(2, 7, 10., (10 - sin(theta), 20 + cos(theta)), {}, None, None, None)
+                observation = manager.locate(frame)
+                self.assertAlmostEqual(observation[2][0], cos(theta))
+                self.assertAlmostEqual(observation[2][1], sin(theta))
+                manager.observe(observation)
+                sectors, stale = manager.evaluate(10., zone_state(None, None)['axes_m'])
+                expected = ['off'] * 6
+                expected[sector] = 'red'
+                self.assertEqual(sectors, tuple(expected))
+                self.assertEqual(stale, ())
+
+    def test_boundaries_speed_and_multitag_staleness(self):
+        axes = zone_state(0., 10.)['axes_m']
+        for radius, color in ((3., 'red'), (3.001, 'yellow'), (4.5, 'yellow'),
+                              (4.501, 'green'), (6., 'green'), (6.001, 'off')):
+            manager = SafetyManager(CONFIG.anchor_positions_m)
+            manager.observe((2, 10., (radius, 0.)))
+            self.assertEqual(manager.evaluate(10., axes)[0][1], color)
+        manager = SafetyManager(CONFIG.anchor_positions_m)
+        self.assertEqual(manager.evaluate(10., axes), (UNKNOWN, ()))
+        manager.observe((2, 10., (6.5, 0.)))
+        self.assertEqual(manager.evaluate(10., axes)[0][1], 'off')
+        expanded = zone_state(10/3.6, 10.)['axes_m']
+        self.assertEqual(manager.evaluate(10., expanded)[0][1], 'red')
+        manager.observe((3, 10., (4., 0.)))
+        manager.observe((4, 10., (0., -2.)))
+        sectors, stale = manager.evaluate(10., axes)
+        self.assertEqual(sectors[1], 'yellow')
+        self.assertEqual(sectors[2], 'red')
+        self.assertEqual(stale, ())
+        manager.observe((3, 11., None))
+        self.assertEqual(manager.evaluate(11.99, axes), (sectors, ()))
+        self.assertEqual(manager.evaluate(12., axes), (sectors, (2, 3, 4)))
+        manager.observe((3, 12.1, (1., 0.)))
+        current, stale = manager.evaluate(12.1, axes)
+        self.assertEqual(current[1], 'red')
+        self.assertEqual(stale, (2, 4))
 
     def test_blink_result_is_joined_without_inference_replay_or_stale_position(self):
         with closing(WebViewer(CONFIG)) as viewer:
@@ -39,7 +80,8 @@ class SafetyTests(unittest.TestCase):
             network.match.return_value = inference
             viewer.networks = network
             manager = Mock()
-            manager.evaluate.return_value = FIXED_PATTERN
+            manager.locate.side_effect = [(2, 10., (.1, .2)), (3, 10., None)]
+            viewer.publish_detection = Mock()
             session = SimpleNamespace(config=CONFIG, viewer=viewer, safety=manager, quiet=True, performance=None,
                                       publish_one=Mock(side_effect=[{'result': (.1, .2, .3)}, {'result': None}]))
             pipe = BlinkPipeline(session)
@@ -54,14 +96,15 @@ class SafetyTests(unittest.TestCase):
                               solve=lambda wall: ((wall, 7, 9., 8., 7., (), []), None))
                 pipe.outstanding[mac] = deque([1])
                 pipe._run_blink(group)
-            first, second = [call.args[0] for call in manager.evaluate.call_args_list]
+            first, second = [call.args[0] for call in manager.locate.call_args_list]
             self.assertEqual((first.tag_mac, first.blink_seq, first.position_m), (2, 7, (.1, .2)))
             self.assertEqual((first.board_speed_mps, first.tag_speed_mps), (2., 1.25))
             self.assertIs(first.inference, inference)
             self.assertEqual((second.tag_mac, second.position_m), (3, None))
             network.match.assert_called_with(3, {'RX1': cir})
             self.assertEqual(network.submit.call_count, 2)
-            self.assertEqual(viewer.snapshot()['led_matrix']['sectors'], FIXED_PATTERN)
+            self.assertEqual([call.args[0] for call in viewer.publish_detection.call_args_list],
+                             [(2, 10., (.1, .2)), (3, 10., None)])
 
     def test_output_process_and_web_use_same_sectors(self):
         with closing(WebViewer(CONFIG, port=0, output_only=True)) as viewer, patch('display.controller.open_display') as factory:
@@ -73,16 +116,55 @@ class SafetyTests(unittest.TestCase):
             viewer.start()
             output = SimpleNamespace(session=SimpleNamespace(viewer=viewer))
             for _ in range(2):
-                ProcessRuntime._publish(output, [('matrix', FIXED_PATTERN)])
+                ProcessRuntime._publish(output, [('detection', (2, time.time(), (1., 0.)))])
             self.assertEqual(driver.update.call_count, 2)  # 시작 시 소등과 변경 1회
-            driver.update.assert_called_with(FIXED_PATTERN)
+            expected = ('off', 'red', 'off', 'off', 'off', 'off')
+            driver.update.assert_called_with(expected)
             with urlopen(f'http://127.0.0.1:{viewer.port}/data?after=-1', timeout=3) as response:
                 state = json.load(response)['led_matrix']
-            self.assertEqual(state['sectors'], list(FIXED_PATTERN))
+            self.assertEqual(state['sectors'], list(expected))
             self.assertEqual(state['error'], '')
             self.assertEqual(state['device'], 'PI5 출력 활성')
             viewer.matrix.close()
             driver.close.assert_called_once()
+
+    def test_zone_control_and_stale_panel_without_a_new_blink(self):
+        with closing(WebViewer(CONFIG, port=0, controls=SimpleNamespace(access_code="test"))) as viewer:
+            viewer.start()
+            url = f'http://127.0.0.1:{viewer.port}'
+
+            def post(radii, origin=url):
+                command = Request(url + '/zones', json.dumps(dict(radii_m=radii)).encode(),
+                                  headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with urlopen(command, timeout=3) as response:
+                    return json.load(response)
+
+            with patch('host.classes.web_viewer.time.time', return_value=100.):
+                viewer.publish_detection((2, 100., (4., 0.)))
+                self.assertEqual(viewer.matrix.state['sectors'][1], 'yellow')
+                for radii, origin, status in (([6, 2, 3], url, 400), ([7, 6, 5], 'http://other', 403)):
+                    with self.assertRaises(HTTPError) as error:
+                        post(radii, origin)
+                    error.exception.close()
+                    self.assertEqual(error.exception.code, status)
+                self.assertEqual(viewer.zone_revision, 0)
+                state = post([7, 6, 5])
+                self.assertEqual(state['zones']['revision'], 1)
+                self.assertEqual(state['led_matrix']['sectors'][1], 'red')
+                self.assertEqual(viewer.snapshot()['zones']['radii_m'], [7, 6, 5])
+                self.assertEqual(CONFIG.detection_radii_m, (6., 4.5, 3.))
+            with patch('host.classes.web_viewer.time.time', return_value=102.):
+                viewer._check_detection_timeout()
+                state = post([3, 2, 1])
+                self.assertEqual(state['led_matrix']['stale_macs'], [2])
+                self.assertEqual(state['led_matrix']['sectors'][1], 'red')
+                viewer.set_matrix({'auto': False})
+                viewer.set_matrix({'sector': 1, 'color': 'green'})
+                viewer.publish_detection((2, 102., (4., 0.)))
+                self.assertEqual(viewer.matrix.state['sectors'][1], 'green')
+                state = viewer.set_matrix({'auto': True})['led_matrix']
+                self.assertEqual(state['stale_macs'], ())
+                self.assertEqual(state['sectors'], ('off',)*6)
 
     def test_manual_matrix_and_auto_restore(self):
         controls = SimpleNamespace(access_code="test")

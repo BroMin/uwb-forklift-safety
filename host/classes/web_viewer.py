@@ -23,7 +23,8 @@ from display.controller import LAYOUT, MatrixOutput
 from .communication import communication_record
 from .cpu_activity import mark_cpu
 from .system_status import SystemStatus
-from .zone import ZONES, zone_state
+from .zone import DEFAULT_RADII_M, make_zones, zone_state
+from .safety_manager import SafetyManager
 from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, recent_zero
 from ..common.serial import is_tag_role, tag_display_names
@@ -398,6 +399,11 @@ class WebViewer:
         self.compute_only = compute_only
         self.output_only = output_only
         self.matrix = MatrixOutput() if self.live and not compute_only else None
+        anchors = config.anchor_positions_m
+        self.safety = SafetyManager(anchors) if self.live and ANCHOR_ROLES.issubset(anchors) else None
+        self.zones = make_zones(getattr(config, 'detection_radii_m', DEFAULT_RADII_M))
+        self.zone_revision = 0
+        self.stale_macs = ()
         self.computed = {}
         if network_pipe is not None:
             from ..networks.process import RemoteNetworks
@@ -450,7 +456,7 @@ class WebViewer:
                             enabled=k in self.imu_filters.selection) for k, m in self.imu_modules.items()]
         settings = {'MATRIX_JSON': LAYOUT, 'IMU_CATALOG_JSON': imu_catalog, 'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
-                                        maximum_m=z.maximum_m) for z in ZONES],
+                                        maximum_m=z.maximum_m) for z in self.zones],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
                     'POSITION_LIMIT_JSON': LIMIT_M, 'TRAIL_MAX_JSON': TRAIL_MAX,
                     'PERFORMANCE_ENABLED_JSON': getattr(config, 'host_performance_monitor', True),
@@ -757,25 +763,66 @@ class WebViewer:
             self._updates.notify_all()
             return parsed
 
-    def publish_matrix(self, sectors):
-        """실시간 출력 측에서만 패널에 쓰고 변경된 6구역을 모든 뷰어에 알린다."""
-        if self.matrix is None or not self.matrix.update(sectors):
-            return
+    def _zone_state(self, now):
+        """탐지 판정과 지도에 동일한 속력 및 반경 [m]을 사용한다."""
+        return dict(zone_state(*board_motion(self._anchor_imu, now), self.zones), revision=self.zone_revision)
+
+    def set_zones(self, body):
+        """실시간 탐지 기준 반경 [m] 세 개를 함께 바꾸고 유효한 태그들을 재판정한다."""
+        if self.matrix is None or not isinstance(body, dict) or body.keys() != {'radii_m'}:
+            raise ValueError('실시간 탐지 반경 세 개를 지정하세요.')
+        zones = make_zones(body['radii_m'])
         with self._updates:
+            if self.zones != zones:
+                self.zones = zones
+                self.zone_revision += 1
+                self._graph_revision += 1
+                self._updates.notify_all()
+            now = time.time()
+            state = self._zone_state(now)
+            self._refresh_detection(now, state)
+            return dict(zones=state, led_matrix=self._matrix_state())
+
+    def publish_detection(self, observation):
+        """출력 프로세스에서만 자동 표시를 통합해 웹과 패널을 함께 갱신한다."""
+        with self._updates:
+            self.safety.observe(observation)
+            self._refresh_detection(time.time())
+
+    def _refresh_detection(self, now, state=None):
+        """_updates 잠금 안에서 마지막 유효 좌표와 속력 만료를 함께 반영한다."""
+        if self.safety is None or not self.safety.positions:
+            return
+        sectors, stale = self.safety.evaluate(now, (state or self._zone_state(now))['axes_m'])
+        self.publish_matrix(sectors, stale)
+
+    def _check_detection_timeout(self):
+        """Blink와 웹 요청이 모두 끊겨도 기존 서버 루프에서 미확인 상태를 갱신한다."""
+        with self._updates:
+            self._refresh_detection(time.time())
+
+    def publish_matrix(self, sectors, stale=()):
+        """실시간 출력 측에서만 패널에 쓰고 색상·태그 상태의 변경을 알린다."""
+        with self._updates:
+            if self.matrix is None or (not self.matrix.update(sectors) and stale == self.stale_macs):
+                return
+            self.stale_macs = stale
             self._graph_revision += 1
             self._updates.notify_all()
+
+    def _matrix_state(self):
+        return dict(self.matrix.state, stale_macs=self.stale_macs)
 
     def set_matrix(self, body):
         """같은 출력 장치를 공유하는 모든 실시간 뷰어에 조작 결과를 전달한다."""
         if self.matrix is None:
             raise RuntimeError('실시간 화면에서만 LED 매트릭스를 제어할 수 있습니다.')
-        previous = self.matrix.state
-        state = self.matrix.control(body)
-        if state is not previous:
-            with self._updates:
+        with self._updates:
+            previous = self.matrix.state
+            if self.matrix.control(body) is not previous:
                 self._graph_revision += 1
                 self._updates.notify_all()
-        return dict(led_matrix=state)
+            return dict(led_matrix=self._matrix_state())
 
     def publish_performance(self, snapshot: dict) -> None:
         """웹과 BINLOG가 같은 시점의 모델 처리 건수를 받도록 집계에 추가한다."""
@@ -885,9 +932,10 @@ class WebViewer:
             if self.blink_status is not None:
                 state.update(self.blink_status())
             if after != self._graph_revision:
-                if self.matrix is not None:
-                    state['led_matrix'] = self.matrix.state
                 now = time.time() if self.live else 0
+                state['zones'] = self._zone_state(now)
+                if self.matrix is not None:
+                    state['led_matrix'] = self._matrix_state()
                 mac = int(query.get('tag', [2])[0])
                 tag = self._tags.get(mac)
                 if tag is None:
@@ -956,7 +1004,6 @@ class WebViewer:
                     imu = imu_window(tag._tag_imu, now, since)
                     state.update(imu=imu['samples'], latest_imu=imu['latest'])
                 if 'include_local_imu' in options:
-                    state['zones'] = zone_state(*board_motion(self._anchor_imu, now))
                     state['board_speed'] = board_window(self._anchor_imu, now, since, GRAPH_WINDOW_S)
                     state['anchor_imu'] = {anchor: imu_window(samples, now, since) for anchor, samples in self._anchor_imu.items()
                                            if samples}
@@ -1004,7 +1051,9 @@ class WebViewer:
             return
         server = ThreadingHTTPServer(('0.0.0.0', self.port), _ViewerHandler)
         server.viewer = self
-        thread = threading.Thread(target=server.serve_forever, name='UWB-WebViewer', daemon=True)
+        if self.matrix is not None:
+            server.service_actions = self._check_detection_timeout
+        thread = threading.Thread(target=server.serve_forever, args=(.1,), name='UWB-WebViewer', daemon=True)
         try:
             thread.start()
         except BaseException:
@@ -1084,7 +1133,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         mark_cpu()
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix', '/blink-skip') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix', '/blink-skip', '/zones') or controls is None:
             self.send_error(404)
             return
         try:
@@ -1112,6 +1161,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 if viewer.set_blink_skip is None:
                     raise RuntimeError('실시간 수신이 시작되면 설정할 수 있습니다.')
                 result = viewer.set_blink_skip(body)
+            elif self.path == '/zones':
+                result = viewer.set_zones(body)
             elif self.path == '/led-matrix':
                 result = viewer.set_matrix(body)
             elif self.path == '/imu-zero':

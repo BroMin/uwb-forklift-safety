@@ -95,6 +95,8 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #matrix-manual button{grid-column:1/-1}
 #matrix-controls :is(select,button,input){cursor:pointer}
 #matrix-message{display:block;color:var(--secondary);font-size:12px;margin-top:6px}
+#matrix-stale{display:block;color:var(--warn);font-size:12px;line-height:1.5;word-break:keep-all}
+#matrix-stale:empty{display:none}
 #matrix .matrix-labels{display:flex;justify-content:space-around;color:var(--secondary);font-size:12px}
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
@@ -176,6 +178,12 @@ canvas[tabindex]:active{cursor:grabbing}
 #zone-strip output{font-variant-numeric:tabular-nums}
 #zone-strip label:has(:disabled){opacity:.5}
 #zone-strip label:has(:disabled),#zone-strip input:disabled{cursor:default}
+#zone-editor{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;margin:-2px 0 8px;color:var(--secondary)}
+#zone-editor[hidden]{display:none}
+#zone-editor label{display:flex;align-items:center;gap:4px}
+#zone-editor input{width:4.4em;background:var(--control);border:1px solid var(--outline);border-radius:4px;color:inherit;padding:3px 4px;font:inherit}
+#zone-editor button{background:var(--control);border:1px solid var(--outline);border-radius:4px;color:inherit;padding:3px 8px;font:inherit;cursor:pointer}
+#zone-editor output{color:var(--message)}
 #zone-speed{margin-left:auto;color:var(--secondary)}
 #zone-speed.unknown{color:var(--message)}
 #trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
@@ -447,10 +455,17 @@ b{font-weight:500;color:var(--strong)}
       <label>원점 <select id=map-origin><option value=config>설정 원점</option><option value=centroid>앵커 중심</option></select></label>
       <button type=button id=reset-map>보기 초기화</button>
     </div>
-    <div id=zone-strip role=group aria-label="속력에 따른 동적 구역">
-      <label><input id=show-zones type=checkbox checked>동적 구역</label>
-      <output id=zone-speed title="앵커 보드 IMU 추정 속력 · 구역은 시각화용"></output>
+    <div id=zone-strip role=group aria-label="속력에 따른 탐지 구역">
+      <label><input id=show-zones type=checkbox checked>탐지 구역</label>
+      <output id=zone-speed title="보드 속력에 따라 탐지 경계 확장 · 체크박스는 지도 표시만 변경"></output>
     </div>
+    <form id=zone-editor hidden>
+      <span>기본 반경 (m)</span>
+      <label>주의 <input type=number min=0 step=any required></label>
+      <label>경고 <input type=number min=0 step=any required></label>
+      <label>위험 <input type=number min=0 step=any required></label>
+      <button type=submit>적용</button><output role=status></output>
+    </form>
     <div id=map-frame>
       <canvas id=map width=780 height=780 aria-label="앵커와 태그 위치 지도" aria-describedby=tag-freshness></canvas>
       <div id=tag-freshness></div>
@@ -585,6 +600,7 @@ b{font-weight:500;color:var(--strong)}
     <canvas id=matrix-display width=320 height=160 aria-label="64 × 32 LED 매트릭스"></canvas>
     <div class=matrix-meta>후방 · 아래</div>
     <p class=matrix-meta id=matrix-status role=status>판정 대기 · 패널 미사용</p>
+    <output id=matrix-stale role=status></output>
     <div id=matrix-controls hidden>
       <label>자동 출력 <input id=matrix-auto type=checkbox checked></label>
       <div id=matrix-manual hidden></div>
@@ -672,6 +688,8 @@ function updateMatrix(value){
   matrixKey=key;
   document.getElementById('matrix-status').textContent=[value.status,value.device,value.error,
     value.connected?'':'웹 미리보기만 표시'].filter(Boolean).join(' · ');
+  document.getElementById('matrix-stale').textContent=value.auto!==false && value.stale_macs?.length
+    ?value.stale_macs.map(tagName).join(', ')+' · 2초 이상 위치 미확인 · 마지막 표시 유지':'';
   renderMatrixControls();
   drawMatrix(matrixCanvas,value.sectors);
 }
@@ -794,7 +812,7 @@ const centroid=anchorPoints.reduce(([x,y],p)=>[x+p[0]/anchorPoints.length,y+p[1]
 const showZones=document.getElementById('show-zones'), zoneSpeed=document.getElementById('zone-speed');
 showZones.checked=viewOptions.zones!==false;
 // 앵커 중심에서 RX1·RX2 변의 중점으로 향하는 축을 사용한다. 화면 회전과 독립적이다.
-const zoneAngle=Math.atan2((A.RX1[1]+A.RX2[1])/2-centroid[1],(A.RX1[0]+A.RX2[0])/2-centroid[0]);
+const zoneAngle=A.RX1 && A.RX2?Math.atan2((A.RX1[1]+A.RX2[1])/2-centroid[1],(A.RX1[0]+A.RX2[0])/2-centroid[0]):0;
 const zoneCos=Math.cos(zoneAngle),zoneSin=Math.sin(zoneAngle);
 const zoneUnit=Array.from({length:128},(_,i)=>[Math.cos(i*Math.PI/64),Math.sin(i*Math.PI/64)]);
 const zoneSettings=ZONES_JSON.map(zone=>{
@@ -809,6 +827,44 @@ const zoneSettings=ZONES_JSON.map(zone=>{
   zoneSpeed.before(label);
   return {...zone,label,toggle,value};
 });
+const zoneEditor=document.getElementById('zone-editor');
+const zoneInputs=Array.from(zoneEditor.querySelectorAll('input'));
+const zoneMessage=zoneEditor.querySelector('output'), zoneApply=zoneEditor.querySelector('button');
+let zoneRevision=-1, zoneDirty=false, zonePending=false, zoneRadii=zoneSettings.map(z=>z.stopped_m);
+zoneEditor.hidden=PLAYBACK_DURATION_JSON!==null;
+function updateZoneSettings(state){
+  if(!state || !Array.isArray(state.radii_m) || state.radii_m.length!==3 || !state.radii_m.every(Number.isFinite))return;
+  if(Number.isInteger(state.revision) && state.revision<zoneRevision)return;
+  if(Number.isInteger(state.revision))zoneRevision=state.revision;
+  if(state.radii_m.every((r,i)=>r===zoneRadii[i]))return;
+  zoneRadii=state.radii_m.slice();
+  if(!zoneDirty && !zonePending)zoneInputs.forEach((input,i)=>{input.value=zoneRadii[i];});
+}
+zoneInputs.forEach(input=>input.addEventListener('input',()=>{zoneDirty=true;zoneMessage.textContent='';}));
+zoneInputs.forEach((input,i)=>{input.value=zoneRadii[i];});
+zoneEditor.onsubmit=async event=>{
+  event.preventDefault();
+  if(zonePending)return;
+  const radii=zoneInputs.map(input=>Number(input.value));
+  if(!radii.every(Number.isFinite) || !(radii[0]>radii[1] && radii[1]>radii[2] && radii[2]>0)){
+    zoneMessage.textContent='주의 > 경고 > 위험 > 0 순서로 입력하세요.';return;
+  }
+  zoneInputs.forEach(input=>input.disabled=true);
+  zonePending=true;zoneApply.disabled=true;zoneMessage.textContent='적용 중…';
+  try{
+    const response=await postControl('/zones',{radii_m:radii},5000);
+    const result=await response.json();
+    if(!response.ok || result.ok===false)throw new Error(result.error || '적용하지 못했습니다.');
+    zoneDirty=false;zonePending=false;updateZoneSettings(result.zones);
+    zoneMessage.textContent='적용됨';
+    updateMatrix(result.led_matrix);
+    if(result.zones?.revision===zoneRevision){
+      latestFrame={...latestFrame,zones:result.zones};
+      if(!graphsPaused){sensorFrame=latestFrame;drawPositions();}
+    }
+  }catch(error){zoneMessage.textContent=error.message || '적용하지 못했습니다.';}
+  finally{zonePending=false;zoneApply.disabled=false;zoneInputs.forEach(input=>input.disabled=false);}
+};
 showZones.onchange=()=>{saveOption('zones',showZones.checked);drawPositions();};
 const rotation={yaw:-0.62,pitch:0.88};
 const camera=viewOptions.camera;
@@ -1310,7 +1366,7 @@ function bounds(visible){
   }
   // 범례의 반경이 변해도 지도 축척은 고정해 확장과 축소를 눈으로 비교한다.
   const fitZones=showZones.checked && zoneSettings.some(z=>z.toggle.checked);
-  const zoneHalf=fitZones?zoneSettings[0].maximum_m*1.12+Math.hypot(cx0-centroid[0],cy0-centroid[1]):0;
+  const zoneHalf=fitZones?(Math.max(...(sensorFrame.zones?.radii_m??zoneRadii))+4)*1.12+Math.hypot(cx0-centroid[0],cy0-centroid[1]):0;
   return {center,half:Math.max(mapHalf,zoneHalf)};
 }
 function drawZones(P){
@@ -1322,7 +1378,8 @@ function drawZones(P){
   zoneSpeed.classList.toggle('unknown',!known);
   const caption=known?'보드 '+(state.speed_mps*3.6).toFixed(2)+' km/h':'속력 미확인 · 기본 원';
   if(zoneSpeed.textContent!==caption)zoneSpeed.textContent=caption;
-  const axes=known?state.axes_m:zoneSettings.map(z=>[z.stopped_m,z.stopped_m]);
+  const radii=state?.radii_m??(PLAYBACK_DURATION_JSON===null?zoneRadii:zoneSettings.map(z=>z.stopped_m));
+  const axes=known && Array.isArray(state.axes_m)?state.axes_m:radii.map(r=>[r,r]);
   const paths=showZones.checked?axes.map(([major,minor])=>{
     const path=new Path2D();
     for(let j=0;j<zoneUnit.length;j++){
@@ -1351,6 +1408,29 @@ function drawZones(P){
     mc.strokeStyle=colors[i];
     mc.stroke(paths[i]);
   });
+  if(showZones.checked){
+    const outer=zoneSettings.findIndex(z=>z.toggle.checked);
+    if(outer>=0){
+      mc.strokeStyle=colors[outer]+'99'; mc.fillStyle=colors[outer]; mc.lineWidth=1;
+      for(const degrees of [-150,-90,-30,30,90,150]){
+        const a=degrees*Math.PI/180, c=Math.cos(a), s=Math.sin(a);
+        const radius=([major,minor])=>1/Math.sqrt(c*c/(major*major)+s*s/(minor*minor));
+        const point=r=>P(centroid[0]+r*(zoneCos*c-zoneSin*s),centroid[1]+r*(zoneSin*c+zoneCos*s));
+        zoneSettings.forEach((zone,i)=>{
+          if(!zone.toggle.checked)return;
+          const inner=i+1<axes.length?radius(axes[i+1]):0;
+          mc.beginPath(); mc.moveTo(...point(inner)); mc.lineTo(...point(radius(axes[i]))); mc.stroke();
+        });
+      }
+      const [cx,cy]=P(...centroid), major=axes[outer][0];
+      mc.font='bold 11px system-ui'; mc.textAlign='center'; mc.textBaseline='middle';
+      for(const [label,sign] of [['전방',1],['후방',-1]]){
+        const [x,y]=P(centroid[0]+sign*major*zoneCos,centroid[1]+sign*major*zoneSin);
+        const norm=Math.hypot(x-cx,y-cy)||1;
+        mc.fillText(label,x+18*(x-cx)/norm,y+12*(y-cy)/norm-11*Math.abs(x-cx)/norm);
+      }
+    }
+  }
   mc.restore();
 }
 function drawMap(visible){
@@ -2685,7 +2765,11 @@ async function tick(){
     if(request!==active)return;
 
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
-    if(!replay){showBlinkBuffer(j.blink_buffer,j.blink_timing,j.blink_skip);updateMatrix(j.led_matrix);}
+    if(!replay){
+      showBlinkBuffer(j.blink_buffer,j.blink_timing,j.blink_skip);
+      updateMatrix(j.led_matrix);
+      if(j.zones?.revision<zoneRevision)j.zones=latestFrame.zones;
+      updateZoneSettings(j.zones);}
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
@@ -2710,7 +2794,7 @@ async function tick(){
       tagChangePending=false;
       showFilterChange=false;
     }else if(!replay){
-      latestFrame={...latestFrame,blink_timing:j.blink_timing};
+      latestFrame={...latestFrame,blink_timing:j.blink_timing,zones:j.zones??latestFrame.zones};
       advanceTime(performance.now()/1000);
     }
     if(replay?fetchMetrics:j.performance_revision!==undefined){
