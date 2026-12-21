@@ -123,10 +123,16 @@ function setupSystemStatus(panel){
       const ram=s.ram_total>0 && Number.isFinite(s.ram_used)
         ?metric(s.ram_used/s.ram_total*100,'%',1)+' · '+(s.ram_used/2**30).toFixed(1)+' / '+(s.ram_total/2**30).toFixed(1)+' GiB'
         :'—';
+      const roles=s.process_cpu_by_role;
+      const roleRows=roles && ['usb','compute','output'].some(key=>Object.hasOwn(roles,key))
+        ?[['USB·동기화 CPU',roles.usb],['계산 CPU',roles.compute],['웹·로깅 CPU',roles.output]]
+          .map(([label,value])=>[label,value===null?'측정 중':metric(value,'%',1)])
+        :[];
       updateMetricTables(panel,[['시스템 · 1초 간격',['항목','사용량'],[
-        ['CPU 부하',cpu],['CPU 온도',temperature],['RAM',ram],
-        ['프로세스 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
-        ['프로세스 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
+        ['CPU 부하',cpu],['CPU 온도',temperature],['시스템 RAM',ram],
+        ['프로그램 전체 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
+        ...roleRows,
+        ['프로그램 전체 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
       ],{wide:true},'프로세스 CPU는 코어 1개당 100%로 합산합니다. 아래는 최근 1.25초 동안 이 프로그램이 실행된 코어의 전체 사용률입니다.']]);
       const section=panel.querySelector('.metrics-group');
       let cores=section.querySelector('.cpu-cores');

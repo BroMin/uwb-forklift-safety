@@ -131,7 +131,7 @@ class UsbPipeline(BlinkPipeline):
                 for t in tags:
                     t.sync_peak = 0
         self.output.send(('usb', dict(perf=perf, comm=comm, controls=s.controls.snapshot(),
-                            cpu=time.process_time(), rss=process_rss(), cores=activity.observations(),
+                            cpu=time.process_time(), cpu_sample_time=time.monotonic(), rss=process_rss(), cores=activity.observations(),
                             assembling=len(self.groups), last_rx=self.last_rx,
                             pending={k: q[0] for k, q in self.outstanding.items() if q},
                             stats={k: dict(t.stat) for k, t in tr.by_mac.items()},
@@ -209,7 +209,7 @@ class Calculation:
     def status(self, s, pipeline):
         v = self.viewer
         return dict(completed=pipeline.completed, rejected=pipeline.rejected, reason=pipeline.last_reason,
-                    cpu=time.process_time(), rss=process_rss(), cores=activity.observations(),
+                    cpu=time.process_time(), cpu_sample_time=time.monotonic(), rss=process_rss(), cores=activity.observations(),
                     unpaired=pipeline.unpaired, last_ms=pipeline.last_delay_ms,
                     perf=s.performance.snapshot() if s.performance else {},
                     stats={k: (t.stat['fix'], t.stat['bad_d1']) for k, t in s.tracker.by_mac.items()},
@@ -304,6 +304,7 @@ class ProcessRuntime:
         self.states = {}
         self.closed = False
         v = session.viewer
+        v.system_status.worker_samples = dict(usb=None, compute=None)
         v.controls = self
         v.blink_status = self.status
         for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks'):
@@ -410,10 +411,14 @@ class ProcessRuntime:
             s.viewer.computed = data['computed']
         activity.merge(data['cores'])
         workers = (self.usb, self.calculated)
-        totals = (sum(w.get('cpu', 0.) for w in workers), sum(w.get('rss') or 0 for w in workers))
-        s.viewer.system_status.workers = totals
+        status = s.viewer.system_status
+        status.worker_rss = sum(w.get('rss') or 0 for w in workers)
+        status.worker_samples = {
+            role: (worker['cpu_sample_time'], worker['cpu']) if 'cpu_sample_time' in worker else None
+            for role, worker in zip(('usb', 'compute'), workers)}
         if s.metrics:
-            s.metrics.worker_cpu, s.metrics.worker_rss = totals
+            s.metrics.worker_cpu = sum(w.get('cpu', 0.) for w in workers)
+            s.metrics.worker_rss = status.worker_rss
         for mac, (fix, bad) in self.calculated.get('stats', {}).items():
             stats = tr.for_mac(mac).stat
             stats['fix'], stats['bad_d1'] = fix, bad

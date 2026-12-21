@@ -126,11 +126,14 @@ class SystemStatus:
         self.previous = None
         self.latest = None
         self.previous_cores = []
-        self.workers = (0., 0)
+        self.worker_rss = 0
+        self.worker_samples = None
+        self.previous_roles = {}
 
     def snapshot(self):
-        """전체 CPU·RAM과 실행 중인 호스트 프로세스의 합계를 반환한다. 결측값은 None이다."""
+        """시스템 자원, 역할별 CPU와 프로그램 합계를 반환한다. 결측값은 None이다."""
         with self.lock:
+            workers = self.worker_samples
             now = time.monotonic()
             if self.previous and now - self.previous[0] < 1:
                 return self.latest
@@ -157,14 +160,27 @@ class SystemStatus:
                 rss, temperature = rss_bytes(), cpu_temperature()
 
             #[2]: 패널을 오래 닫았다가 열면 새 기준부터 다시 잰다.
-            worker_cpu, worker_rss = self.workers
-            process = time.process_time() + worker_cpu
+            # 자식은 IPC 도착 시각 대신 각 프로세스가 CPU 시간을 읽은 시각을 기준으로 한다.
+            samples = dict(workers or {})
+            samples['output' if workers is not None else 'host'] = (now, time.process_time())
+            role_pct = {}
+            for role, sample in samples.items():
+                previous = self.previous_roles.get(role)
+                value = None
+                if sample and previous:
+                    elapsed = sample[0] - previous[0]
+                    delta = sample[1] - previous[1]
+                    if (0 < elapsed <= 3 and 0 <= now - sample[0] <= 3
+                            and self.previous and now - self.previous[0] <= 3 and delta >= 0):
+                        value = round(100 * delta / elapsed, 1)
+                role_pct[role] = value
+            self.previous_roles = samples
             if rss is not None:
-                rss += worker_rss
-            total_pct = process_pct = None
+                rss += self.worker_rss
+            total_pct = None
             cores_pct = [None] * len(cores)
             if self.previous:
-                last, prev_cpu, prev_process = self.previous
+                last, prev_cpu = self.previous
                 if now - last <= 3:
                     for index, current in enumerate(cores):
                         previous = self.previous_cores[index] if index < len(self.previous_cores) else None
@@ -172,16 +188,16 @@ class SystemStatus:
                             total, idle = current[0] - previous[0], current[1] - previous[1]
                             if total > 0 and 0 <= idle <= total:
                                 cores_pct[index] = round(100 * (total - idle) / total, 1)
-                    process_pct = round(100 * (process - prev_process) / (now - last), 1)
                     if cpu and prev_cpu:
                         total, idle = cpu[0] - prev_cpu[0], cpu[1] - prev_cpu[1]
                         if total > 0 and 0 <= idle <= total:
                             total_pct = round(100 * (total - idle) / total, 1)
-            self.previous = now, cpu, process
+            process_pct = None if None in role_pct.values() else round(sum(role_pct.values()), 1)
+            self.previous = now, cpu
             self.previous_cores = cores
             ids = [i for i in activity.recent() if 0 <= i < len(cores)]
             self.latest = dict(cpu_pct=total_pct, cpu_cores_pct=cores_pct, active_cpu_ids=ids, cpu_temp_c=temperature,
                                ram_total=ram[0] if ram else None,
                                ram_used=ram[0] - ram[1] if ram else None,
-                               process_cpu_pct=process_pct, process_rss=rss)
+                               process_cpu_pct=process_pct, process_cpu_by_role=role_pct, process_rss=rss)
             return self.latest
