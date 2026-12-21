@@ -15,6 +15,7 @@ from .schedule import schedule_command
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
+    "execution": "processes",
     "save_logs": True,
     "save_performance_logs": False,
     "host_performance_monitor": True,
@@ -71,6 +72,7 @@ class RunConfig:
     filters: list[str] = field(default_factory=list)
     imu_filters: list[str] = field(default_factory=lambda: DEFAULT_RUN_CONFIG["imu_filters"].copy())
     neural_networks: list[str] = field(default_factory=list)
+    execution: str = "processes"
 
 
 def finite_number(value):
@@ -149,6 +151,9 @@ def parse_run_config(config: dict) -> RunConfig:
     device_group = config.get("device_group")
     if not isinstance(device_group, str) or not device_group.strip():
         raise ValueError("device_group에는 일련번호표의 그룹 코드명을 지정하세요.")
+    execution = config.get("execution", "processes")
+    if not isinstance(execution, str) or execution not in ("threads", "processes"):
+        raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
@@ -224,4 +229,4 @@ def parse_run_config(config: dict) -> RunConfig:
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks),
-                     imu_filters=list(imu_filters))
+                     imu_filters=list(imu_filters), execution=execution)

@@ -81,7 +81,7 @@ class J20HostTests(unittest.TestCase):
         modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
         output = io.StringIO()
         with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
-              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py", "--execution", "threads"]),
               patch.object(realtime, "RUN_CONFIG", config),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
               patch.object(realtime_session, "host_metadata", return_value={"git_commit": "test"}),
@@ -446,7 +446,7 @@ class J20HostTests(unittest.TestCase):
         serial = SimpleNamespace(Serial=make_port, SerialException=OSError)
         modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
         with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
-              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py", "--execution", "threads"]),
               patch.object(realtime, "RUN_CONFIG", run_config()),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
               patch.object(realtime_session, "WebViewer"),
