@@ -39,7 +39,7 @@ class MatrixDriverTests(unittest.TestCase):
         self.assertFalse(driver.framebuffer[16].any())
         self.assertFalse(driver.framebuffer[:, (21, 43)].any())
         self.assertEqual(COLORS['green'], (0, 0, 40))
-        self.assertEqual(COLORS['yellow'], (100, 0, 18))
+        self.assertEqual(COLORS['yellow'], (56, 0, 56))
         self.assertEqual(COLORS['red'], (100, 0, 0))
         saved = driver.framebuffer.copy()
         for bad in [states[:5], list(states), ('RED',) * 6, (None,) * 6]:

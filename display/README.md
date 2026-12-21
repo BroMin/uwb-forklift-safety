@@ -102,12 +102,12 @@ geometry = piomatter.Geometry(
 ```python
 OFF    = (0, 0, 0)
 GREEN  = (0, 0, 40)
-YELLOW = (100, 0, 18)
+YELLOW = (56, 0, 56)
 RED    = (100, 0, 0)
 ```
 
 - GREEN: 안전
-- YELLOW: 주의 (황색/주황색)
+- YELLOW: 주의 (노랑). 패널의 빨강과 초록을 같은 세기로 설정하고 웹에서는 밝기를 정규화해 `#FFFF00`으로 표시합니다.
 - RED: 위험
 
 ## 4. 6구역 분할 구조
