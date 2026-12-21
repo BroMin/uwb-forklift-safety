@@ -24,7 +24,7 @@ from ..common.positioning import position_spread
 from ..common.protocol import process_position_report
 from ..common.recording_metadata import DeviceStatus, host_metadata, read_device_metadata
 from ..common.sensors import TAG_MAC, SensorLog, parse_tag_period, serial_report_lines
-from ..common.serial import find_uwb_ports, open_serial_port
+from ..common.serial import find_uwb_ports, is_tag_role, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
 
@@ -119,7 +119,7 @@ def _process_report(name, line, tracker, sensors, logger, received_ns, monitor, 
     if primary and controls is not None and batch:
         controls.observe_schedule(frame[7] | frame[8] << 8, batch[0], batch[1])
     elif primary and controls is not None and (period := parse_tag_period(frame)) is not None:
-        controls.observe_tag_period(*period)
+        controls.observe_tag_period(*period, mac=mac)
     if sensors.on_blink is not None:
         sensors.on_blink(mac, name, ts, frame)
     sensors.record_signal(name, frame[2], rsl, fsl, mac)
@@ -173,7 +173,7 @@ def port_stream(serial, port: str, name: str, tr: Tracker, stop: threading.Event
         controls = controls or DeviceControl()
         with (controls.connect(name, send, starting=True) as channel,
               MonitorCommand(name, channel.send, metrics, retries=2) as ack, ExitStack() as cleanup):
-            if name != 'TAG':
+            if not is_tag_role(name):
                 cleanup.callback(channel.send, b'CIR 0\r')
             setup = PortSetup(controls, channel, ack, logger, metrics)
             first_report = first_measurement = True
@@ -189,7 +189,7 @@ def port_stream(serial, port: str, name: str, tr: Tracker, stop: threading.Event
                 activity = True
                 if isinstance(line, str):
                     setup.observe(line)
-                if name == 'TAG':
+                if is_tag_role(name):
                     continue
                 started = time.monotonic_ns()
                 if performance is not None:
@@ -331,15 +331,16 @@ class PortSetup:
 
 def discover_anchors(list_ports, group: str, roles: tuple[str, ...]) -> Devices:
     """J20 일련번호로 이 실행에 사용할 앵커·태그 포트를 찾는다."""
-    ports, registered, warnings = find_uwb_ports(list_ports, group, roles, transport='J20', optional_roles=('TAG',))
-    tag = ports.pop('TAG', None)
+    ports, registered, warnings = find_uwb_ports(list_ports, group, roles, transport='J20', include_tags=True)
+    tags = {name: ports.pop(name) for name in tuple(ports) if is_tag_role(name)}
     for warning in warnings:
         print(warning, file=sys.stderr)
     if not ports:
         raise RuntimeError(f'{group}에서 수신할 J20 앵커 포트가 없습니다.')
     if len(ports) < len(roles):
         print('좌표 계산에는 RX1~RX4의 J20 포트가 모두 필요합니다.', file=sys.stderr)
-    return Devices(ports, registered, tag)
+    legacy = tags.pop('TAG', None)
+    return Devices(ports, registered, legacy, tags)
 
 
 class RealtimeSession:
@@ -385,20 +386,20 @@ class RealtimeSession:
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
         devices = discover_anchors(list_ports, self.group, self.tracker.roles)
-        return devices.anchors, devices.registered, devices.tag
+        return devices.anchors, devices.registered, devices.tags
 
-    def recording_metadata(self, ports: dict, registered: dict, tag_port: str | None) -> dict:
+    def recording_metadata(self, ports: dict, registered: dict, tags: dict) -> dict:
         """연결된 포트와 사전에 확인한 설정을 이 실행의 메타데이터로 만든다."""
-        connected = dict(ports, TAG=tag_port)
+        connected = {**ports, **tags}
         return {'host': host_metadata(), 'transport': 'J20', 'startup_modes': self.modes, 'imu_by_anchor': True,
                 'performance_sampling': {'report_every': 16, 'buffered_write_every': 64,
                                          'performance_update_every': 64} if self.performance else None,
                 'devices': {role: {'j20_serial': registered.get(role) or None, 'port': connected.get(role),
                                    'settings_snapshot': self.device_settings.get(role)}
-                            for role in (*self.tracker.roles, 'TAG')}}
+                            for role in (*self.tracker.roles, *filter(is_tag_role, registered))}}
 
-    def print_start(self, tag_serial, tag_port):
-        """앵커 배치, 보정값, 로그 경로와 태그 연결 정보(tag_serial, tag_port: str | None)를 출력한다."""
+    def print_start(self, registered, tags):
+        """앵커 배치, 보정값, 로그 경로와 등록 태그별 J20 연결 정보를 출력한다."""
         tr = self.tracker
         print('앵커 ' + '  '.join(f'{name}{self.config.anchor_positions_m[name]}' for name in tr.roles))
         print(f'마스터 {tr.master}   거리: TWR 실측')
@@ -411,7 +412,9 @@ class RealtimeSession:
         print(f'원격 웹 장치 제어 코드 {self.controls.access_code}')
         execution = '3프로세스' if self.process_mode else '멀티스레드'
         print(f'수신 설정 {self.group} · J20 · {execution}')
-        print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
+        for role in filter(is_tag_role, registered):
+            serial = registered[role] or '미등록'
+            print(f'[{self.group}-{role}] J20 S/N {serial} | {tags.get(role, "시리얼 미연결")}')
 
     def publish_fixes(self, show: bool):
         """완성된 좌표를 파일과 웹에 한 번씩 전달한다. show가 참이면 다음 터미널 출력에 쓸 좌표를 갱신한다."""
@@ -572,13 +575,15 @@ class RealtimeSession:
                 lines.append(summary)
         print('\n'.join(lines), flush=True)
 
-    def read_ports(self, serial, ports, tag_port):
+    def read_ports(self, serial, ports, tags):
         """한 스레드가 각 J20을 논블로킹으로 한 청크씩 순회하고 동기화한다."""
         streams = {}
-        for name, port in {**ports, **({'TAG': tag_port} if tag_port else {})}.items():
+        if isinstance(tags, str):
+            tags = {'TAG': tags}
+        for name, port in {**ports, **(tags or {})}.items():
             monitor = self.communication.ports.get(name) if self.communication else None
             streams[name] = port_stream(serial, port, name, self.tracker, self.stop, self.sensors,
-                                        None if name == 'TAG' else self.logger, self.performance,
+                                        self.logger if name in ports else None, self.performance,
                                         monitor, self.controls, self.metrics, multiplex=True)
         try:
             with ExitStack() as stack:
@@ -600,10 +605,10 @@ class RealtimeSession:
             self.reader_error = error
             self.stop.set()
 
-    def receive(self, serial, ports: dict, tag_port: str | None = None):
+    def receive(self, serial, ports: dict, tags: dict | None = None):
         """USB 수신·동기화와 분리해 웹 성능 집계 및 터미널 출력을 갱신한다."""
         self.communication = CommunicationMonitor(ports) if self.performance is not None else None
-        self.usb_thread = threading.Thread(target=self.read_ports, args=(serial, ports, tag_port),
+        self.usb_thread = threading.Thread(target=self.read_ports, args=(serial, ports, tags),
                                            name='UWB-USB', daemon=True)
         self.usb_thread.start()
 
@@ -728,9 +733,9 @@ class RealtimeSession:
 
         #[1]: 장치 확인 후 웹 서버와 센서 처리 시작
         if devices is None:
-            ports, registered, tag_port = self.find_anchors(list_ports)
+            ports, registered, tags = self.find_anchors(list_ports)
         else:
-            ports, registered, tag_port = devices.anchors, devices.registered, devices.tag
+            ports, registered, tags = devices.anchors, devices.registered, devices.tags
         with ExitStack() as resources:
             if self.process_mode:
                 from .process_runtime import ProcessRuntime
@@ -742,7 +747,7 @@ class RealtimeSession:
                 raise RuntimeError(f'웹 서버 시작 실패 (포트 {self.viewer.port}): {error}') from error
             resources.callback(self.viewer.close)
             if self.config.save_logs or self.save_metrics:
-                metadata = self.recording_metadata(ports, registered, tag_port)
+                metadata = self.recording_metadata(ports, registered, tags)
             if self.config.uwb_performance_monitor:
                 if self.save_metrics:
                     config = replace(self.config, device_group=self.group, tag_k_m=self.tracker.tag_k,
@@ -784,8 +789,8 @@ class RealtimeSession:
             if isinstance(self.logger, Logger):
                 self.logger.start_writer()
             self.viewer.system_status.snapshot()
-            self.print_start(registered.get('TAG'), tag_port)
-            if self.metrics is not None and tag_port is None:
+            self.print_start(registered, tags)
+            if self.metrics is not None and not tags:
                 print('계측 대상은 연결된 앵커입니다. 태그 내부 계측에는 태그 J20 연결이 필요합니다.')
 
             #[2]: 중단 또는 연결 해제 시 마지막 좌표까지 저장
@@ -793,13 +798,13 @@ class RealtimeSession:
                 if self.performance is not None:
                     self.performance.checkpoint('runtime_start', time.monotonic_ns())
                 if self.process_mode:
-                    self.pipeline.run(ports, tag_port)
+                    self.pipeline.run(ports, tags)
                     return
                 if isinstance(self.tracker, Tracker) and isinstance(self.sensors, SensorLog):
                     pipeline = BlinkPipeline(self)
                     pipeline.start()
                     self.pipeline = pipeline
-                self.receive(serial, ports, tag_port)
+                self.receive(serial, ports, tags)
             except KeyboardInterrupt:
                 print('\n종료')
             finally:

@@ -31,10 +31,10 @@ class StatModeCheck(ModeCheck):
         from host.scan_update_modules import SerialReader
 
         results = {}
-        ports = dict(devices.anchors, TAG=devices.tag)
+        ports = {**devices.anchors, **devices.tags}
         for role, port in ports.items():
-            expected = 'SIMPLETX' if role == 'TAG' else 'LISTENER'
-            expected_master = None if role == 'TAG' else role == config.master
+            expected = 'SIMPLETX' if role not in devices.anchors else 'LISTENER'
+            expected_master = None if role not in devices.anchors else role == config.master
             info = None
             if port:
                 try:

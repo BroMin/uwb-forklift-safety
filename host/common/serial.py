@@ -61,6 +61,11 @@ def unique_json_keys(pairs: list[tuple[str, object]]):
     return result
 
 
+def is_tag_role(role: str) -> bool:
+    """기존 TAG와 번호가 붙은 TAG1, TAG2 등의 J20 역할만 인정한다."""
+    return isinstance(role, str) and re.fullmatch(r"TAG[0-9]*", role) is not None
+
+
 def tag_address(value: object) -> int | None:
     """등록표의 10진수 MAC을 태그 주소 범위로 검증한다."""
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}", value):
@@ -153,6 +158,7 @@ def find_uwb_ports(
     *,
     transport: Literal["J9", "J20"] = "J20",
     optional_roles: Collection[str] = (),
+    include_tags: bool = False,
     serial_map_path: Path = SERIAL_MAP,
 ):
     """
@@ -184,6 +190,8 @@ def find_uwb_ports(
 
     #[3]: 등록과 연결 양쪽에서 번호가 하나씩 일치하는 역할만 선택함
     selected = {}
+    if include_tags:
+        optional_roles = tuple(dict.fromkeys((*optional_roles, *filter(is_tag_role, registered))))
     for role in (*roles, *optional_roles):
         number = registered.get(role)
         candidates = devices.get(number, [])

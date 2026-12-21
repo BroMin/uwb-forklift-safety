@@ -1,7 +1,7 @@
 """실시간 UWB 실행 단계와 교체용 구현 사이의 계약."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import dist, isfinite
 from pathlib import Path
 from typing import Callable
@@ -18,7 +18,13 @@ class Devices:
 
     anchors: dict[str, str]
     registered: dict[str, str]
-    tag: str | None
+    tag: str | None = None
+    numbered_tags: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def tags(self) -> dict[str, str]:
+        """기존 TAG와 번호별 연결 포트를 같은 역할 사전으로 제공한다."""
+        return {'TAG': self.tag, **self.numbered_tags} if self.tag else self.numbered_tags
 
 
 class ModeSetup(ABC):

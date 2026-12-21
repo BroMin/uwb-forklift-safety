@@ -14,6 +14,7 @@ function metric(value,unit,digits){
 function metricTable(title,columns,rows,{wide=false,groups=null}={}){
   const section=document.createElement('section');
   section.className='metrics-group'+(wide?' metrics-wide':'');
+  section.dataset.columns=JSON.stringify(columns);
   const heading=document.createElement('h3');
   heading.textContent=title;
   section.append(heading);
@@ -77,6 +78,7 @@ function updateMetricTables(details,tables){
     let section=grid.children[index];
     const body=section?.querySelector('tbody');
     const sameRows=section?.firstElementChild.textContent===title && body?.rows.length===rows.length &&
+      section.dataset.columns===JSON.stringify(columns) &&
       rows.every((row,i)=>body.rows[i].cells.length===row.length && body.rows[i].cells[0].textContent===row[0]);
     if(sameRows){
       rows.forEach((row,i)=>{
@@ -243,7 +245,8 @@ function renderRuntime(details,snapshot,anchors){
 
 //[2]: 모듈 시계로 계측한 시간과 누적 건수. 호스트의 J20 통계와 구분한다.
 function renderModules(details,modules){
-  const anchors=Object.keys(modules).filter(name=>name!=='TAG');
+  const tags=Object.keys(modules).filter(name=>/^TAG[0-9]*$/.test(name)).sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
+  const anchors=Object.keys(modules).filter(name=>name.startsWith('RX'));
   const tables=[];
   if(anchors.length){
     const stages=[['cir_us','CIR 읽기'],['ready_us','수신 재개'],['wait_us','IMU 처리'],
@@ -258,10 +261,11 @@ function renderModules(details,modules){
     tables.push(['앵커 누적',['항목',...anchors],
       counts.map(([key,label])=>[label,...anchors.map(name=>metric(modules[name][key],'건'))])]);
   }
-  if(modules.TAG){
+  if(tags.length){
     const counts=[['records','계측'],['tx_failed','송신 실패'],['tx_late','시각 경과'],
                   ['tx_rejected','예약 거절'],['drops','계측 누락']];
-    tables.push(['태그 누적',['항목','TAG'],counts.map(([key,label])=>[label,metric(modules.TAG[key],'건')])]);
+    tables.push(['태그 누적',['항목',...tags],
+      counts.map(([key,label])=>[label,...tags.map(name=>metric(modules[name][key],'건'))])]);
   }
   updateMetricTables(details,tables);
 }

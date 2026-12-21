@@ -66,7 +66,7 @@ class ReceiveTimingTests(unittest.TestCase):
         tr = Tracker(0., 0., cfg, lambda _: (0., 0.), performance=perf)
         args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
         session = runtime.RealtimeSession(args, cfg, tr, performance=perf)
-        devices = SimpleNamespace(anchors={'RX1': 'dummy'}, registered={}, tag=None)
+        devices = SimpleNamespace(anchors={'RX1': 'dummy'}, registered={}, tags={})
 
         def run(serial, ports, tag):
             session.communication = CommunicationMonitor(ports, started_ns=0)

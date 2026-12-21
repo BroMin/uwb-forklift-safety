@@ -67,7 +67,7 @@ def _reply(target, request):
     number, method, body = request
     try:
         return number, method, body, getattr(target, method)(body), None
-    except (ValueError, RuntimeError, TimeoutError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         return number, method, body, None, exc
 
 
@@ -138,7 +138,7 @@ class UsbPipeline(BlinkPipeline):
                             acks=s.metrics.acks if s.metrics else {}, totals=s.metrics.stats if s.metrics else {})))
 
 
-def _usb(output, cfg, ring, commands, stop, ports, tag_port):
+def _usb(output, cfg, ring, commands, stop, ports, tags):
     import serial
     config, k, delta, monitor = cfg
     perf = load_stage(config.stages, 'performance') if monitor else None
@@ -157,7 +157,7 @@ def _usb(output, cfg, ring, commands, stop, ports, tag_port):
                             metrics=tracker.metrics, reader_error=None)
     state.pipeline = UsbPipeline(state, ring, output)
     threading.Thread(target=_device_requests, args=(commands, controls), daemon=True).start()
-    RealtimeSession.read_ports(state, serial, ports, tag_port)
+    RealtimeSession.read_ports(state, serial, ports, tags)
     state.pipeline.expire(flush=True)
     state.pipeline.dispatch(final=True)
     ring.put(None)
@@ -466,7 +466,7 @@ class ProcessRuntime:
         elif kind == 'error':
             raise RuntimeError('호스트 자식 프로세스 오류\n' + args[0])
 
-    def run(self, ports, tag_port):
+    def run(self, ports, tags):
         s = self.session
         if s.logger is not None and not isinstance(s.logger, Logger):
             raise ValueError('프로세스 모드에는 BINLOG 기록기가 필요합니다.')
@@ -481,7 +481,7 @@ class ProcessRuntime:
         try:
             for name, target, args in (
                     ('UWB-Compute', _compute, (self.settings, s.args)),
-                    ('UWB-USB', _usb, (self.device, self.stop, ports, tag_port))):
+                    ('UWB-USB', _usb, (self.device, self.stop, ports, tags))):
                 reader, sender = self.ctx.Pipe(duplex=False)
                 child = self.ctx.Process(target=_worker, name=name, args=(target, sender, config, self.ring, *args))
                 child.start()

@@ -24,7 +24,7 @@ from .system_status import SystemStatus
 from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, recent_zero
-from ..common.serial import tag_display_names
+from ..common.serial import is_tag_role, tag_display_names
 from ..common.sensors import CIR_WINDOW_KEYS, valid_cir_geometry, valid_cir_payload
 from ..filters import FilterChain, filter_groups, load_filters
 from ..stages.loading import load_stage
@@ -279,7 +279,7 @@ def performance_record(snapshot: dict | None) -> dict | None:
     modules = {}
     source = snapshot.get('modules')
     if isinstance(source, dict):
-        for role in (*SENSOR_ANCHORS, 'TAG'):
+        for role in (*SENSOR_ANCHORS, *filter(is_tag_role, source)):
             row = source.get(role)
             if not isinstance(row, dict) or type(row.get('records')) is not int or not 0 < row['records'] <= sys.maxsize:
                 continue

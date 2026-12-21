@@ -7,6 +7,7 @@ from threading import Condition, Lock
 
 from ..common.constants import ANCHOR_ROLES
 from ..common.schedule import schedule_command
+from ..common.serial import is_tag_role
 from ..common.sensors import CIR_MAX_SAMPLES
 
 
@@ -21,6 +22,7 @@ class PortControl:
 
     def __init__(self, role: str, send, *, starting=False):
         self.role = role
+        self.is_tag = is_tag_role(role)
         self.write = send
         self.condition = Condition()
         self.write_lock = Lock()
@@ -48,22 +50,22 @@ class PortControl:
     def observe(self, line: str) -> dict | None:
         """응답 한 줄에서 SDK가 앞에 붙인 명령 에코를 걷어내고 확인된 설정을 갱신한다."""
         line = line.strip().rsplit('\r', 1)[-1].strip()
-        if self.role != 'TAG' and (match := re.fullmatch(r'SCHED: ([0-9]{1,5})', line)):
+        if not self.is_tag and (match := re.fullmatch(r'SCHED: ([0-9]{1,5})', line)):
             state = {'schedule_revision': int(match[1])}
-        elif self.role != 'TAG' and (match := re.fullmatch(r'IMURATE: ([0-9]{1,3})', line)):
+        elif not self.is_tag and (match := re.fullmatch(r'IMURATE: ([0-9]{1,3})', line)):
             state = {'imu_hz': int(match[1])}
-        elif self.role == 'TAG' and (match := re.fullmatch(r'TAGID: ([0-9]{1,5})', line)):
+        elif self.is_tag and (match := re.fullmatch(r'TAGID: ([0-9]{1,5})', line)):
             state = {'mac': int(match[1])}
-        elif self.role != 'TAG' and line in ('SYNCM: 0', 'SYNCM: 1'):
+        elif not self.is_tag and line in ('SYNCM: 0', 'SYNCM: 1'):
             state = {'sync_master': line.endswith('1')}
-        elif self.role != 'TAG' and line in ('CIR: 0', 'CIR: 1'):
+        elif not self.is_tag and line in ('CIR: 0', 'CIR: 1'):
             state = {'cir': line.endswith('1')}
-        elif self.role != 'TAG' and (match := CIR_WINDOW_REPLY.fullmatch(line)):
+        elif not self.is_tag and (match := CIR_WINDOW_REPLY.fullmatch(line)):
             before, after = map(int, match.groups())
             if after < 1 or before + after > CIR_MAX_SAMPLES:
                 return
             state = {'before': before, 'after': after}
-        elif self.role == 'TAG' and (match := TAG_REPLY.fullmatch(line)):
+        elif self.is_tag and (match := TAG_REPLY.fullmatch(line)):
             imu, period = map(int, match.groups())
             if not TAG_MIN_PERIOD_MS <= period <= TAG_MAX_PERIOD_MS:
                 return
@@ -140,7 +142,7 @@ class DeviceControl:
     def startup_commands(self, name):
         """포트별 시작 명령과 응답 필드, 기대값을 순서대로 반환한다. 조회는 값만 확인한다."""
         schedule = self.schedule
-        if name == 'TAG':
+        if is_tag_role(name):
             yield (b'TAGID\r', 'mac', None) if schedule else (b'TAGCFG\r', 'imu', None)
             return
         yield b'CIR 1\r', 'cir', True
@@ -215,16 +217,19 @@ class DeviceControl:
                                               accepted=state.get('schedule_revision') == self.schedule['revision'])
         return states
 
-    def observe_tag_period(self, request_id: int, period_ms: int) -> None:
+    def observe_tag_period(self, request_id: int, period_ms: int, mac: int = 2) -> None:
         """동기 마스터가 받은 Blink에서 태그가 적용한 주기와 요청 ID를 확인한다."""
         if TAG_MIN_PERIOD_MS <= period_ms <= TAG_MAX_PERIOD_MS:
             with self.lock:
                 relay = self.ports.get(self.master)
-                tag = self.ports.get('TAG')
+                tags = [port for port in self.ports.values() if port.is_tag]
             if relay is not None:
                 relay.observe_state(dict(tag_request_id=request_id, tag_period_ms=period_ms), periodic=True)
-            if tag is not None:
-                tag.observe_state(dict(period_ms=period_ms), periodic=True)
+            for tag in tags:
+                with tag.condition:
+                    address = tag.state.get('mac', 2 if tag.role == 'TAG' else None)
+                if address == mac:
+                    tag.observe_state(dict(period_ms=period_ms), periodic=True)
 
     def apply_cir_window(self, before: int, after: int) -> dict:
         """연결된 모든 앵커에 공통 CIR 창을 적용하고 응답 실패를 모은다."""
@@ -283,7 +288,7 @@ class DeviceControl:
             return dict(anchor=self.master, period_ms=period_ms)
         if role in ANCHOR_ROLES and set(desired) == {'cir'} and type(desired['cir']) is bool:
             command = f"CIR {int(desired['cir'])}\r"
-        elif (role == 'TAG' and set(desired) == {'imu', 'period_ms'} and type(desired['imu']) is bool
+        elif (is_tag_role(role) and set(desired) == {'imu', 'period_ms'} and type(desired['imu']) is bool
               and type(desired['period_ms']) is int and TAG_MIN_PERIOD_MS <= desired['period_ms'] <= TAG_MAX_PERIOD_MS):
             command = f"TAGCFG {int(desired['imu'])} {desired['period_ms']}\r"
         else:

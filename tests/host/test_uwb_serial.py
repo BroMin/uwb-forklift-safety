@@ -65,6 +65,30 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(selected, {})
         self.assertIn("[PI5-RX1] J20 일련번호 미등록", warnings)
 
+    def test_numbered_tags_are_optional_and_never_count_as_anchors(self):
+        table = {('PI4', 'RX1'): ('', 'C9271905EE87'),
+                 ('PI4', 'TAG1'): ('', 'C3C960C24C28'),
+                 ('PI4', 'TAG2'): ('', 'C3460AB0BB49'),
+                 ('PI5', 'TAG1'): ('', 'C3460AB0BB49')}
+        def port(role):
+            return SimpleNamespace(device=role, vid=0x1915, pid=0x520F, serial_number=table['PI4', role][1])
+
+        with patch.object(serial_ports, 'load_serial_map', return_value=(table, {})):
+            for connected in [(), ('TAG2',), ('TAG1', 'TAG2')]:
+                ports = SimpleNamespace(comports=lambda: [port(k) for k in ('RX1', *connected)])
+                devices = realtime_session.discover_anchors(ports, 'PI4', ('RX1',))
+                self.assertEqual(devices.anchors, {'RX1': 'RX1'})
+                self.assertEqual(devices.tags, {k: k for k in connected})
+                self.assertEqual(devices.registered['TAG1'], 'C3C960C24C28')
+                with patch('host.stages.defaults.open_serial_port'), patch('host.scan_update_modules.SerialReader') as reader:
+                    reader.return_value.info = {'Current App': 'SIMPLETX'}
+                    modes = StatModeCheck().verify(Mock(), SimpleNamespace(master='RX1'), devices)
+                    self.assertEqual(set(modes), {'RX1', *connected})
+                    for k in connected:
+                        self.assertEqual(modes[k]['status'], 'verified')
+            with self.assertRaises(RuntimeError):
+                realtime_session.discover_anchors(SimpleNamespace(comports=lambda:[port('TAG1')]), 'PI4', ('RX1',))
+
     def test_realtime_uses_configured_group_and_j20_even_with_legacy_j9_setting(self):
         config = run_config(com_port="J9", device_group="LAB", master="RX3", slaves=["RX4", "RX1", "RX2"])
         registry = {("LAB", "RX1"): ("760197764", "C9271905EE87"),
@@ -103,7 +127,7 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(thread.call_count, 1)
         usb = thread.call_args.kwargs
-        self.assertEqual(usb["args"], (serial, {"RX1": "COM4"}, "COM7"))
+        self.assertEqual(usb["args"], (serial, {"RX1": "COM4"}, {"TAG": "COM7"}))
         self.assertEqual(usb["target"].__self__.tracker.master, "RX3")
         self.assertTrue(usb["target"].__self__.stop.is_set())
         self.assertEqual(thread.return_value.join.call_count, 1)

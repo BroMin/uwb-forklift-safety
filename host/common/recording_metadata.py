@@ -6,6 +6,8 @@ import platform
 import re
 import subprocess
 
+from .serial import is_tag_role
+
 
 STATUS_HEADER = re.compile(r'JS([0-9a-fA-F]{4})(?=\{"(?:Info|RX Events)":\{)')
 MAX_STATUS = 4096
@@ -17,9 +19,9 @@ def read_device_metadata(path: Path | None) -> dict:
         return {}
     with path.expanduser().open(encoding='utf-8-sig') as stream:
         data = json.load(stream)
-    if not isinstance(data, dict) or any(role not in ('RX1', 'RX2', 'RX3', 'RX4', 'TAG')
+    if not isinstance(data, dict) or any((role not in ('RX1', 'RX2', 'RX3', 'RX4') and not is_tag_role(role))
                                           or not isinstance(settings, dict) for role, settings in data.items()):
-        raise ValueError('장치 설정은 RX1~RX4 또는 TAG 이름별 JSON 객체여야 합니다.')
+        raise ValueError('장치 설정은 RX1~RX4 또는 태그(TAG, TAG1 등) 이름별 JSON 객체여야 합니다.')
     return data
 
 
