@@ -200,6 +200,10 @@ canvas[tabindex]:active{cursor:grabbing}
 .metrics-content thead,.metrics-total{background:var(--selected)}
 #system-panel table{min-width:0;white-space:normal}
 #system-panel td{font-variant-numeric:tabular-nums}
+.cpu-cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,100px),1fr));gap:6px 10px;margin-top:8px}
+.cpu-core{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 5px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--text)}
+.cpu-core-bar{grid-column:1 / -1;height:5px;background:var(--border);border-radius:3px;overflow:hidden}
+.cpu-core-bar>div{height:100%;background:var(--strong);border-radius:3px}
 .metrics-content .metrics-position{min-width:0;table-layout:fixed;white-space:normal}
 .metrics-position th:first-child{width:32%}
 .metrics-position td{word-break:keep-all}

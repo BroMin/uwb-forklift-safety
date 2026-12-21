@@ -116,7 +116,7 @@ function setupSystemStatus(panel){
       const response=await fetch('/system',{cache:'no-store',signal:AbortSignal.timeout(3000)});
       if(!response.ok)throw new Error(response.status);
       const s=await response.json();
-      const cpu=s.process_cpu_pct===null?'측정 중':metric(s.cpu_pct,'%',1);
+      const cpu=s.cpu_pct===null?'측정 중':metric(s.cpu_pct,'%',1);
       const temperature=s.cpu_temp_c===null?'미지원':metric(s.cpu_temp_c,' °C',1);
       const ram=s.ram_total>0 && Number.isFinite(s.ram_used)
         ?metric(s.ram_used/s.ram_total*100,'%',1)+' · '+(s.ram_used/2**30).toFixed(1)+' / '+(s.ram_total/2**30).toFixed(1)+' GiB'
@@ -126,6 +126,35 @@ function setupSystemStatus(panel){
         ['프로세스 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
         ['프로세스 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
       ],{wide:true},'프로세스 CPU는 코어 1개를 100%로 표시합니다.']]);
+      const section=panel.querySelector('.metrics-group');
+      let cores=section.querySelector('.cpu-cores');
+      if(!cores){
+        cores=document.createElement('div');
+        cores.className='cpu-cores';
+        cores.setAttribute('aria-label','논리 CPU 코어별 사용량');
+        section.append(cores);
+      }
+      const values=Array.isArray(s.cpu_cores_pct)?s.cpu_cores_pct:[];
+      cores.style.display=values.length?'':'none';
+      if(cores.children.length!==values.length){
+        cores.replaceChildren(...values.map((_,i)=>{
+          const item=document.createElement('div');
+          item.className='cpu-core';
+          const label=document.createElement('span');
+          label.textContent='CPU'+i;
+          const value=document.createElement('span');
+          const bar=document.createElement('div');
+          bar.className='cpu-core-bar';
+          bar.append(document.createElement('div'));
+          item.append(label,value,bar);
+          return item;
+        }));
+      }
+      values.forEach((value,i)=>{
+        const item=cores.children[i];
+        item.children[1].textContent=metric(value,'%',1);
+        item.children[2].firstElementChild.style.width=(Number.isFinite(value)?Math.max(0,Math.min(100,value)):0)+'%';
+      });
     }catch{
       metricsMessage(panel,'호스트 상태를 확인할 수 없습니다. 다시 연결하는 중입니다.');
     }finally{
