@@ -398,6 +398,7 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 ```json
 {
     "save_logs": true,
+    "print_log_console": true,
     "save_performance_logs": false,
     "host_performance_monitor": true,
     "uwb_performance_monitor": false,
@@ -422,6 +423,8 @@ UWB 보고가 없거나 오류가 있으면 `통신 정상 · UWB 미확인`을 
 최상위 그룹 키다. 선택한 그룹의 RX1~RX4를 J20 일련번호로 찾아 수신하고, TAG 일련번호와
 시리얼 연결 상태를 시작할 때 표시한다. 위치 계산에 필요한 태그 데이터는 앵커가 UWB로 수신한다.
 이전 설정에 남은 `com_port`는 무시한다.
+
+`print_log_console`은 기본 `true`다. `false`로 두면 실시간 좌표와 주기적인 상태·성능 로그, 종료 시 통계 요약을 콘솔에 출력하지 않는다. 시작 안내와 제어 코드, 오류 및 저장 경로는 계속 표시한다. 웹 뷰어와 파일 기록은 독립적으로 동작한다.
 
 `save_logs`가 `true`이거나 키를 생략하면 실행당 `data/logs/uwb_<실행시각>.binlog` 하나를 저장한다.
 `false`이면 실시간 웹 화면과 수신 통계를 갱신하며 로그 저장을 건너뛴다.
@@ -492,7 +495,7 @@ RSL 평균과 FSL 평균은 선택한 태그에 대해 RX1~RX4가 마지막으�
 `host_performance_monitor`를 켜면 첫 수신·측정·좌표 지연과
 호스트의 **시작**과 **런타임**에서 단계별 최소·평균·최대·건수를 볼 수 있다.
 런타임의 마지막 표는 같은 Blink의 첫 호스트 보고부터 기본 좌표 계산까지의 지연을 집계한다.
-종료 시에는 터미널에도 성능 요약이 나온다.
+`print_log_console`을 켜면 종료 시 터미널에도 성능 요약이 나온다.
 `save_logs`도 켜면 `counters` 레코드에 누적 결과를 저장한다. `program_start`는 `main()` 진입
 시점이며, 같은 Blink의 지연은 네 앵커 중 첫 호스트 수신부터 좌표 완성까지의 시간이다.
 앵커별 보고 처리와 로그 버퍼 쓰기는 각각 16건, 64건 단위로 시간을 샘플링한다.

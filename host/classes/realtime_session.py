@@ -358,7 +358,7 @@ class RealtimeSession:
         self.config  = config
         self.tracker = tracker
         self.group   = config.device_group if args.mode is None else PI_GROUPS[args.mode]
-        self.quiet   = args.quiet
+        self.quiet   = args.quiet or not config.print_log_console
         self.performance = performance
         self.metrics = None
         self.communication = None
@@ -512,6 +512,17 @@ class RealtimeSession:
 
     def print_status(self, elapsed: float):
         """실행 시간 elapsed [s]와 직전 1초의 태그별 최신 좌표, 수신·시스템 상태를 함께 출력한다."""
+        system = self.viewer.system_status.snapshot()
+        summary = None
+        if self.metrics is not None:
+            for name in ('cpu_pct', 'cpu_temp_c', 'ram_used', 'ram_total'):
+                if system[name] is not None:
+                    self.metrics.value('system_' + name, system[name])
+            summary = self.metrics.tick(emit=False)
+        if not self.config.print_log_console:
+            self.terminal_fixes.clear()
+            return
+
         tr = self.tracker
         stats = tr.stat
         lines = [f'\n[{elapsed:6.1f}s] TXTS {stats["txts"]:,}  동기 {stats["sync"]:,}  '
@@ -553,7 +564,6 @@ class RealtimeSession:
                 lines.append(f'          마지막 태그 가속도 {age:.1f}초 전')
 
         #[3]: 웹과 같은 호스트 측정값을 사용하고 PERF도 한 번에 출력한다.
-        system = self.viewer.system_status.snapshot()
         cpu = system['cpu_pct']
         temp = system['cpu_temp_c']
         total = system['ram_total']
@@ -570,13 +580,8 @@ class RealtimeSession:
                          f"처리 중 {p['busy_ms']}ms 완료 {p['complete']} 미결합 {p['unpaired']} 추론 제외 {p['rejected']}")
             if self.pipeline.last_reason:
                 lines.append('        최근 제외 ' + self.pipeline.last_reason)
-        if self.metrics is not None:
-            for name in ('cpu_pct', 'cpu_temp_c', 'ram_used', 'ram_total'):
-                if system[name] is not None:
-                    self.metrics.value('system_' + name, system[name])
-            summary = self.metrics.tick(emit=False)
-            if summary:
-                lines.append(summary)
+        if summary:
+            lines.append(summary)
         print('\n'.join(lines), flush=True)
 
     def read_ports(self, serial, ports, tags):
@@ -699,6 +704,8 @@ class RealtimeSession:
 
     def print_performance(self):
         """종료 시 첫 수신·첫 측위 지연과 주요 단계의 평균 시간을 표시한다."""
+        if not self.config.print_log_console:
+            return
         stats = self.performance.snapshot()
         if self.process_runtime:
             self.process_runtime.merge(stats)
@@ -726,6 +733,8 @@ class RealtimeSession:
             print(f'저장: {self.logger.path}')
         if self.performance is not None:
             self.print_performance()
+        if not self.config.print_log_console:
+            return
         for mac, recent in self.recent_tags.items():
             if not recent:
                 continue

@@ -18,6 +18,7 @@ DEFAULT_RUN_CONFIG = {
     "multi_processing": True,
     "led_matrix": False,
     "save_logs": True,
+    "print_log_console": True,
     "save_performance_logs": False,
     "host_performance_monitor": True,
     "uwb_performance_monitor": False,
@@ -75,6 +76,7 @@ class RunConfig:
     neural_networks: list[str] = field(default_factory=list)
     multi_processing: bool = True
     led_matrix: bool = False
+    print_log_console: bool = True
 
 
 def finite_number(value):
@@ -168,6 +170,9 @@ def parse_run_config(config: dict) -> RunConfig:
     led_matrix = config.get("led_matrix", False)
     if type(led_matrix) is not bool:
         raise ValueError("led_matrix에는 true 또는 false를 지정하세요.")
+    print_log_console = config.get("print_log_console", True)
+    if type(print_log_console) is not bool:
+        raise ValueError("print_log_console에는 true 또는 false를 지정하세요.")
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
@@ -242,5 +247,6 @@ def parse_run_config(config: dict) -> RunConfig:
 
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
-                     save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks),
+                     print_log_console=print_log_console, save_performance_logs=save_performance_logs,
+                     filters=filters, neural_networks=list(networks),
                      imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix)
