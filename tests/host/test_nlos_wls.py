@@ -6,6 +6,7 @@ from dataclasses import replace
 from math import dist
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from threading import Event, get_ident
 from types import SimpleNamespace
 import time
@@ -135,6 +136,27 @@ class NeuralWlsTests(unittest.TestCase):
             self.assertEqual(result[2], RANGES[0])
             self.assertIsNone(chain.status(2)['nlos_wls']['fallback'])
 
+    def test_blink_status_separates_usb_age_from_unfinished_work(self):
+        with closing(WebViewer(CFG)) as viewer, patch('host.classes.blink_pipeline.monotonic_ns') as now:
+            pipe = BlinkPipeline(SimpleNamespace(viewer=viewer, tracker=SimpleNamespace(roles=NAMES)))
+            viewer.blink_status = pipe.status
+            self.assertIsNone(viewer.snapshot()['blink_timing']['last_ms'])
+            now.return_value = 1_000_000_000
+            for mac in (2, 3):
+                pipe.begin(mac, 'RX1', 1, bytes((0, 0, 1)))
+            pipe.current.solve = lambda wall: None
+            pipe._release(next(reversed(pipe.groups)), expired=True)
+            pipe.dispatch()
+            now.return_value = 3_500_000_000
+            pipe.begin(3, 'RX1', 2, bytes((0, 0, 2)))
+            state = viewer.snapshot()
+            self.assertEqual(state['blink_buffer'], (1, 1024))
+            self.assertEqual(state['blink_timing']['tags'], {
+                2: dict(rx_age_ms=2500, pending_ms=None),
+                3: dict(rx_age_ms=0, pending_ms=2500)})
+            pipe._run_blink(pipe.work[0])
+            self.assertIsNone(pipe.status()['blink_timing']['tags'][3]['pending_ms'])
+
     def test_sync_completion_order_one_worker_and_buffer_units(self):
         args = SimpleNamespace(device_metadata=None, mode=None, quiet=True, port=0, span=None, trail=400, true_xy=None)
         session = RealtimeSession(args, CFG, Tracker(0., 0., CFG, make_xy_solver(POS)))
@@ -177,7 +199,10 @@ class NeuralWlsTests(unittest.TestCase):
             complete(2, 7)
             begin(3, 8)
             complete(3, 8)
-            self.assertEqual(viewer.snapshot()['blink_buffer'], (2, 2))
+            state = viewer.snapshot()
+            self.assertEqual(state['blink_buffer'], (2, 2))
+            self.assertIsNone(state['blink_timing']['last_ms'])
+            self.assertTrue(all(tag['pending_ms'] is not None for tag in state['blink_timing']['tags'].values()))
             self.assertEqual(len(events), 1)
             resume.set()
             begin(2, 8, missing=True)
@@ -186,6 +211,9 @@ class NeuralWlsTests(unittest.TestCase):
             resume.set()
             pipe.close()
         self.assertEqual(pipe.buffer(), (0, 2))
+        timing = viewer.snapshot()['blink_timing']
+        self.assertGreaterEqual(timing['last_ms'], 0)
+        self.assertTrue(all(tag['pending_ms'] is None for tag in timing['tags'].values()))
         self.assertEqual(pipe.rejected, 1)
         self.assertIn('CIR 누락 · RX4', pipe.last_reason)
         self.assertEqual({tid for tid, _ in events}, {pipe.compute.ident})

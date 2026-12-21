@@ -410,7 +410,7 @@ class WebViewer:
         self.record_zero = None
         self._performance = None
         self.blink_lock = threading.Lock()
-        self.blink_buffer = None
+        self.blink_status = None
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
@@ -804,10 +804,10 @@ class WebViewer:
                 lambda: after != self._graph_revision or
                         (include_metrics and metrics_after != self._performance_revision),
                 timeout=1,
-            ) and self.blink_buffer is None:
+            ) and self.blink_status is None:
                 return None
-            if self.blink_buffer is not None:
-                state['blink_buffer'] = self.blink_buffer()
+            if self.blink_status is not None:
+                state.update(self.blink_status())
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
                 mac = int(query.get('tag', [2])[0])

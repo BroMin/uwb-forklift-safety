@@ -22,6 +22,7 @@ class Blink:
     tag_samples: list | None = None
     solve: Callable | None = None
     wall: float = 0.
+    ready_ns: int = 0
 
 
 class BlinkPipeline:
@@ -42,6 +43,10 @@ class BlinkPipeline:
         self.completed = self.unpaired = self.rejected = 0
         self.last_reason = ''
         self.busy_since = 0
+        self.last_rx = {}
+        self.outstanding = {}
+        self.last_delay_ms = None
+        self.usb_blocked = False
         self.compute = Thread(target=self._compute, name='UWB-Blink', daemon=True)
 
     def start(self):
@@ -53,12 +58,24 @@ class BlinkPipeline:
         sensors.on_binary_cir = self.wave
         for tag in self.session.tracker.by_mac.values():
             tag.defer = self.prepared
-        self.viewer.blink_buffer = self.buffer
+        self.viewer.blink_status = self.status
         self.compute.start()
 
     def buffer(self):
         with self.ready:
             return self.pending, self.capacity
+
+    def status(self):
+        """마지막 수신 이후 시간과 동기화 후 미완료된 가장 오래된 세트의 경과 시간 [ms]."""
+        with self.ready:
+            now = monotonic_ns()
+            tags = {}
+            for mac, stamp in self.last_rx.items():
+                work = self.outstanding.get(mac)
+                tags[mac] = dict(rx_age_ms=(now-stamp)//1_000_000,
+                                 pending_ms=(now-work[0])//1_000_000 if work else None)
+            return dict(blink_buffer=self.buffer(),
+                        blink_timing=dict(last_ms=self.last_delay_ms, usb_blocked=self.usb_blocked, tags=tags))
 
     def counters(self):
         stamp = self.busy_since
@@ -92,8 +109,10 @@ class BlinkPipeline:
         # 독립 센서 보고도 이 순서로 처리하지만 동기화 완료 세트 수에는 넣지 않는다.
         complete = isinstance(item, Blink) and item.solve is not None
         with self.ready:
-            self.ready.wait_for(lambda: self.error or (self.pending < self.capacity if complete
-                                                       else len(self.work)-self.pending < self.capacity))
+            while not self.error and (self.pending if complete else len(self.work)-self.pending) >= self.capacity:
+                self.usb_blocked = True
+                self.ready.wait()
+            self.usb_blocked = False
             self.check()
             self.work.append(item)
             if complete:
@@ -102,6 +121,8 @@ class BlinkPipeline:
             self.ready.notify_all()
 
     def begin(self, mac, anchor, tick, frame):
+        with self.ready:
+            self.last_rx[mac] = monotonic_ns()
         key = mac, frame_sync_id(frame), frame[2]
         group = self.groups.get(key)
         if group is None:
@@ -118,7 +139,7 @@ class BlinkPipeline:
         """후속 Blink로 직전 TX 시각이 확정되면 그 시점의 시계 보정을 보존한다."""
         key = self.by_rx.get((mac, self.session.tracker.master, seq, timing.rx[0] % WRAP))
         if key is None:
-            self.outbox.append(Blink(mac, seq, monotonic_ns(), solve=solve, wall=time()))
+            self._stage(Blink(mac, seq, monotonic_ns(), solve=solve))
             return
         self.groups[key].solve = solve
         self._release(key)
@@ -153,7 +174,16 @@ class BlinkPipeline:
         del self.groups[key]
         for anchor, tick in group.ticks.items():
             self.by_rx.pop((group.mac, anchor, group.seq, tick), None)
+        self._stage(group)
+
+    def _stage(self, group):
         group.wall = time()
+        if group.solve is not None:
+            with self.ready:
+                group.ready_ns = monotonic_ns()
+                if group.mac not in self.outstanding:
+                    self.outstanding[group.mac] = deque()
+                self.outstanding[group.mac].append(group.ready_ns)
         self.outbox.append(group)
 
     def expire(self, *, flush=False):
@@ -206,10 +236,15 @@ class BlinkPipeline:
                 self.rejected += 1
                 self.last_reason = f'TAG {group.mac} · Blink {group.seq:02X} · ' + filtered['rejected']
             self.completed += 1
+            finished = monotonic_ns()
             if self.session.performance is not None:
-                finished = monotonic_ns()
                 self.session.performance.observe('blink.compute', started, finished)
                 self.session.performance.observe('blink.receive_to_output', group.started, finished)
         else:
             self.unpaired += 1
+        if group.solve is not None:
+            with self.ready:
+                self.outstanding[group.mac].popleft()
+                if result:
+                    self.last_delay_ms = (finished-group.ready_ns)//1_000_000
         self.busy_since = 0

@@ -286,7 +286,8 @@ b{font-weight:500;color:var(--strong)}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
-#blink-buffer{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
+#blink-buffer,#blink-delay{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
+#blink-delay.stale{color:var(--warn)}
 #filter-form{overflow-wrap:anywhere;font-size:13px}
 #filter-form h2{margin:0;font-size:14px}
 #filter-form p{color:var(--muted);font-size:12px;line-height:1.5;word-break:keep-all;margin:6px 0}
@@ -362,6 +363,7 @@ b{font-weight:500;color:var(--strong)}
     <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
   </div>
   <output id=blink-buffer hidden title="계산 대기 중인 데이터 세트 수 / 최대 용량 · Blink 1회당 1세트"></output>
+  <output id=blink-delay hidden title="최근 좌표의 동기화 완료부터 처리 종료까지 · 더 오래 걸리는 세트가 있으면 경과 시간 표시"></output>
   <div id=graph-actions>
       <label id=control-code-row hidden title="실행 터미널의 제어 코드를 입력하면 모든 실시간 설정에 사용합니다.">
         제어 코드 <input id=control-code type=password autocomplete=off spellcheck=false placeholder="터미널 코드">
@@ -697,14 +699,28 @@ if(mapMode.value==='3d' && Number.isFinite(camera?.yaw) && Number.isFinite(camer
 let sensorFrame={pts:[],comparison:[],anchor_imu:{},cir:{},server_time:0};
 let latestFrame=sensorFrame;
 const blinkBuffer=document.getElementById('blink-buffer');
+const blinkDelay=document.getElementById('blink-delay');
+const staleMs=2000;
 let lastBuffer='';
-function showBlinkBuffer(values){
+function showBlinkBuffer(values,timing){
   if(!values)return;
   const [size,capacity]=values;
   const text='동기화 완료 버퍼 '+size.toLocaleString('ko-KR')+' / '+capacity.toLocaleString('ko-KR');
-  if(text===lastBuffer)return;
-  blinkBuffer.hidden=false;
-  blinkBuffer.textContent=lastBuffer=text;
+  if(text!==lastBuffer){
+    blinkBuffer.hidden=false;
+    blinkBuffer.textContent=lastBuffer=text;
+  }
+  if(!timing)return;
+  const oldest=Math.max(0,...Object.values(timing.tags).map(t=>t.pending_ms??0));
+  const waiting=oldest>(timing.last_ms??0);
+  const ms=waiting?oldest:timing.last_ms;
+  const value=ms==null?'—':ms<1000?ms+' ms':(ms/1000).toFixed(2)+'초';
+  const label='처리 지연 '+value+(waiting?' 이상':'');
+  if(blinkDelay.textContent!==label){
+    blinkDelay.hidden=false;
+    blinkDelay.textContent=label;
+    blinkDelay.classList.toggle('stale',ms>=staleMs);
+  }
 }
 let graphsPaused=false;
 let mapProjection=null;
@@ -2471,7 +2487,7 @@ async function tick(){
     if(request!==active)return;
 
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
-    if(!replay)showBlinkBuffer(j.blink_buffer);
+    if(!replay)showBlinkBuffer(j.blink_buffer,j.blink_timing);
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
