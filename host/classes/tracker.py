@@ -168,17 +168,23 @@ class Tracker:
                     return
             elif mac != TAG_MAC:
                 return
-            if mac not in self.by_mac:
-                if len(self.by_mac) >= MAX_SLOTS + 1:
-                    return
-                tag = Tracker(self.tag_k, self.delta, self.config, self.estimate_xy,
-                              synchronizer=self.synchronizer, performance=self.performance,
-                              compare_prediction=self.compare_prediction)
-                tag.tx, tag.model = self.tx, self.model
-                tag.metrics = self.metrics
-                tag.mac, tag.defer = mac, self.defer
-                self.by_mac[mac] = tag
-            self.by_mac[mac]._on_blink(name, rx_time, seq, lstn, rsl, received_ns, sync_id, fsl)
+            tag = self.for_mac(mac)
+            if tag is not None:
+                tag._on_blink(name, rx_time, seq, lstn, rsl, received_ns, sync_id, fsl)
+
+    def for_mac(self, mac):
+        """태그별 시계와 측위 통계를 분리하고 앵커 모델만 공유한다."""
+        if mac not in self.by_mac:
+            if len(self.by_mac) >= MAX_SLOTS + 1:
+                return
+            tag = Tracker(self.tag_k, self.delta, self.config, self.estimate_xy,
+                          synchronizer=self.synchronizer, performance=self.performance,
+                          compare_prediction=self.compare_prediction)
+            tag.tx, tag.model = self.tx, self.model
+            tag.metrics = self.metrics
+            tag.mac, tag.defer = mac, self.defer
+            self.by_mac[mac] = tag
+        return self.by_mac[mac]
 
     def _on_blink(self, name, rx_time, seq, lstn, rsl, received_ns, sync_id, fsl=None):
         """앵커 시계는 공유하고 태그별로 번호 순환, t1과 t4, 측위 대기를 관리한다."""
@@ -419,37 +425,40 @@ class Tracker:
         if self.performance is not None:
             self.performance.observe('synchronization.clocks', prepare_started, time.monotonic_ns())
 
-        def solve(wall):
-            # 수신 버퍼와 시계 모델을 다시 조회하지 않는다.
-            start = time.monotonic_ns() if prepare_started is not None else None
-            d1 = ((master_rx - (t1 - tag_offset)) * CNT_M - self.tag_k) / 2.0
-            if not 0.05 < d1 < 60.0:
-                self.stat['bad_d1'] += 1
-                return None
-            if self.metrics is not None:
-                mid = time.monotonic_ns()
-            dts = [(rx - offset) - master_rx + self.tau[name]
-                   for name, rx, offset in zip(self.slaves, rx_times[1:], offsets[1:])]
-            ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
-            started = time.monotonic_ns() if start is not None else None
-            x, y = self.estimate_xy(ranges)
-            if started is not None:
-                finished = time.monotonic_ns()
-                if self.performance is not None:
-                    self.measure_fix(gm, start, started, finished, arrivals=arrivals)
-                if self.metrics is not None:
-                    self.metrics.value('twr_us', (mid - start) / 1000, seq=gm & 255)
-                    self.metrics.value('tdoa_us', (started - mid) / 1000, seq=gm & 255)
-                    self.metrics.value('solve_us', (finished - started) / 1000, seq=gm & 255)
-            comparison = self._comparison_ranges(timing, previous) if previous else None
-            self.stat['fix'] += 1
-            return (wall, gm & 255, x, y, d1, dts, rsls, timing), comparison
-
+        inputs = gm, timing, rsls, previous, arrivals
         if self.defer is None:
-            if result := solve(time.time()):
+            if result := self.solve_blink(time.time(), *inputs):
                 self.fixes.append(result)
         else:
-            self.defer(self.mac, gm & 255, timing, solve)
+            self.defer(self.mac, gm & 255, timing, inputs)
+
+    def solve_blink(self, wall, gm, timing, rsls, previous, arrivals):
+        """완성 시점의 시각·보정값으로만 측위한다. 이후 수신된 시계 모델은 사용하지 않는다."""
+        start = time.monotonic_ns() if self.performance is not None or self.metrics is not None else None
+        t1, rx_times, offsets = timing.tx, timing.rx, timing.offsets
+        master_rx, tag_offset = rx_times[0], offsets[0]
+        d1 = ((master_rx - (t1 - tag_offset)) * CNT_M - self.tag_k) / 2.0
+        if not 0.05 < d1 < 60.0:
+            self.stat['bad_d1'] += 1
+            return None
+        if self.metrics is not None:
+            mid = time.monotonic_ns()
+        dts = [(rx - offset) - master_rx + self.tau[name]
+               for name, rx, offset in zip(self.slaves, rx_times[1:], offsets[1:])]
+        ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
+        started = time.monotonic_ns() if start is not None else None
+        x, y = self.estimate_xy(ranges)
+        if started is not None:
+            finished = time.monotonic_ns()
+            if self.performance is not None:
+                self.measure_fix(gm, start, started, finished, arrivals=arrivals)
+            if self.metrics is not None:
+                self.metrics.value('twr_us', (mid - start) / 1000, seq=gm & 255)
+                self.metrics.value('tdoa_us', (started - mid) / 1000, seq=gm & 255)
+                self.metrics.value('solve_us', (finished - started) / 1000, seq=gm & 255)
+        comparison = self._comparison_ranges(timing, previous) if previous else None
+        self.stat['fix'] += 1
+        return (wall, gm & 255, x, y, d1, dts, rsls, timing), comparison
 
     def _comparison_ranges(self, timing, previous):
         """같은 Blink의 수신 시각과 동기화할 때 보관한 직전 오프셋으로 비교 거리 [m]를 구한다."""

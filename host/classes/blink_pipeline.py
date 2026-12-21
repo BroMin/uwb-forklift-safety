@@ -20,7 +20,7 @@ class Blink:
     cir: list = field(default_factory=list)
     events: list = field(default_factory=list)
     tag_samples: list | None = None
-    solve: Callable | None = None
+    solve: tuple | Callable | None = None
     wall: float = 0.
     ready_ns: int = 0
 
@@ -49,7 +49,7 @@ class BlinkPipeline:
         self.usb_blocked = False
         self.compute = Thread(target=self._compute, name='UWB-Blink', daemon=True)
 
-    def start(self):
+    def bind(self):
         sensors = self.session.sensors
         sensors.on_blink = self.begin
         sensors.on_sensor = self.sensor
@@ -59,6 +59,9 @@ class BlinkPipeline:
         for tag in self.session.tracker.by_mac.values():
             tag.defer = self.prepared
         self.viewer.blink_status = self.status
+
+    def start(self):
+        self.bind()
         self.compute.start()
 
     def buffer(self):
@@ -227,7 +230,11 @@ class BlinkPipeline:
             self.viewer.publish_binary_cir(group.mac, anchor, row)
         for callback, args in group.events:
             callback(*args)
-        result = group.solve(group.wall) if group.solve else None
+        if isinstance(group.solve, tuple):
+            tag = self.session.tracker.for_mac(group.mac)
+            result = tag.solve_blink(group.wall, *group.solve)
+        else:
+            result = group.solve(group.wall) if group.solve else None
         if result:
             fix, comparison = result
             filtered = self.session.publish_one(group.mac, fix, comparison, not self.session.quiet,
