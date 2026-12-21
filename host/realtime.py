@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--k', type=float, help='태그 안테나 지연 [m], 기본 run.config의 tag_k_m')
     parser.add_argument('--delta', type=float, help='마스터 안테나 지연 [m], 기본 run.config의 ant_delay_m')
     parser.add_argument('--execution', choices=('threads', 'processes'), default=None,
-                        help='실행 구조 (threads 또는 processes, 기본값은 run.config의 execution)')
+                        help='실행 구조 (threads 또는 processes, 기본값은 run.config의 multi_processing)')
     parser.add_argument('--quiet', action='store_true', help='좌표 줄 출력 생략')
     parser.add_argument('--device-metadata', type=Path, help='미리 확인한 장치별 설정 JSON')
     add_viewer_options(parser)
@@ -51,9 +51,9 @@ def main():
         return
 
     if args.execution is None:
-        args.execution = config.execution
-    elif args.execution != config.execution:
-        config = replace(config, execution=args.execution)
+        args.execution = 'processes' if config.multi_processing else 'threads'
+    else:
+        config = replace(config, multi_processing=args.execution == 'processes')
 
     #[2]: 실시간 수신·기록·표시
     try:

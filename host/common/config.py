@@ -15,7 +15,7 @@ from .schedule import schedule_command
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
-    "execution": "processes",
+    "multi_processing": True,
     "save_logs": True,
     "save_performance_logs": False,
     "host_performance_monitor": True,
@@ -72,7 +72,7 @@ class RunConfig:
     filters: list[str] = field(default_factory=list)
     imu_filters: list[str] = field(default_factory=lambda: DEFAULT_RUN_CONFIG["imu_filters"].copy())
     neural_networks: list[str] = field(default_factory=list)
-    execution: str = "processes"
+    multi_processing: bool = True
 
 
 def finite_number(value):
@@ -117,6 +117,8 @@ def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfi
     if not update_missing:
         return config
     updated = DEFAULT_RUN_CONFIG | raw
+    updated.pop("execution", None)
+    updated["multi_processing"] = config.multi_processing
     updated["host_performance_monitor"] = config.host_performance_monitor
     updated["uwb_performance_monitor"] = config.uwb_performance_monitor
     updated["filters"] = config.filters
@@ -151,9 +153,16 @@ def parse_run_config(config: dict) -> RunConfig:
     device_group = config.get("device_group")
     if not isinstance(device_group, str) or not device_group.strip():
         raise ValueError("device_group에는 일련번호표의 그룹 코드명을 지정하세요.")
-    execution = config.get("execution", "processes")
-    if not isinstance(execution, str) or execution not in ("threads", "processes"):
-        raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
+    if "multi_processing" in config:
+        multi_processing = config["multi_processing"]
+        if type(multi_processing) is not bool:
+            raise ValueError("multi_processing에는 true 또는 false를 지정하세요.")
+    else:
+        # 기존 설정과 BINLOG에서 선택한 실행 방식을 유지한다.
+        execution = config.get("execution", "processes")
+        if execution not in ("threads", "processes"):
+            raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
+        multi_processing = execution == "processes"
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
@@ -229,4 +238,4 @@ def parse_run_config(config: dict) -> RunConfig:
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks),
-                     imu_filters=list(imu_filters), execution=execution)
+                     imu_filters=list(imu_filters), multi_processing=multi_processing)

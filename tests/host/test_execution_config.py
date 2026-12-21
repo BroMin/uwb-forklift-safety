@@ -11,45 +11,73 @@ from host import realtime
 
 
 class ExecutionConfigTests(unittest.TestCase):
-    def test_legacy_config_defaults_to_processes(self):
+    def test_default_is_multi_processing(self):
         raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
-        raw.pop("execution")
-        self.assertEqual(parse_run_config(raw).execution, "processes")
+        self.assertIs(raw["multi_processing"], True)
+        raw.pop("multi_processing")
+        config = parse_run_config(raw)
+        self.assertIs(config.multi_processing, True)
+        self.assertFalse(hasattr(config, "execution"))
 
-    def test_execution_choices(self):
-        for execution in ("threads", "processes"):
-            with self.subTest(execution=execution):
-                self.assertEqual(parse_run_config(DEFAULT_RUN_CONFIG | {"execution": execution}).execution, execution)
+    def test_multi_processing_accepts_only_booleans(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertIs(parse_run_config(DEFAULT_RUN_CONFIG | {"multi_processing": value}).multi_processing, value)
+        for value in (None, 0, 1, 0.0, 1.0, "true", "false", "threads", "processes", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "multi_processing"):
+                parse_run_config(DEFAULT_RUN_CONFIG | {"multi_processing": value})
 
-    def test_invalid_execution(self):
-        for execution in (None, True, 1, [], {}, "", "thread"):
-            with self.subTest(execution=execution), self.assertRaisesRegex(ValueError, "execution"):
-                parse_run_config(DEFAULT_RUN_CONFIG | {"execution": execution})
+    def test_legacy_execution_is_migrated_and_removed(self):
+        for legacy, expected in ((None, True), ("threads", False), ("processes", True)):
+            raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+            raw.pop("multi_processing")
+            if legacy is not None:
+                raw["execution"] = legacy
+            raw["tag_k_m"] = 1.234
+            raw["custom_setting"] = {"keep": True}
+            with self.subTest(legacy=legacy), TemporaryDirectory() as directory:
+                path = Path(directory) / "run.config"
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIs(load_startup_config(path, update_missing=True).multi_processing, expected)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                expected_raw = raw | {"multi_processing": expected}
+                expected_raw.pop("execution", None)
+                self.assertEqual(saved, expected_raw)
 
-    def test_startup_backfills_execution_and_preserves_settings(self):
-        raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
-        raw.pop("execution")
-        raw["tag_k_m"] = 1.234
-        raw["custom_setting"] = {"keep": True}
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "run.config"
-            path.write_text(json.dumps(raw), encoding="utf-8")
-            self.assertEqual(load_startup_config(path, update_missing=True).execution, "processes")
-            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), raw | {"execution": "processes"})
+    def test_explicit_new_key_wins_and_legacy_is_removed(self):
+        for value in (True, False):
+            for legacy in ("threads", "processes", "invalid", None):
+                raw = DEFAULT_RUN_CONFIG | {"multi_processing": value, "execution": legacy}
+                with self.subTest(value=value, legacy=legacy), TemporaryDirectory() as directory:
+                    self.assertIs(parse_run_config(raw).multi_processing, value)
+                    path = Path(directory) / "run.config"
+                    path.write_text(json.dumps(raw), encoding="utf-8")
+                    self.assertIs(load_startup_config(path, update_missing=True).multi_processing, value)
+                    expected = raw.copy()
+                    expected.pop("execution")
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+
+    def test_invalid_legacy_execution_alone_is_rejected(self):
+        for value in (None, True, 1, [], {}, "", "thread"):
+            raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+            raw.pop("multi_processing")
+            raw["execution"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "execution"):
+                parse_run_config(raw)
 
     def test_main_resolves_execution_before_start(self):
         for configured, override, expected in [
-            ("threads", [], "threads"),
-            ("processes", [], "processes"),
-            ("threads", ["--execution", "processes"], "processes"),
-            ("processes", ["--execution", "threads"], "threads"),
+            (False, [], "threads"),
+            (True, [], "processes"),
+            (False, ["--execution", "processes"], "processes"),
+            (True, ["--execution", "threads"], "threads"),
         ]:
-            config = parse_run_config(DEFAULT_RUN_CONFIG | {"execution": configured})
+            config = parse_run_config(DEFAULT_RUN_CONFIG | {"multi_processing": configured})
             with self.subTest(configured=configured, override=override), \
                     patch.object(sys, "argv", ["realtime.py", *override]), \
                     patch.object(realtime, "load_startup_config", return_value=config), \
                     patch.object(realtime, "start_realtime") as start:
                 realtime.main()
             self.assertEqual(start.call_args.args[0].execution, expected)
-            self.assertEqual(start.call_args.args[1].execution, expected)
-            self.assertEqual(config.execution, configured)
+            self.assertIs(start.call_args.args[1].multi_processing, expected == "processes")
+            self.assertIs(config.multi_processing, configured)
