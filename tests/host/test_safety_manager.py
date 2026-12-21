@@ -7,7 +7,8 @@ import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from display.base import FIXED_PATTERN
 from display.controller import MatrixOutput, UNKNOWN
@@ -82,6 +83,62 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(state['device'], 'PI5 출력 활성')
             viewer.matrix.close()
             driver.close.assert_called_once()
+
+    def test_manual_matrix_and_auto_restore(self):
+        controls = SimpleNamespace(access_code="test")
+        with closing(WebViewer(CONFIG, port=0, controls=controls)) as viewer, patch('display.controller.open_display') as factory:
+            driver = factory.return_value
+            driver.model = 'PI4'
+            self.addCleanup(viewer.matrix.close)
+            viewer.matrix.start()
+            viewer.start()
+            url = f'http://127.0.0.1:{viewer.port}'
+
+            def post(payload, origin=url):
+                request = Request(url + '/led-matrix', json.dumps(payload).encode(),
+                                  headers={'Content-Type': 'application/json', 'Origin': origin})
+                with urlopen(request, timeout=3) as response:
+                    return json.load(response)['led_matrix']
+
+            viewer.publish_matrix(FIXED_PATTERN)
+            with self.assertRaises(HTTPError) as error:
+                post({'auto': False}, 'http://other')
+            error.exception.close()
+            self.assertEqual(error.exception.code, 403)
+            with self.assertRaises(HTTPError) as error:
+                post({'sector': 1, 'color': 'red'})
+            error.exception.close()
+            self.assertEqual(error.exception.code, 409)
+            manual = post({'auto': False})
+            self.assertFalse(manual['auto'])
+            self.assertTrue(manual['connected'])
+            self.assertEqual(manual['sectors'], ['off'] * 6)
+            for i, color in enumerate(FIXED_PATTERN):
+                state = post({'sector': i, 'color': color})
+            driver.update.assert_called_with(FIXED_PATTERN)
+            self.assertEqual(state['sectors'], list(FIXED_PATTERN))
+            self.assertEqual(state['revision'], manual['revision'] + 6)
+            previous = driver.update.call_count
+            viewer.publish_matrix(('red',) * 6)
+            self.assertEqual(driver.update.call_count, previous)
+            self.assertEqual(viewer.snapshot()['led_matrix']['sectors'], FIXED_PATTERN)
+            post({'clear': True})
+            driver.update.assert_called_with(('off',) * 6)
+            post({'auto': True})
+            driver.update.assert_called_with(('red',) * 6)
+            self.assertTrue(viewer.snapshot()['led_matrix']['auto'])
+
+    def test_manual_preview_validation(self):
+        panel = MatrixOutput()
+        panel.control({'auto': False})
+        for invalid in (None, {'auto': 1}, {'clear': 1}, {'sector': 6, 'color': 'red'},
+                        {'sector': False, 'color': 'off'}, {'sector': 1, 'color': 'unknown'},
+                        {'sector': 1, 'color': 'green', 'auto': False}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                panel.control(invalid)
+        self.assertFalse(panel.state['connected'])
+        self.assertEqual(panel.state['sectors'], ('off',) * 6)
+        self.assertEqual(panel.control({'sector': 2, 'color': 'green'})['sectors'][2], 'green')
 
     def test_unsupported_and_disconnected_panel_leave_preview_available(self):
         with redirect_stderr(StringIO()):

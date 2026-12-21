@@ -85,6 +85,16 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 }
 #matrix canvas{width:100%;max-width:640px;background:#080a09;border-radius:4px;image-rendering:pixelated}
 #matrix .matrix-meta{color:var(--secondary);font-size:12px;line-height:1.6}
+#matrix-controls{margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
+#matrix-controls[hidden],#matrix-manual[hidden]{display:none}
+#matrix-controls label{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#matrix-controls select,#matrix-controls button{background:var(--control);color:var(--text);border:1px solid var(--outline);border-radius:5px;padding:5px;font:inherit}
+#matrix-manual{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 5px;margin-top:10px}
+#matrix-manual label{flex-direction:column;gap:4px;font-size:12px}
+#matrix-manual select{width:100%;min-width:0}
+#matrix-manual button{grid-column:1/-1}
+#matrix-controls :is(select,button,input){cursor:pointer}
+#matrix-message{display:block;color:var(--secondary);font-size:12px;margin-top:6px}
 #matrix .matrix-labels{display:flex;justify-content:space-around;color:var(--secondary);font-size:12px}
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
@@ -573,11 +583,11 @@ b{font-weight:500;color:var(--strong)}
     <canvas id=matrix-display width=320 height=160 aria-label="64 × 32 LED 매트릭스"></canvas>
     <div class=matrix-meta>후방 · 아래</div>
     <p class=matrix-meta id=matrix-status role=status>판정 대기 · 패널 미사용</p>
-    <details id=matrix-example>
-      <summary>고정 점등 예시 · 웹 전용</summary>
-      <p class=matrix-meta>6구역 테스트 패턴입니다. 실제 패널에는 전송되지 않습니다.</p>
-      <canvas id=matrix-pattern width=320 height=160 aria-label="고정 색상 예시"></canvas>
-    </details>
+    <div id=matrix-controls hidden>
+      <label>자동 출력 <input id=matrix-auto type=checkbox checked></label>
+      <div id=matrix-manual hidden></div>
+      <output id=matrix-message role=status></output>
+    </div>
   </aside>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=matrix
        aria-label="LED 매트릭스와 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
@@ -649,13 +659,18 @@ const positionColumn=document.getElementById('position'), sidebar=document.getEl
 setupColumns(document.getElementById('wrap'), PLAYBACK_DURATION_JSON!==null);
 const MATRIX=MATRIX_JSON;
 const matrixCanvas=document.getElementById('matrix-display');
-let matrixKey='';
+let matrixKey='', matrixRevision=-1, matrixState=null, matrixPending=false;
 function updateMatrix(value){
   if(!value)return;
+  if(Number.isInteger(value.revision) && value.revision<matrixRevision)return;
+  if(Number.isInteger(value.revision))matrixRevision=value.revision;
+  matrixState=value;
   const key=JSON.stringify(value);
   if(key===matrixKey)return;
   matrixKey=key;
-  document.getElementById('matrix-status').textContent=[value.status,value.device,value.error].filter(Boolean).join(' · ');
+  document.getElementById('matrix-status').textContent=[value.status,value.device,value.error,
+    value.connected?'':'웹 미리보기만 표시'].filter(Boolean).join(' · ');
+  renderMatrixControls();
   drawMatrix(matrixCanvas,value.sectors);
 }
 function drawMatrix(canvas,sectors){
@@ -674,13 +689,44 @@ function drawMatrix(canvas,sectors){
     ctx.fillRect(x*5,y*5,4,4);
   }
 }
-if(PLAYBACK_DURATION_JSON===null){
-  updateMatrix({sectors:[],status:'판정 대기',device:'패널 미사용'});
-  const example=document.getElementById('matrix-example');
-  example.ontoggle=()=>{
-    if(example.open)drawMatrix(document.getElementById('matrix-pattern'),MATRIX.example);
-  };
+const matrixControls=document.getElementById('matrix-controls'), matrixAuto=document.getElementById('matrix-auto');
+const matrixManual=document.getElementById('matrix-manual'), matrixMessage=document.getElementById('matrix-message');
+for(const [i,name] of ['전방 좌','전방 중앙','전방 우','후방 좌','후방 중앙','후방 우'].entries()){
+  const label=document.createElement('label'), select=document.createElement('select');
+  label.textContent=name;
+  for(const [value,text] of [['off','소등'],['green','초록'],['yellow','노랑'],['red','빨강']])select.add(new Option(text,value));
+  select.onchange=()=>sendMatrix({sector:i,color:select.value});
+  label.append(select); matrixManual.append(label);
 }
+const matrixClear=document.createElement('button');
+matrixClear.type='button'; matrixClear.textContent='전체 소등';
+matrixClear.onclick=()=>sendMatrix({clear:true}); matrixManual.append(matrixClear);
+function renderMatrixControls(){
+  if(!matrixState)return;
+  matrixAuto.checked=matrixState.auto!==false;
+  matrixAuto.disabled=matrixPending || matrixRevision<0;
+  matrixManual.hidden=matrixAuto.checked;
+  matrixManual.querySelectorAll('select').forEach((select,i)=>{
+    select.value=matrixState.sectors?.[i]??'off'; select.disabled=matrixPending;
+  });
+  matrixClear.disabled=matrixPending;
+}
+async function sendMatrix(payload){
+  matrixPending=true; matrixMessage.textContent=''; renderMatrixControls();
+  try{
+    const response=await postControl('/led-matrix',payload,5000);
+    const result=await response.json();
+    if(!response.ok || result.ok===false)throw new Error(result.error || '요청에 실패했습니다.');
+    if(result.led_matrix)updateMatrix(result.led_matrix);
+  }catch(error){matrixMessage.textContent=error.message || '요청에 실패했습니다.';}
+  finally{matrixPending=false; renderMatrixControls();}
+}
+matrixAuto.onchange=()=>sendMatrix({auto:matrixAuto.checked});
+if(PLAYBACK_DURATION_JSON===null){
+  matrixControls.hidden=false;
+  updateMatrix({sectors:[],status:'판정 대기',device:'패널 미사용',auto:true});
+}
+
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');

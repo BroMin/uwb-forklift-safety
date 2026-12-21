@@ -752,12 +752,23 @@ class WebViewer:
 
     def publish_matrix(self, sectors):
         """실시간 출력 측에서만 패널에 쓰고 변경된 6구역을 모든 뷰어에 알린다."""
-        if self.matrix is None or sectors == self.matrix.state['sectors']:
+        if self.matrix is None or not self.matrix.update(sectors):
             return
-        self.matrix.update(sectors)
         with self._updates:
             self._graph_revision += 1
             self._updates.notify_all()
+
+    def set_matrix(self, body):
+        """같은 출력 장치를 공유하는 모든 실시간 뷰어에 조작 결과를 전달한다."""
+        if self.matrix is None:
+            raise RuntimeError('실시간 화면에서만 LED 매트릭스를 제어할 수 있습니다.')
+        previous = self.matrix.state
+        state = self.matrix.control(body)
+        if state is not previous:
+            with self._updates:
+                self._graph_revision += 1
+                self._updates.notify_all()
+        return dict(led_matrix=state)
 
     def publish_performance(self, snapshot: dict) -> None:
         """웹과 BINLOG가 같은 시점의 모델 처리 건수를 받도록 집계에 추가한다."""
@@ -1066,7 +1077,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         mark_cpu()
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix') or controls is None:
             self.send_error(404)
             return
         try:
@@ -1090,7 +1101,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             if len(payload) != length or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
             body = json.loads(payload)
-            if self.path == '/imu-zero':
+            if self.path == '/led-matrix':
+                result = viewer.set_matrix(body)
+            elif self.path == '/imu-zero':
                 result = viewer.zero_imu(body)
             elif self.path == '/imu-filters':
                 result = viewer.set_imu_filters(body)
