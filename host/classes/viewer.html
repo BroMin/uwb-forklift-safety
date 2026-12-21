@@ -38,10 +38,10 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #control-code-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
 #control-code{width:17ch;min-width:0}
 #control-code[aria-invalid=true]{border-color:var(--warn);outline-color:var(--warn)}
-#column-toggles label{display:flex;gap:5px;align-items:center;cursor:pointer;padding:5px 8px;
+#column-toggles label,#blink-skip{display:flex;gap:5px;align-items:center;cursor:pointer;padding:5px 8px;
   border:1px solid var(--border);border-radius:5px;color:var(--muted)}
-#column-toggles label:has(:checked){color:var(--text);background:var(--selected);border-color:var(--outline)}
-#column-toggles input{margin:0;accent-color:var(--accent)}
+#column-toggles label:has(:checked),#blink-skip:has(:checked){color:var(--text);background:var(--selected);border-color:var(--outline)}
+#column-toggles input,#blink-skip input{margin:0;accent-color:var(--accent)}
 #column-tools select{max-width:16ch}
 #column-tools button:disabled{opacity:.45;cursor:default}
 #wrap{display:grid;gap:14px;padding:10px 14px 14px;grid-template-columns:minmax(0,1fr)}
@@ -309,13 +309,11 @@ b{font-weight:500;color:var(--strong)}
 #tag-period,#cir-before,#cir-after{width:9ch}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
-#blink-skip{min-width:15em;text-align:center;background:var(--control);border:1px solid var(--outline);border-radius:5px;color:var(--text);padding:3px 7px;font:inherit;cursor:pointer}
 #blink-skip[hidden]{display:none}
-#blink-skip[aria-pressed=true]{border-color:var(--accent)}
 #blink-buffer,#blink-delay{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
 /* 자릿수와 ‘이상’ 표시가 바뀌어도 제어 도구가 다음 줄로 밀리지 않게 한다. */
-#blink-status{display:flex;align-items:baseline;gap:.35em;max-width:100%;flex-wrap:wrap}
-#blink-status:has(#blink-delay:not([hidden])){min-inline-size:min(100%,calc(16em + 20ch))}
+#blink-status{display:flex;align-items:center;gap:.35em;max-width:100%;flex-wrap:wrap}
+#blink-status:has(#blink-delay:not([hidden])){min-inline-size:min(100%,calc(22em + 30ch))}
 #blink-status:has(#blink-buffer[hidden]){display:none}
 #blink-delay.stale{color:var(--warn)}
 #filter-form{overflow-wrap:anywhere;font-size:13px}
@@ -394,9 +392,9 @@ b{font-weight:500;color:var(--strong)}
     <label id=detail-control>상세·색상 <select id=detail-tag></select></label>
   </div>
   <div id=blink-status>
+    <label id=blink-skip hidden><input type=checkbox> 자동 스킵</label>
     <output id=blink-buffer hidden title="계산 대기 중인 데이터 세트 수 / 최대 용량 · Blink 1회당 1세트"></output>
-    <button id=blink-skip type=button hidden aria-pressed=false></button>
-    <output id=blink-delay hidden title="최근 좌표의 동기화 완료부터 처리 종료까지 · 더 오래 걸리는 세트가 있으면 경과 시간 표시"></output>
+    <output id=blink-delay hidden title="동기화 완료부터 처리 종료까지 · 스킵 2/3은 태그별로 3건 중 2건을 건너뜁니다."></output>
   </div>
   <div id=graph-actions>
       <label id=control-code-row hidden title="실행 터미널의 제어 코드를 입력하면 모든 실시간 설정에 사용합니다.">
@@ -823,18 +821,15 @@ let latestFrame=sensorFrame;
 const blinkBuffer=document.getElementById('blink-buffer');
 const blinkDelay=document.getElementById('blink-delay');
 const staleMs=2000;
-let lastBuffer='';
-const blinkSkip=document.getElementById('blink-skip');
+let lastBuffer='', lastBlinkTiming=null;
+const blinkSkip=document.getElementById('blink-skip'), blinkSkipInput=blinkSkip.querySelector('input');
 let skipState=null, skipRevision=-1, skipPending=false, skipError='';
 function renderBlinkSkip(){
   if(!skipState){blinkSkip.hidden=true;return;}
   blinkSkip.hidden=false;
-  blinkSkip.disabled=skipPending;
-  blinkSkip.setAttribute('aria-pressed',String(skipState.enabled));
-  const cadence=skipState.skip_count>0 && skipState.period>0?skipState.period+'건 중 '+skipState.skip_count+'건 스킵':'대기';
-  blinkSkip.textContent='자동 스킵 '+(skipState.enabled?'켜짐 · '+cadence:'꺼짐');
+  blinkSkipInput.disabled=skipPending;
+  if(!skipPending)blinkSkipInput.checked=skipState.enabled;
   blinkSkip.title=skipError || '태그별 적용 · 누적 스킵 '+(skipState.skipped??0).toLocaleString('ko-KR')+'건 · IMU와 원본 기록 유지';
-  blinkSkip.setAttribute('aria-label',blinkSkip.textContent+(skipError?' · '+skipError:''));
 }
 function updateBlinkSkip(value){
   if(!value){skipState=null;renderBlinkSkip();return;}
@@ -842,9 +837,9 @@ function updateBlinkSkip(value){
   if(Number.isInteger(value.revision))skipRevision=value.revision;
   skipState=value;renderBlinkSkip();
 }
-blinkSkip.onclick=async()=>{
+blinkSkipInput.onchange=async()=>{
   if(!skipState || skipPending)return;
-  const enabled=!skipState.enabled;
+  const enabled=blinkSkipInput.checked;
   skipPending=true;skipError='';renderBlinkSkip();
   try{
     const response=await postControl('/blink-skip',{enabled},5000);
@@ -852,7 +847,7 @@ blinkSkip.onclick=async()=>{
     if(!response.ok || result.ok===false)throw new Error(result.error || '요청에 실패했습니다.');
     if(result.blink_skip)updateBlinkSkip(result.blink_skip);
   }catch(error){skipError=error.message || '요청에 실패했습니다.';}
-  finally{skipPending=false;renderBlinkSkip();}
+  finally{skipPending=false;renderBlinkSkip();renderBlinkDelay(lastBlinkTiming);}
 };
 function showBlinkBuffer(values,timing,skip){
   updateBlinkSkip(skip);
@@ -863,12 +858,16 @@ function showBlinkBuffer(values,timing,skip){
     blinkBuffer.hidden=false;
     blinkBuffer.textContent=lastBuffer=text;
   }
+  renderBlinkDelay(lastBlinkTiming=timing);
+}
+function renderBlinkDelay(timing){
   if(!timing)return;
   const oldest=Math.max(0,...Object.values(timing.tags).map(t=>t.pending_ms??0));
   const waiting=oldest>(timing.last_ms??0);
   const ms=waiting?oldest:timing.last_ms;
   const value=ms==null?'—':ms<1000?ms+' ms':(ms/1000).toFixed(2)+'초';
-  const label='[처리 지연 '+value+(waiting?' 이상':'')+']';
+  const cadence=skipState?.enabled && skipState.skip_count>0 && skipState.period>0?skipState.skip_count+'/'+skipState.period:'0';
+  const label='[처리 지연 '+value+(waiting?' 이상':'')+' / 스킵 '+cadence+']';
   if(blinkDelay.textContent!==label){
     blinkDelay.hidden=false;
     blinkDelay.textContent=label;
