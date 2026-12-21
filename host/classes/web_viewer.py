@@ -52,11 +52,12 @@ def blink_measurement(config, wall, seq, timing, d1):
                 twr_m=d1 if math.isfinite(d1) else None)
 
 
+def finite(value):
+    return float(value) if value is not None and math.isfinite(value) else None
+
+
 def observation_row(wall, k, delta, d1, dts, timing, comparison=None, comparison_ranges=None):
     """측위 한 건의 시각 [s], 보정값 [m], 보정·직전 Sync 거리 [m], 원시 RX−TX [count]."""
-    def finite(value):
-        return float(value) if value is not None and math.isfinite(value) else None
-
     ranges = [finite(d1)]
     if dts is not None and d1 is not None:
         ranges.extend(finite(d1 + dt * CNT_M + delta) for dt in dts)
@@ -329,11 +330,12 @@ class TagHistory:
         self._comparison_bad  = 0
         self.clear_filtered()
 
-    def append_cir(self, anchor, record):
+    def append_cir(self, anchor, record, *, history=True):
         """표시용 최신값과 Blink 대조용 짧은 이력에서 같은 표본을 참조한다."""
         if anchor not in self._cir or record['wall_s'] >= self._cir[anchor]['wall_s']:
             self._cir[anchor] = record
-        self._recent_cir[anchor].append(record)
+        if history:
+            self._recent_cir[anchor].append(record)
 
     def clear_filtered(self):
         self.solver_observations = deque()
@@ -362,7 +364,7 @@ class WebViewer:
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
                  filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None, performance=None,
-                 imu_modules=None, output_only=False):
+                 imu_modules=None, output_only=False, compute_only=False):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -378,6 +380,7 @@ class WebViewer:
             live (bool | None)          — 실시간 수신기가 연결된 실행인지 여부
             controls (DeviceControl | None) — 실행 중 J20 장치 제어
             filter_modules (dict | None) — 장치 탐색 전에 준비한 로컬 모듈
+            compute_only (bool) — 계산 자식에서 화면과 그래프 전용 이력을 생략한다.
         """
         #[1]: 화면에 표시할 좌표, 센서와 성능 집계
         self.port     = port
@@ -391,6 +394,7 @@ class WebViewer:
         started = time.monotonic_ns()
         files = getattr(config, 'neural_networks', [])
         preview = [k for k in files if k in ('cnn_nlos.py', 'cae_nlos.py')]
+        self.compute_only = compute_only
         self.output_only = output_only
         self.computed = {}
         self.networks = Networks(files if self.live else preview, performance, catalog_only=output_only)
@@ -401,7 +405,7 @@ class WebViewer:
         self._preview_log = None
         if performance is not None and self.networks.runners:
             performance.observe('startup.networks', started, time.monotonic_ns())
-        self.system_status = SystemStatus() if self.live else None
+        self.system_status = SystemStatus() if self.live and not compute_only else None
         self.config = config
         self._span    = span
         self._trail   = trail
@@ -428,6 +432,9 @@ class WebViewer:
         self.filter_revision = 0
         self._server  = None
         self._thread  = None
+
+        if compute_only:
+            return
 
         #[2]: 앵커 배치와 재생 모드에 맞는 HTML
         catalog = [dict(key=k, title=self.filter_modules[k][0], group=group)
@@ -459,7 +466,7 @@ class WebViewer:
             for name, row in state['cir'].items():
                 nlos = row.get('nlos', {})
                 if 'wave' in nlos:
-                    wave = [round(x, 5) for x in nlos['wave']]
+                    wave = [round(x, 5) for x in memoryview(nlos['wave']).cast('f')]
                     state['cir'][name] = dict(row, nlos=dict(nlos, wave=wave))
             return
         active = {key: runner for key, runner in self.preview_models.items() if runner.enabled}
@@ -485,7 +492,7 @@ class WebViewer:
             if cae := results.get('cae_nlos'):
                 output.update(mae=float(cae.values['mae']), threshold=float(cae.values['threshold']),
                               anomaly=bool(cae.values['anomaly']),
-                              wave=cae.values['wave'].tolist() if compact else
+                              wave=cae.values['wave'].astype('f', copy=False).tobytes() if compact else
                               [round(float(x), 5) for x in cae.values['wave']])
             state['cir'][name] = dict(row, nlos=output)
 
@@ -556,7 +563,6 @@ class WebViewer:
         # 측위 발행 스레드에서만 실행한다. 모듈 호출 중 J20 수신 잠금은 잡지 않는다.
         chain = self.filters
         k = getattr(self.config, 'tag_k_m', None) if tag_k is None else tag_k
-        row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
         if not self.output_only and chain and math.isfinite(wall):
             if self.performance is not None:
                 started = time.monotonic_ns()
@@ -586,14 +592,17 @@ class WebViewer:
                 self.performance.observe('positioning.chain', matched, time.monotonic_ns())
         with self._updates:
             tag = self._history(tag_mac)
-            self._graph_revision += 1
-            self._updates.notify_all()
             if not math.isfinite(wall):
                 tag._bad += 1
                 return
-            tag._view = view
-            tag._blink = (wall, seq, timing, d1) if timing is not None else None
-            tag.append_point(tag.observations, row)
+            # 계산 쪽에는 자동 영점에 쓰는 위치와 센서 원본만 남긴다.
+            if not self.compute_only:
+                self._graph_revision += 1
+                self._updates.notify_all()
+                tag._view = view
+                tag._blink = (wall, seq, timing, d1) if timing is not None else None
+                row = observation_row(wall, k, delta, d1, dts, timing, comparison, comparison_ranges)
+                tag.append_point(tag.observations, row)
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
@@ -601,7 +610,7 @@ class WebViewer:
                 tag._rows += 1
             else:
                 tag._bad += 1
-            if comparison is not None:
+            if comparison is not None and not self.compute_only:
                 x, y, d1 = comparison
                 if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
                     tag.append_point(tag._comparison, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
@@ -613,8 +622,11 @@ class WebViewer:
                     tag.append_filtered(wall, report['result'], rsl, solver=report.get('solver'))
                 return report
             if chain and chain is self.filters:
-                solver = (*row[1:3], chain.solver_ranges.get(tag_mac)) if chain.solver_keys else None
-                tag.append_filtered(wall, result, rsl, solver=solver)
+                solver = None
+                if chain.solver_keys:
+                    solver = (finite(k), finite(delta), chain.solver_ranges.get(tag_mac))
+                if not self.compute_only:
+                    tag.append_filtered(wall, result, rsl, solver=solver)
                 report = dict(selection=chain.selection, revision=self.filter_revision, result=result)
                 if tag_mac in chain.rejections:
                     report['rejected'] = chain.rejections[tag_mac]
@@ -663,6 +675,8 @@ class WebViewer:
             cutoff = samples[-1]['wall_s'] - GRAPH_WINDOW_S
             while series and series[0]['wall_s'] < cutoff:
                 series.popleft()
+            if self.compute_only:
+                return samples
             self._graph_revision += 1
             self._updates.notify_all()
             return samples
@@ -677,8 +691,10 @@ class WebViewer:
                 samples = [row.copy() for row in samples]
                 for row in samples:
                     tag.motion.update_tag(row, tag._points, self._anchor_imu)
-            for series in (tag._imu[anchor], tag._tag_imu):
-                append_imu_history(series, samples)
+            append_imu_history(tag._tag_imu, samples)
+            if self.compute_only:
+                return samples
+            append_imu_history(tag._imu[anchor], samples)
             self._graph_revision += 1
             self._updates.notify_all()
             return samples
@@ -687,9 +703,14 @@ class WebViewer:
         """UW1에서 검증한 CIR은 호스트가 만든 Base64를 다시 풀지 않고 표시한다."""
         if anchor not in SENSOR_ANCHORS:
             return
-        self.networks.submit(mac, anchor, record)
+        if not self.output_only:
+            self.networks.submit(mac, anchor, record)
         with self._updates:
-            self._history(mac).append_cir(anchor, record)
+            tag = self._history(mac)
+            if self.compute_only:
+                tag._recent_cir[anchor].append(record)
+                return
+            tag.append_cir(anchor, record, history=not self.output_only)
             self._graph_revision += 1
             self._updates.notify_all()
 
@@ -702,6 +723,8 @@ class WebViewer:
         if kind == 'cir':
             self.publish_binary_cir(row.get('tag_mac', 2), anchor, record)
             return
+        if self.compute_only and kind == 'signal':
+            return parsed
         with self._updates:
             if kind != 'anchor_imu':
                 tag = self._history(row.get('tag_mac', 2))
@@ -716,7 +739,7 @@ class WebViewer:
                 elif 'sample_seq' in record or anchor == self.config.master:
                     if prepared is None:
                         tag.motion.update_tag(record, tag._points, self._anchor_imu)
-                    series = (tag._imu[anchor], tag._tag_imu)
+                    series = (tag._tag_imu,) if self.compute_only else (tag._imu[anchor], tag._tag_imu)
                 else:
                     series = (tag._imu[anchor],)
                 for samples in series:

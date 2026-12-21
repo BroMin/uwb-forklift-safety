@@ -227,7 +227,7 @@ def _compute(output, cfg, ring, commands, args):
     if config.uwb_performance_monitor:
         tracker.metrics = ModuleEvents(config.save_performance_logs)
     args.execution = 'threads'  # 여기서는 서버·수신·기록·계산 스레드를 시작하지 않는다.
-    s = RealtimeSession(args, config, tracker, performance=perf,
+    s = RealtimeSession(args, config, tracker, performance=perf, compute_only=True,
                         comparison_estimator=load_stage(config.stages, 'solver').build(config),
                         postprocessor=load_stage(config.stages, 'postprocessing'))
     pipeline = BlinkPipeline(s)

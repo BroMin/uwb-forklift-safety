@@ -38,6 +38,35 @@ class NlosTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize(np.zeros(150))
 
+    def test_compute_keeps_filter_inputs_and_sends_matching_preview(self):
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=['cnn_nlos.py', 'cae_nlos.py'],
+                                    filters=['range_kalman.py', 'kalman.py']))
+        with closing(WebViewer(cfg, compute_only=True)) as worker, closing(WebViewer(cfg, output_only=True)) as web:
+            self.assertFalse(hasattr(worker, '_html'))
+            worker.set_filters(['range_kalman.py', 'kalman.py'])
+            row = sample()
+            worker.publish_binary_cir(2, 'RX1', row)
+            preview = dict(tag_mac=2, cir={'RX1': row})
+            worker._cir_preview(preview, history=True, compact=True)
+            wire = preview['cir']['RX1']
+            self.assertEqual(len(wire['nlos']['wave']), 150 * 4)
+            web.publish_binary_cir(2, 'RX1', wire)
+            web._cir_preview(preview)
+            reference = dict(tag_mac=2, cir={'RX1': row})
+            worker._cir_preview(reference, history=True)
+            self.assertEqual(preview, reference)
+            self.assertEqual(len(web._tags[2]._recent_cir['RX1']), 0)
+            self.assertIs(worker._tags[2]._recent_cir['RX1'][-1], row)
+            worker.publish_tag_batch(2, 'RX1', [dict(wall_s=10., xyz_mg=[0, 0, 1000])])
+            fix = (10., 1., 2., 3., [-62.]*4)
+            report = worker.publish_fix(*fix, dts=[1, 2, 3], comparison=(1., 2., 3.))
+            web.publish_fix(*fix, dts=[1, 2, 3], comparison=(1., 2., 3.), report=report)
+            tag = worker._tags[2]
+            self.assertEqual(len(tag._tag_imu), 1)
+            self.assertEqual(tag._points, web._tags[2]._points)
+            self.assertFalse(tag._imu['RX1'] or tag.observations or tag._comparison or tag.solver_observations)
+            self.assertTrue(web._tags[2].observations and web._tags[2]._comparison and web._tags[2].solver_observations)
+
     def test_reference_outputs(self):
         cnn, cae = CNN(), CAE()
         for center, score, mae in [(52, .0040154, .02261545), (60, .01036671, .05159894)]:

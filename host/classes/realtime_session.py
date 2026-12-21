@@ -349,7 +349,7 @@ class RealtimeSession:
 
     def __init__(self, args, config: RunConfig, tracker: Tracker, *, performance=None, recording=None,
                  modes=None, comparison_estimator=None, postprocessor: PostProcessor | None = None, filter_modules=None,
-                 imu_modules=None):
+                 imu_modules=None, compute_only=False):
         """args (Namespace)의 실행 옵션과 config의 앵커 배치를 tracker에 맞춰 사용한다."""
         self.args = args
         self.process_mode = getattr(args, 'execution', 'threads') == 'processes'
@@ -377,7 +377,7 @@ class RealtimeSession:
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls, filter_modules=filter_modules, performance=performance,
-                                 imu_modules=imu_modules, output_only=self.process_mode)
+                                 imu_modules=imu_modules, output_only=self.process_mode, compute_only=compute_only)
         self.stop    = threading.Event()
         self.usb_thread = self.reader_error = None
         self.recent  = deque(maxlen=400)
@@ -460,6 +460,7 @@ class RealtimeSession:
                 self.logger.record_view(wall, {'filter_result': {'selection': []}}, **tag)
         if self.on_result is not None:
             self.on_result(mac, fix, comparison_ranges, (comparison, self.view, filtered))
+            return filtered
         if mac not in self.recent_tags:
             self.recent_tags[mac] = deque(maxlen=400)
         self.recent_tags[mac].append((x, y))
