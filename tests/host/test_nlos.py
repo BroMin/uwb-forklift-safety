@@ -67,6 +67,21 @@ class NlosTests(unittest.TestCase):
             self.assertFalse(tag._imu['RX1'] or tag.observations or tag._comparison or tag.solver_observations)
             self.assertTrue(web._tags[2].observations and web._tags[2]._comparison and web._tags[2].solver_observations)
 
+    def test_same_preprocessing_only_for_one_anchor_sample(self):
+        networks = Networks(['cnn_nlos.py', 'cae_nlos.py'])
+        with patch.object(CirInput, 'decode', wraps=CirInput.decode) as decode:
+            for anchor, seq in [('RX1', 1), ('RX2', 1), ('RX1', 2)]:
+                networks.submit(2, anchor, sample(seq))
+            self.assertEqual(decode.call_count, 3)
+            networks.select(['cae_nlos', 'cnn_nlos'])
+            networks.submit(3, 'RX1', sample(2))
+            self.assertEqual(decode.call_count, 4)
+            for runner in networks.runners.values():
+                self.assertEqual((runner.completed, runner.failed), (4, 0))
+            networks.submit(2, 'RX1', sample(after=99))
+            for runner in networks.runners.values():
+                self.assertEqual((runner.completed, runner.failed), (4, 1))
+
     def test_reference_outputs(self):
         cnn, cae = CNN(), CAE()
         for center, score, mae in [(52, .0040154, .02261545), (60, .01036671, .05159894)]:

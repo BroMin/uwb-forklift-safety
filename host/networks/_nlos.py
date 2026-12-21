@@ -4,7 +4,6 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
 
 
 LENGTH = 150
@@ -53,9 +52,12 @@ class Weights:
     """Keras channels_last 형식. 모델이 달라도 같은 전처리와 순전파 연산을 사용한다."""
 
     layers = (magnitude, normalize)
+    share_preprocessing = True  # CNN과 CAE가 같은 CIR의 정규화 파형을 읽기 전용으로 사용한다.
 
     def __init__(self):
         self.weights = parameters(self.__module__.split('.')[-1])
+        self.scales = {k[:-2]: v / np.sqrt(self.weights[k[:-2]+'_3'] + .001)
+                       for k, v in self.weights.items() if k.startswith('batch_normalization') and k.endswith('_0')}
         self.parameter_bytes = sum(v.nbytes for k, v in self.weights.items() if k != 'threshold')
 
     def pair(self, key):
@@ -67,9 +69,8 @@ class Weights:
 
     def norm(self, x, index):
         key = 'batch_normalization'+(f'_{index}' if index else '')
-        gain, bias = self.pair(key)
-        mean, var = self.weights[key+'_2'], self.weights[key+'_3']
-        return (np.maximum(x, 0)-mean)*(gain/np.sqrt(var+.001))+bias
+        mean, bias = self.weights[key+'_2'], self.weights[key+'_1']
+        return (np.maximum(x, 0)-mean)*self.scales[key]+bias
 
     def conv(self, x, key, stride=1, block=None):
         """시간 축 SAME 패딩. 짝수 크기 커널은 오른쪽에 한 표본 더 채운다."""
@@ -78,7 +79,10 @@ class Weights:
         pad = width - 1 - (len(x)-1) % stride
         data = np.zeros((len(x)+pad, x.shape[1]), np.float32)
         data[pad//2:pad//2+len(x)] = x
-        windows = sliding_window_view(data, width, axis=0)[::stride].transpose(0, 2, 1)
+        # 연속 배열에서 커널 폭만큼의 행을 한 창으로 본다. 마지막 창까지 버퍼 경계를 검사한다.
+        count = (len(data)-width)//stride + 1
+        windows = np.ndarray((count, width*x.shape[1]), data.dtype, buffer=data,
+                             strides=(stride*data.strides[0], data.itemsize))
         # 큰 커널은 시간 축을 나눠 작은 행렬 곱으로 처리한다. BLAS 스레드 경쟁을 줄인다.
         rows = block or len(windows)
         out = windows.reshape(len(windows)//rows, rows, -1) @ w.reshape(-1, len(b))

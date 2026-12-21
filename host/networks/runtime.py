@@ -19,6 +19,7 @@ class Runner:
                                      for k, v in self.specs.items()):
             raise ValueError(f'{name} 모델의 출력 선언 오류')
         self.layers = tuple(model.layers)
+        self.share_preprocessing = getattr(model, 'share_preprocessing', False)
         if not all(callable(layer) for layer in (*self.layers, model.predict)):
             raise ValueError(f'{name} 모델의 전처리 또는 추론 함수 오류')
         self.lock = Lock()
@@ -48,16 +49,24 @@ class Runner:
             self.performance.observe(f'network.{self.name}.{stage}', start, end)
         return end
 
-    def run(self, source, row):
+    def run(self, source, row, shared=None):
         """한 모델의 오류는 해당 표본에만 기록한다. 전처리, 추론, 검증은 별도 구간이다."""
         start = monotonic_ns()
         self.busy = True
         try:
-            inputs = CirInput.decode(source, row)
-            stamp = self._measure('decode', start)
-            for i, layer in enumerate(self.layers, 1):
-                inputs = layer(inputs)
-                stamp = self._measure(f'layer.{i}.{getattr(layer, "__name__", type(layer).__name__)}', stamp)
+            reuse = self.share_preprocessing and shared is not None
+            if reuse and self.layers in shared:
+                inputs = shared[self.layers]
+                stamp = self._measure('reuse', start)
+            else:
+                inputs = CirInput.decode(source, row)
+                stamp = self._measure('decode', start)
+                for i, layer in enumerate(self.layers, 1):
+                    inputs = layer(inputs)
+                    stamp = self._measure(f'layer.{i}.{getattr(layer, "__name__", type(layer).__name__)}', stamp)
+                if reuse:
+                    inputs.flags.writeable = False
+                    shared[self.layers] = inputs
             values = self.model.predict(inputs)
             stamp = self._measure('predict', stamp)
             result = Result.checked(self.name, source, self.specs, values)
@@ -133,9 +142,11 @@ class Networks:
     def submit(self, mac, anchor, row):
         if self.runners and 'rx_ts40' in row and 'blink_seq' in row:
             source = Observation.from_row(mac, anchor, row)
+            # 이 앵커의 이 CIR 한 건에 한해 동일 전처리를 명시한 모델만 공유한다.
+            shared = {}
             for runner in self.runners.values():
                 if runner.enabled:
-                    runner.run(source, row)
+                    runner.run(source, row, shared)
 
     def match(self, mac, rows, *, replay=False):
         """동일 CIR에 대한 결과만 모델 ID → 앵커 이름 순으로 제공한다."""
