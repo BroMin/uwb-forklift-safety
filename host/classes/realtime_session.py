@@ -349,6 +349,9 @@ class RealtimeSession:
                  modes=None, comparison_estimator=None, postprocessor: PostProcessor | None = None, filter_modules=None,
                  imu_modules=None):
         """args (Namespace)의 실행 옵션과 config의 앵커 배치를 tracker에 맞춰 사용한다."""
+        self.args = args
+        self.process_mode = getattr(args, 'execution', 'threads') == 'processes'
+        self.process_runtime = self.on_result = None
         self.config  = config
         self.tracker = tracker
         self.group   = config.device_group if args.mode is None else PI_GROUPS[args.mode]
@@ -372,7 +375,7 @@ class RealtimeSession:
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls, filter_modules=filter_modules, performance=performance,
-                                 imu_modules=imu_modules)
+                                 imu_modules=imu_modules, output_only=self.process_mode)
         self.stop    = threading.Event()
         self.usb_thread = self.reader_error = None
         self.recent  = deque(maxlen=400)
@@ -406,7 +409,8 @@ class RealtimeSession:
             print('로그 저장 꺼짐')
         print(f'웹 뷰어 http://localhost:{self.viewer.port}  ·  Ctrl+C 로 종료\n')
         print(f'원격 웹 장치 제어 코드 {self.controls.access_code}')
-        print(f'수신 설정 {self.group} · J20')
+        execution = '3프로세스' if self.process_mode else '멀티스레드'
+        print(f'수신 설정 {self.group} · J20 · {execution}')
         print(f'[{self.group}-TAG] J20 S/N {tag_serial or "N/A"} | {tag_port or "시리얼 미연결"}')
 
     def publish_fixes(self, show: bool):
@@ -417,23 +421,32 @@ class RealtimeSession:
         for mac, fix, comparison_ranges in results:
             self.publish_one(mac, fix, comparison_ranges, show)
 
-    def publish_one(self, mac, fix, comparison_ranges, show, *, blink_imu=None):
+    def publish_one(self, mac, fix, comparison_ranges, show, *, blink_imu=None, prepared=None):
         """한 Blink의 비교 좌표와 필터 결과를 웹·로그에 같은 시각으로 전달한다."""
         tr = self.tracker
         tag = {} if mac == TAG_MAC else dict(tag_mac=mac)
         self.view = self.tag_views.get(mac)
         wall, seq, x, y, d1, dts, rsls = fix[:7]
         timing = fix[7] if len(fix) > 7 else None
-        comparison = self.estimate_comparison(comparison_ranges)
-        if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
-            self.process_position(wall, seq, x, y, d1, **tag)
-            self.tag_views[mac] = self.view
+        report = None
+        if prepared is None:
+            comparison = self.estimate_comparison(comparison_ranges)
+            if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
+                self.process_position(wall, seq, x, y, d1, **tag)
+                self.tag_views[mac] = self.view
+        else:
+            comparison, view, report = prepared
+            if self.view != view and self.logger is not None:
+                self.logger.record_view(wall, view, **tag)
+            self.view = self.tag_views[mac] = view
+
         if self.logger is not None:
             self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta,
                                    comparison=comparison, timing=timing, comparison_ranges=comparison_ranges, **tag)
         filtered = self.viewer.publish_fix(wall, x, y, d1, rsls, seq=seq, dts=dts, delta=tr.delta,
                                            comparison=comparison, comparison_ranges=comparison_ranges,
-                                           timing=timing, tag_k=tr.tag_k, view=self.view, blink_imu=blink_imu, **tag)
+                                           timing=timing, tag_k=tr.tag_k, view=self.view, blink_imu=blink_imu,
+                                           report=report, **tag)
         if self.logger is not None:
             if filtered is not None:
                 self.filtered_tags.add(mac)
@@ -441,6 +454,8 @@ class RealtimeSession:
             elif mac in self.filtered_tags:
                 self.filtered_tags.remove(mac)
                 self.logger.record_view(wall, {'filter_result': {'selection': []}}, **tag)
+        if self.on_result is not None:
+            self.on_result(mac, fix, comparison_ranges, (comparison, self.view, filtered))
         if mac not in self.recent_tags:
             self.recent_tags[mac] = deque(maxlen=400)
         self.recent_tags[mac].append((x, y))
@@ -508,9 +523,12 @@ class RealtimeSession:
                 for mac, tag in tr.by_mac.items():
                     if mac != TAG_MAC:
                         lines.append(f"TAG {mac} Blink 보고 {tag.stat['tag']}  좌표 {tag.stat['fix']}")
-        model_sizes = ' '.join(f'{name}:{len(tr.model[name])}' for name in tr.slaves)
+        usb = self.process_runtime.usb if self.process_runtime else {}
+        sizes = usb.get('sizes') or {name: len(tr.model[name]) for name in tr.slaves}
+        tsize = usb.get('tsize', len(tr.tmodel))
+        model_sizes = ' '.join(f'{name}:{sizes[name]}' for name in tr.slaves)
         shifts = ' '.join(str(tr.shift[name]) for name in tr.slaves)
-        lines.append(f'          앵커모델 {model_sizes}   태그모델 {len(tr.tmodel)}   바퀴 {shifts} / {tr.tshift}')
+        lines.append(f'          앵커모델 {model_sizes}   태그모델 {tsize}   바퀴 {shifts} / {tr.tshift}')
         lines.append(f'          짝실패 {stats["no_pair"]:,}  앵커모델없음 {stats["no_model"]:,}  '
                      f't1없음 {stats["no_t1"]:,}  태그모델없음 {stats["no_tmodel"]:,}  거리이상 {stats["bad_d1"]:,}')
 
@@ -536,8 +554,9 @@ class RealtimeSession:
         heat = f'{temp:.1f}°C' if temp is not None else '미지원'
         ram = f'{system["ram_used"] / total * 100:.1f}%' if total else '—'
         lines.append(f'          시스템 CPU {load}  RAM {ram}  온도 {heat}')
-        if self.communication is not None and self.communication.timing:
-            lines.append(self.communication.summary())
+        comm = self.process_runtime.communication if self.process_runtime else self.communication
+        if comm is not None and comm.timing:
+            lines.append(comm.summary())
         if self.pipeline:
             p = self.pipeline.counters()
             lines.append(f"[Blink] 조합 {p['assembling']} 동기화 완료 버퍼 {p['work']}/{self.pipeline.capacity} 기록 {p['writer']} "
@@ -619,6 +638,8 @@ class RealtimeSession:
             return None
         started = time.monotonic_ns()
         snapshot = dict(self.performance.snapshot()) if self.performance is not None else {}
+        if self.process_runtime:
+            self.process_runtime.merge(snapshot)
         if modules:
             snapshot['modules'] = modules
         if self.communication is not None:
@@ -668,6 +689,8 @@ class RealtimeSession:
     def print_performance(self):
         """종료 시 첫 수신·첫 측위 지연과 주요 단계의 평균 시간을 표시한다."""
         stats = self.performance.snapshot()
+        if self.process_runtime:
+            self.process_runtime.merge(stats)
         checks = stats.get('checkpoints_ns', {})
         origin = checks.get('program_start')
         if origin is not None:
@@ -709,6 +732,10 @@ class RealtimeSession:
         else:
             ports, registered, tag_port = devices.anchors, devices.registered, devices.tag
         with ExitStack() as resources:
+            if self.process_mode:
+                from .process_runtime import ProcessRuntime
+                self.process_runtime = self.pipeline = ProcessRuntime(self)
+                resources.callback(self.pipeline.close)
             try:
                 self.viewer.start()
             except OSError as error:
@@ -765,6 +792,9 @@ class RealtimeSession:
             try:
                 if self.performance is not None:
                     self.performance.checkpoint('runtime_start', time.monotonic_ns())
+                if self.process_mode:
+                    self.pipeline.run(ports, tag_port)
+                    return
                 if isinstance(self.tracker, Tracker) and isinstance(self.sensors, SensorLog):
                     pipeline = BlinkPipeline(self)
                     pipeline.start()

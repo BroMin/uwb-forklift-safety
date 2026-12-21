@@ -28,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--mode', type=int, choices=PI_GROUPS, help='장치 그룹 선택 (1=PI5, 2=PI4)')
     parser.add_argument('--k', type=float, help='태그 안테나 지연 [m], 기본 run.config의 tag_k_m')
     parser.add_argument('--delta', type=float, help='마스터 안테나 지연 [m], 기본 run.config의 ant_delay_m')
+    parser.add_argument('--execution', choices=('threads', 'processes'), default='threads',
+                        help='실행 구조 (threads: 기존 스레드, processes: USB·계산·출력 3프로세스)')
     parser.add_argument('--quiet', action='store_true', help='좌표 줄 출력 생략')
     parser.add_argument('--device-metadata', type=Path, help='미리 확인한 장치별 설정 JSON')
     add_viewer_options(parser)

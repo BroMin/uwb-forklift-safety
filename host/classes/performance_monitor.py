@@ -139,6 +139,7 @@ class PerformanceMonitor:
         self.last_id = {}
         self.last_tick = time.monotonic()
         self.last_cpu = time.process_time()
+        self.worker_cpu = self.worker_rss = 0
         self.ports = {}
         self.failed = False
         if root is None:
@@ -247,11 +248,12 @@ class PerformanceMonitor:
         seconds = now - self.last_tick
         if seconds <= 0 or (emit and seconds < 1):
             return
-        cpu = time.process_time()
+        cpu = time.process_time() + self.worker_cpu
         self.value('cpu_pct', 100 * (cpu - self.last_cpu) / seconds)
         self.last_cpu, self.last_tick = cpu, now
         memory = rss_bytes()
         if memory is not None:
+            memory += self.worker_rss
             self.value('rss_bytes', memory)
 
         with self.lock:
@@ -268,7 +270,8 @@ class PerformanceMonitor:
         self.value('fix_hz', fixes)
         lines = [f'\n[PERF] CPU {window["PI", "cpu_pct"][-1]:.1f}%  좌표 {fixes:.1f}/s  단위 µs']
         if memory is not None:
-            lines[0] += f'  RSS {memory / 1048576:.1f} MiB'
+            label = 'RSS 합계' if self.worker_rss else 'RSS'
+            lines[0] += f'  {label} {memory / 1048576:.1f} MiB'
         modules = {}
         for role, counts in sorted(totals.items()):
             speed = (counts['usb_bytes'] - self.ports.get(role, 0)) / seconds

@@ -103,7 +103,7 @@ class Runner:
 class Networks:
     """로컬 설정만 모듈을 로드한다. 태그나 로그에서 전달된 이름으로 코드를 실행하지 않는다."""
 
-    def __init__(self, files, performance=None):
+    def __init__(self, files, performance=None, *, catalog_only=False):
         self.runners = {}
         self.catalog = []
         for filename in files:
@@ -115,6 +115,8 @@ class Networks:
                 if not isinstance(module.MODEL_NAME, str) or not module.MODEL_NAME.strip():
                     raise ValueError('MODEL_NAME이 필요합니다.')
                 self.catalog.append(dict(key=name, title=module.MODEL_NAME))
+                if catalog_only:
+                    continue
                 model = module.Model()
                 self.runners[name] = Runner(name, model, performance)
             except Exception as error:

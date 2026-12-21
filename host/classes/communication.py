@@ -167,7 +167,13 @@ class CommunicationMonitor:
         stages, buffers = {}, {}
         for name, port in self.ports.items():
             stages[name], buffers[name] = port.take_timing(now)
-        host = stages['host'] = {}
+        stages['host'] = self.host_timing(durations)
+        self.timing = dict(elapsed_s=(now-self._start)/1e9, span_s=(now-self._last)/1e9, stages=stages, buffers=buffers)
+        self._last = now
+
+    def host_timing(self, durations):
+        """직전 구간 이후의 누적 호스트 계측 차이를 구한다."""
+        host = {}
         for key in HOST_STAGES:
             row = durations.get(key)
             if not row:
@@ -179,8 +185,7 @@ class CommunicationMonitor:
             self._previous[key] = n, n*mean
             if n > old_n:
                 host[key] = (n-old_n, round(max(0, n*mean-old_total)/(n-old_n)/1000, 2), None)
-        self.timing = dict(elapsed_s=(now-self._start)/1e9, span_s=(now-self._last)/1e9, stages=stages, buffers=buffers)
-        self._last = now
+        return host
 
     def summary(self):
         """최근 집계에서 포트별 실제 읽기 횟수와 대기·처리 시간의 최댓값을 한 줄로 표시한다."""

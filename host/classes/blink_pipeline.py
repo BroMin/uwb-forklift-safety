@@ -246,7 +246,8 @@ class BlinkPipeline:
             finished = monotonic_ns()
             if self.session.performance is not None:
                 self.session.performance.observe('blink.compute', started, finished)
-                self.session.performance.observe('blink.receive_to_output', group.started, finished)
+                if not getattr(self.session, 'on_result', None):
+                    self.session.performance.observe('blink.receive_to_output', group.started, finished)
         else:
             self.unpaired += 1
         if group.solve is not None:

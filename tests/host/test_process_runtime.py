@@ -1,0 +1,69 @@
+"""멀티프로세스 모드의 공유 FIFO, 종료 배출과 계산 제어 회귀 시험."""
+
+from dataclasses import replace
+import multiprocessing as mp
+import time
+import unittest
+
+from host.classes.blink_pipeline import Blink
+from host.classes.blink_ring import BlinkRing
+from host.classes.process_runtime import _compute, _worker
+from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
+from host.common.positioning import BlinkTiming
+from host.realtime import build_parser
+
+
+class ComputeProcessTests(unittest.TestCase):
+    def test_commands_fifo_and_drain_in_spawned_process(self):
+        ctx = mp.get_context('spawn')
+        ring = BlinkRing(ctx, capacity=8, size=65536)
+        cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), neural_networks=[], filters=['kalman.py'],
+                      save_logs=False, uwb_performance_monitor=True)
+        args = build_parser().parse_args(['--execution', 'processes'])
+        reader, sender = ctx.Pipe(False)
+        commands, settings = ctx.Pipe()
+        commands.send((1, 'set_filters', ['unknown.py']))
+        commands.send((2, 'set_filters', ['kalman.py']))
+        commands.send((3, 'set_networks', []))
+        commands.send((4, 'set_imu_filters', []))
+        commands.send((5, 'zero_imu', {'target': 4}))
+        now = time.monotonic_ns()
+        for mac in (3, 2, 3, 2):
+            timing = BlinkTiming(1000, (1200, 1100, 1100, 1100), (0.,)*4, 4)
+            solve = (255, timing, [-72.]*4, None, (now,)*4)
+            ring.put(Blink(mac, 255, now, solve=solve, wall=time.time(), ready_ns=now), True)
+        ring.put(None)
+        worker = ctx.Process(target=_worker, args=(_compute, sender, (cfg, 0., 0., True), ring, settings, args))
+        worker.start()
+        sender.close()
+        settings.close()
+        replies, results, values = [], [], []
+        try:
+            while True:
+                self.assertTrue(reader.poll(12), '계산 프로세스 응답 없음')
+                kind, *data = reader.recv()
+                if kind == 'error':
+                    self.fail(data[0])
+                if kind == 'done':
+                    break
+                if kind == 'reply':
+                    replies.append(data[0])
+                if kind == 'rows':
+                    results.extend(data[0])
+                    values.extend(data[1])
+            worker.join(5)
+            self.assertEqual(worker.exitcode, 0)
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            worker.close()
+            commands.close()
+            reader.close()
+        self.assertIsInstance(replies[0][-1], ValueError)
+        self.assertTrue(all(row[-1] is None for row in replies[1:4]))
+        self.assertIsInstance(replies[4][-1], ValueError)
+        self.assertEqual([row[1] for row in results], [3, 2, 3, 2])
+        self.assertTrue(all(row[-1][-1]['selection'] == ['kalman.py'] for row in results))
+        self.assertEqual(sum(method == 'value' and data[0] == 'solve_us' for method, data in values), 4)
+        self.assertEqual((ring.finished.value, ring.pending.value), (4, 0))
