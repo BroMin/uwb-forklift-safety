@@ -34,6 +34,18 @@ from host.stages.defaults import DistanceStatus, NoPostProcessing
 
 
 class SessionLoggerTests(unittest.TestCase):
+    def test_large_host_counters_keep_next_record_readable(self):
+        config = parse_run_config(DEFAULT_RUN_CONFIG)
+        with TemporaryDirectory() as directory:
+            with closing(Logger(directory, config)) as log:
+                log.record_counters({'detail': 'x' * 12000})
+                log.record_counters({'end': True})
+            with log.path.open('rb') as stream:
+                read_log_header(stream)
+                rows = [json.loads(r.payload) for _, r in read_records(stream) if r.kind == 'counters']
+            self.assertEqual([len(rows[0]['detail']), rows[1]['end']], [12000, True])
+
+
     def test_binlog_writer_drains_in_order_and_reports_errors(self):
         config = parse_run_config(DEFAULT_RUN_CONFIG)
         with TemporaryDirectory() as directory:

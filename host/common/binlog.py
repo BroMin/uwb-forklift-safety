@@ -127,8 +127,10 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
         else:
             kind, anchor, wall, size, checksum = HEADER_V1.unpack(header)
             mono_ns = None
+        # 누적 호스트 통계는 단일 USB 보고보다 크다. 일반 보고의 길이 제한은 유지한다.
+        limit = 1024 * 1024 if kind == KINDS.index('counters') else MAX_REPORT_BYTES
         if not (0 < kind < len(KINDS) and anchor < len(ANCHORS)
-                and math.isfinite(wall) and size <= MAX_REPORT_BYTES):
+                and math.isfinite(wall) and size <= limit):
             raise ValueError(f'바이너리 로그 레코드 헤더가 손상됐습니다 ({offset} B).')
         stored_kind = KINDS[kind]
         kind = TAGGED.get(stored_kind, stored_kind)
