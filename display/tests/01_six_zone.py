@@ -7,11 +7,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from display import open_display
+from display.base import FIXED_PATTERN
 
 
 def draw_zones(driver):
     """전방과 후방의 여섯 구역에 지정한 색을 표시한다."""
-    driver.update(("green", "yellow", "red", "red", "yellow", "green"))
+    driver.update(FIXED_PATTERN)
 
 
 def main():

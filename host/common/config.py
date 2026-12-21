@@ -16,6 +16,7 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "multi_processing": True,
+    "led_matrix": False,
     "save_logs": True,
     "save_performance_logs": False,
     "host_performance_monitor": True,
@@ -73,6 +74,7 @@ class RunConfig:
     imu_filters: list[str] = field(default_factory=lambda: DEFAULT_RUN_CONFIG["imu_filters"].copy())
     neural_networks: list[str] = field(default_factory=list)
     multi_processing: bool = True
+    led_matrix: bool = False
 
 
 def finite_number(value):
@@ -163,6 +165,9 @@ def parse_run_config(config: dict) -> RunConfig:
         if execution not in ("threads", "processes"):
             raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
         multi_processing = execution == "processes"
+    led_matrix = config.get("led_matrix", False)
+    if type(led_matrix) is not bool:
+        raise ValueError("led_matrix에는 true 또는 false를 지정하세요.")
     save_logs = config.get("save_logs", True)
     if type(save_logs) is not bool:
         raise ValueError("save_logs에는 true 또는 false를 지정하세요.")
@@ -238,4 +243,4 @@ def parse_run_config(config: dict) -> RunConfig:
     return RunConfig(device_group.strip(), anchors, master, tuple(slaves), ant_delay, tag_k, save_logs,
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      save_performance_logs=save_performance_logs, filters=filters, neural_networks=list(networks),
-                     imu_filters=list(imu_filters), multi_processing=multi_processing)
+                     imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix)

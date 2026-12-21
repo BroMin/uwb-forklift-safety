@@ -65,6 +65,8 @@ class ComputeProcessTests(unittest.TestCase):
         self.assertIsInstance(replies[0][-1], ValueError)
         self.assertTrue(all(row[-1] is None for row in replies[1:4]))
         self.assertIsInstance(replies[4][-1], ValueError)
+        self.assertEqual([row[1] for row in results if row[0] == 'matrix'], [('unknown',) * 6])
+        results = [row for row in results if row[0] == 'fix']
         self.assertEqual([row[1] for row in results], [3, 2, 3, 2])
         self.assertTrue(all(row[-1][-1]['selection'] == ['kalman.py'] for row in results))
         self.assertEqual(sum(method == 'value' and data[0] == 'solve_us' for method, data in values), 4)

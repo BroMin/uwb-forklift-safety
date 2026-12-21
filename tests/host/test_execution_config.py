@@ -11,6 +11,35 @@ from host import realtime
 
 
 class ExecutionConfigTests(unittest.TestCase):
+    def test_led_matrix_default_and_validation(self):
+        raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+        self.assertIs(raw.pop("led_matrix"), False)
+        self.assertIs(parse_run_config(raw).led_matrix, False)
+        for value in (True, False):
+            self.assertIs(parse_run_config(raw | {"led_matrix": value}).led_matrix, value)
+        for value in (None, 0, 1, 0.0, "true", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "led_matrix"):
+                parse_run_config(raw | {"led_matrix": value})
+
+    def test_missing_led_matrix_is_added_on_startup(self):
+        raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+        raw.pop("led_matrix")
+        raw.pop("multi_processing")
+        raw["execution"] = "threads"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "run.config"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            config = load_startup_config(path, update_missing=True)
+            self.assertIs(config.led_matrix, False)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIs(saved["led_matrix"], False)
+            self.assertIs(saved["multi_processing"], False)
+            self.assertNotIn("execution", saved)
+            saved["led_matrix"] = True
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            self.assertIs(load_startup_config(path, update_missing=True).led_matrix, True)
+            self.assertIs(json.loads(path.read_text(encoding="utf-8"))["led_matrix"], True)
+
     def test_default_is_multi_processing(self):
         raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
         self.assertIs(raw["multi_processing"], True)

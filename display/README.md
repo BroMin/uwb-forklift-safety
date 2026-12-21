@@ -2,7 +2,24 @@
 
 UWB 지게차–작업자 상대 측위 시스템의 방향별 위험 상태를 표시하기 위한 RGB LED Matrix 모듈입니다.
 
-현재는 LED Matrix 단독 점등 테스트가 구현되어 있으며, 향후 UWB 실시간 측위 결과와 연동할 예정입니다.
+실시간 측위와 두 점등 테스트는 같은 Pi 5 드라이버를 사용합니다. **위험도 판정은 아직 구현되지 않았습니다.** 실시간 실행 중에는 여섯 구역이 모두 미판정으로 소등됩니다. 소등을 안전 신호로 해석할 수 없습니다.
+
+## 실시간 실행
+
+`run.config`의 `led_matrix`는 기본값이 `false`입니다. 웹 뷰어는 물리 패널 없이도 사용할 수 있습니다. Pi 5에서 아래의 LED 의존성을 설치하고 패널 출력을 사용하려면 기존 설정에서 다음 두 항목을 지정한 뒤 `realtime.py`를 다시 실행합니다.
+
+```json
+{
+    "device_group": "PI5",
+    "led_matrix": true
+}
+```
+
+Pi 4와 Pi 5 중 실행 중인 호스트 한 대만 사용합니다. Pi 4 드라이버는 구현 전입니다. 패널 초기화 또는 출력에 실패하면 오류를 알리고 측위와 웹 뷰어는 계속 실행합니다. 패널 종료 시에는 소등을 시도합니다.
+
+- `host/classes/safety_manager.py`에서 동일 Blink의 위치, 앵커별 추론, 태그·보드 속력과 시각을 받습니다. 필터에서 제외된 위치는 미확인으로 전달합니다.
+- 계산 프로세스가 구역 상태를 만들고 웹·로깅 프로세스가 `display/controller.py`를 통해 패널 출력을 담당합니다. 멀티스레드 모드에서도 같은 구역 순서와 드라이버를 사용합니다.
+- 구역 순서는 전방 좌·중·우, 후방 좌·중·우입니다. `display/base.py`에 패널 경계와 색상 보정이 정의돼 있습니다.
 
 ## 1. 하드웨어 구성
 
@@ -123,7 +140,7 @@ Y_EDGE = [0, 16, 32]
 
 ```bash
 cd ~/uwb-forklift-safety
-source ~/venvs/blinka_venv/bin/activate
+source .venv/bin/activate
 python tests/run_tests.py 5
 ```
 
@@ -139,11 +156,11 @@ python tests/run_tests.py 5
 
 ```bash
 cd ~/uwb-forklift-safety
-source ~/venvs/blinka_venv/bin/activate
+source .venv/bin/activate
 python tests/run_tests.py 6
 ```
 
-두 테스트는 동시에 실행하지 않습니다.
+실제 패널을 제어하는 실시간 프로그램과 점등 테스트는 한 번에 하나만 실행합니다.
 
 각 테스트는 10초 후 전체 LED를 끕니다. 중간에 끝내려면 `Ctrl+C`를 누릅니다.
 
@@ -167,12 +184,12 @@ python tests/run_tests.py 6
 
 ## 7. 향후 개발 계획
 
-1. UWB 측위 결과 `(x, y)` 수신
+1. 측위 데이터 품질 및 경보 유효 시간 기준 검증
 2. 지게차 기준 좌측/중앙/우측 및 전방/후방 영역 결정
 3. 작업자와의 거리 및 위험도 계산
 4. 위험 등급에 따라 해당 구역 색상 변경
 5. 측위 데이터 미수신 또는 오류 시 별도 경고 상태 처리
 
-최종적으로 `display_controller.py`를 구현하고 `host/realtime.py`와 연동할 예정입니다.
+여러 태그가 같은 구역에 존재할 때의 판정 통합 정책도 별도로 구현하고 검증해야 합니다.
 
 현재 테스트 코드는 Raspberry Pi 5의 PioMatter 환경을 기준으로 작성되었습니다.

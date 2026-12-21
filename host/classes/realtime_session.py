@@ -16,6 +16,7 @@ from .communication import CommunicationMonitor, PortMonitor
 from .device_control import DeviceControl
 from .logger import Logger
 from .performance_monitor import MonitorCommand, PerformanceMonitor
+from .safety_manager import SafetyManager
 from .tracker import Tracker
 from .web_viewer import WebViewer, normalize_view
 from ..common.config import RunConfig
@@ -383,6 +384,7 @@ class RealtimeSession:
         self.recent  = deque(maxlen=400)
         self.recent_tags = {TAG_MAC: self.recent}
         self.terminal_fixes = {}
+        self.safety = None if self.process_mode else SafetyManager()
 
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
@@ -745,6 +747,9 @@ class RealtimeSession:
                 from .process_runtime import ProcessRuntime
                 self.process_runtime = self.pipeline = ProcessRuntime(self)
                 resources.callback(self.pipeline.close)
+            if self.config.led_matrix:
+                resources.callback(self.viewer.matrix.close)
+                self.viewer.matrix.start(self.group)
             try:
                 self.viewer.start()
             except OSError as error:

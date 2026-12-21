@@ -177,6 +177,7 @@ class Calculation:
         self.rows = []
         self.started = 0
         self.viewer.record_zero = self.zero
+        self.last_matrix = None
         session.on_result = self.fix
 
     def publish_binary_cir(self, mac, anchor, row):
@@ -199,6 +200,13 @@ class Calculation:
         rows = self.viewer.publish_tag_batch(mac, anchor, samples)
         if rows:
             self.rows.append(('tag', mac, anchor, rows))
+        return rows
+
+    def publish_matrix(self, sectors):
+        # 결과가 같은 동안에는 반복 전송하지 않는다. 모델 출력은 계산 프로세스에 남긴다.
+        if sectors != self.last_matrix:
+            self.rows.append(('matrix', sectors))
+            self.last_matrix = sectors
 
     def fix(self, mac, fix, ranges, prepared):
         self.rows.append(('fix', mac, fix, ranges, self.started, prepared))
@@ -441,6 +449,8 @@ class ProcessRuntime:
                     v.publish_sensor({'tag_mac': args[0]}, prepared=args[1])
                 elif kind == 'cir':
                     v.publish_binary_cir(*args)
+                elif kind == 'matrix':
+                    v.publish_matrix(*args)
                 elif kind == 'zero' and s.logger:
                     s.logger.record_view(args[0], args[1], tag_mac=args[2])
 

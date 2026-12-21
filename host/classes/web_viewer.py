@@ -19,6 +19,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from display.controller import LAYOUT, MatrixOutput
 from .communication import communication_record
 from .cpu_activity import mark_cpu
 from .system_status import SystemStatus
@@ -396,6 +397,7 @@ class WebViewer:
         preview = [k for k in files if k in ('cnn_nlos.py', 'cae_nlos.py')]
         self.compute_only = compute_only
         self.output_only = output_only
+        self.matrix = MatrixOutput() if self.live and not compute_only else None
         self.computed = {}
         self.networks = Networks(files if self.live else preview, performance, catalog_only=output_only)
         if output_only:
@@ -441,7 +443,7 @@ class WebViewer:
                    for group, keys in (('solver', solver_keys), ('position', position_keys)) for k in keys]
         imu_catalog = [dict(key=k, title=m.FILTER_NAME, group='imu',
                             enabled=k in self.imu_filters.selection) for k, m in self.imu_modules.items()]
-        settings = {'IMU_CATALOG_JSON': imu_catalog, 'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
+        settings = {'MATRIX_JSON': LAYOUT, 'IMU_CATALOG_JSON': imu_catalog, 'NETWORK_CATALOG_JSON': self.networks.catalog, 'FILTER_CATALOG_JSON': catalog, 'TICK_SECONDS_JSON': U, 'TICK_METERS_JSON': CNT_M,
                     'ZONES_JSON': [dict(level=z.level, name=z.name, stopped_m=z.stopped_m,
                                         maximum_m=z.maximum_m) for z in ZONES],
                     'TRUE_JSON': true_xy, 'SPAN_JSON': span, 'TRAIL_JSON': trail, 'GRAPH_WINDOW_JSON': GRAPH_WINDOW_S,
@@ -748,6 +750,15 @@ class WebViewer:
             self._updates.notify_all()
             return parsed
 
+    def publish_matrix(self, sectors):
+        """실시간 출력 측에서만 패널에 쓰고 변경된 6구역을 모든 뷰어에 알린다."""
+        if self.matrix is None or sectors == self.matrix.state['sectors']:
+            return
+        self.matrix.update(sectors)
+        with self._updates:
+            self._graph_revision += 1
+            self._updates.notify_all()
+
     def publish_performance(self, snapshot: dict) -> None:
         """웹과 BINLOG가 같은 시점의 모델 처리 건수를 받도록 집계에 추가한다."""
         if self.performance is not None and self.networks.runners:
@@ -856,6 +867,8 @@ class WebViewer:
             if self.blink_status is not None:
                 state.update(self.blink_status())
             if after != self._graph_revision:
+                if self.matrix is not None:
+                    state['led_matrix'] = self.matrix.state
                 now = time.time() if self.live else 0
                 mac = int(query.get('tag', [2])[0])
                 tag = self._tags.get(mac)

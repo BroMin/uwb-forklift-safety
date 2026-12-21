@@ -3,6 +3,7 @@ WIDTH = 64
 HEIGHT = 32
 X_EDGE = (0, 21, 43, 64)
 Y_EDGE = (0, 16, 32)
+FIXED_PATTERN = ("green", "yellow", "red", "red", "yellow", "green")
 COLORS = {
     "unknown": (0, 0, 0),
     "off": (0, 0, 0),

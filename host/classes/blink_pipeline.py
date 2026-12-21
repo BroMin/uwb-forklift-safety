@@ -7,6 +7,8 @@ from time import monotonic_ns, time
 from typing import Callable
 
 from .cpu_activity import mark_cpu
+from .safety_manager import SafetyInput
+from ..common.imu_motion import board_motion
 from ..common.protocol import frame_sync_id
 from ..common.constants import WRAP
 
@@ -230,20 +232,35 @@ class BlinkPipeline:
         started = monotonic_ns()
         for anchor, row in group.cir:
             self.viewer.publish_binary_cir(group.mac, anchor, row)
+        tag_speed = None
         for callback, args in group.events:
-            callback(*args)
+            rows = callback(*args)
+            # tag_imu가 이 Blink에 등록한 표본의 처리 결과만 사용한다.
+            if group.tag_samples and args[-1] is group.tag_samples and rows:
+                tag_speed = rows[-1].get('speed_mps')
         if isinstance(group.solve, tuple):
             tag = self.session.tracker.for_mac(group.mac)
             result = tag.solve_blink(group.wall, *group.solve)
         else:
             result = group.solve(group.wall) if group.solve else None
+        position = None
         if result:
             fix, comparison = result
             filtered = self.session.publish_one(group.mac, fix, comparison, not self.session.quiet,
                                                 blink_imu=group.tag_samples)
+            point = filtered['result'] if filtered is not None else fix[2:4]
+            if point is not None:
+                position = tuple(point[:2])
             if filtered and filtered.get('rejected'):
                 self.rejected += 1
                 self.last_reason = f'TAG {group.mac} · Blink {group.seq:02X} · ' + filtered['rejected']
+        if group.solve is not None and getattr(self.session, 'safety', None) is not None:
+            viewer = self.session.viewer
+            speed, valid_until = board_motion(viewer._anchor_imu, group.wall)
+            inference = viewer.networks.match(group.mac, dict(group.cir)) if viewer.networks.runners else {}
+            frame = SafetyInput(group.mac, group.seq, group.wall, position, inference, tag_speed, speed, valid_until)
+            self.viewer.publish_matrix(self.session.safety.evaluate(frame))
+        if result:
             self.completed += 1
             finished = monotonic_ns()
             if self.session.performance is not None:
