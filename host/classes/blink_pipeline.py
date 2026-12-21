@@ -6,6 +6,7 @@ from threading import Condition, Thread
 from time import monotonic_ns, time
 from typing import Callable
 
+from .cpu_activity import mark_cpu
 from ..common.protocol import frame_sync_id
 from ..common.constants import WRAP
 
@@ -210,6 +211,7 @@ class BlinkPipeline:
                     if isinstance(item, Blink) and item.solve:
                         self.pending -= 1
                     self.ready.notify_all()
+                mark_cpu()
                 with self.viewer.blink_lock:
                     if isinstance(item, Blink):
                         self._run_blink(item)

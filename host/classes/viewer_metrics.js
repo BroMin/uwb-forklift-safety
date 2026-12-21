@@ -127,7 +127,7 @@ function setupSystemStatus(panel){
         ['CPU 부하',cpu],['CPU 온도',temperature],['RAM',ram],
         ['프로세스 CPU',s.process_cpu_pct===null?'측정 중':metric(s.process_cpu_pct,'%',1)],
         ['프로세스 RAM',Number.isFinite(s.process_rss)?metric(s.process_rss/2**20,' MiB',1):'—']
-      ],{wide:true},'프로세스 CPU는 코어 1개를 100%로 표시합니다.']]);
+      ],{wide:true},'프로세스 CPU는 코어 1개당 100%로 합산합니다. 아래는 최근 1.25초 동안 이 프로그램이 실행된 코어의 전체 사용률입니다.']]);
       const section=panel.querySelector('.metrics-group');
       let cores=section.querySelector('.cpu-cores');
       if(!cores){
@@ -137,13 +137,13 @@ function setupSystemStatus(panel){
         section.append(cores);
       }
       const values=Array.isArray(s.cpu_cores_pct)?s.cpu_cores_pct:[];
-      cores.style.display=values.length?'':'none';
-      if(cores.children.length!==values.length){
-        cores.replaceChildren(...values.map((_,i)=>{
+      const ids=Array.isArray(s.active_cpu_ids)?s.active_cpu_ids.filter(id=>Number.isInteger(id) && id>=0):[];
+      cores.style.display=ids.length?'':'none';
+      if(cores.children.length!==ids.length){
+        cores.replaceChildren(...ids.map(()=>{
           const item=document.createElement('div');
           item.className='cpu-core';
           const label=document.createElement('span');
-          label.textContent='CPU'+i;
           const value=document.createElement('span');
           const bar=document.createElement('div');
           bar.className='cpu-core-bar';
@@ -152,8 +152,10 @@ function setupSystemStatus(panel){
           return item;
         }));
       }
-      values.forEach((value,i)=>{
+      ids.forEach((id,i)=>{
+        const value=values[id];
         const item=cores.children[i];
+        item.children[0].textContent='CPU'+id;
         item.children[1].textContent=metric(value,'%',1);
         item.children[2].firstElementChild.style.width=(Number.isFinite(value)?Math.max(0,Math.min(100,value)):0)+'%';
       });

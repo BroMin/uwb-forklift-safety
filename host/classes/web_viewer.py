@@ -20,6 +20,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .communication import communication_record
+from .cpu_activity import mark_cpu
 from .system_status import SystemStatus
 from .zone import ZONES, zone_state
 from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
@@ -1026,6 +1027,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """같은 출처와 제어 코드를 검증한 뒤 호스트 필터와 장치 명령을 분리한다."""
+        mark_cpu()
         viewer = self.server.viewer
         controls = viewer.controls
         if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero') or controls is None:
@@ -1075,6 +1077,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """화면 또는 브라우저가 요청한 시각의 표시 데이터를 반환한다."""
+        mark_cpu()
         viewer = self.server.viewer
         url = urlsplit(self.path)
         query = parse_qs(url.query, keep_blank_values=True)

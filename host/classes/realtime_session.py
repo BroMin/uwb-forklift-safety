@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .blink_pipeline import BlinkPipeline
+from .cpu_activity import mark_cpu
 from .communication import CommunicationMonitor, PortMonitor
 from .device_control import DeviceControl
 from .logger import Logger
@@ -599,7 +600,9 @@ class RealtimeSession:
                     if self.pipeline:
                         self.pipeline.expire()
                         self.pipeline.dispatch()
-                    if not active:
+                    if active:
+                        mark_cpu()
+                    else:
                         time.sleep(.001)
         except Exception as error:
             self.reader_error = error

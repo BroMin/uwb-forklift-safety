@@ -15,7 +15,9 @@ from .blink_ring import BlinkRing
 from .communication import CommunicationMonitor
 from .device_control import DeviceControl
 from .logger import Logger
-from .performance_monitor import PerformanceMonitor, rss_bytes
+from .performance_monitor import PerformanceMonitor
+from .cpu_activity import activity, mark_cpu
+from .system_status import process_rss
 from .realtime_session import RealtimeSession
 from .tracker import Tracker
 from .web_viewer import WebViewer
@@ -129,7 +131,7 @@ class UsbPipeline(BlinkPipeline):
                 for t in tags:
                     t.sync_peak = 0
         self.output.send(('usb', dict(perf=perf, comm=comm, controls=s.controls.snapshot(),
-                            cpu=time.process_time(), rss=rss_bytes() if s.metrics else None,
+                            cpu=time.process_time(), rss=process_rss(), cores=activity.observations(),
                             assembling=len(self.groups), last_rx=self.last_rx,
                             pending={k: q[0] for k, q in self.outstanding.items() if q},
                             stats={k: dict(t.stat) for k, t in tr.by_mac.items()},
@@ -207,7 +209,7 @@ class Calculation:
     def status(self, s, pipeline):
         v = self.viewer
         return dict(completed=pipeline.completed, rejected=pipeline.rejected, reason=pipeline.last_reason,
-                    cpu=time.process_time(), rss=rss_bytes() if s.tracker.metrics else None,
+                    cpu=time.process_time(), rss=process_rss(), cores=activity.observations(),
                     unpaired=pipeline.unpaired, last_ms=pipeline.last_delay_ms,
                     perf=s.performance.snapshot() if s.performance else {},
                     stats={k: (t.stat['fix'], t.stat['bad_d1']) for k, t in s.tracker.by_mac.items()},
@@ -240,6 +242,8 @@ def _compute(output, cfg, ring, commands, args):
             item = ring.get()
         except TimeoutError:
             item = False
+        if item:
+            mark_cpu()
         if isinstance(item, Blink):
             item.events = [(getattr(calc, name), args) for name, args in item.events]
             if item.solve is not None:
@@ -403,10 +407,12 @@ class ProcessRuntime:
             self.calculated = data
             self.last_reason = data['reason']
             s.viewer.computed = data['computed']
+        activity.merge(data['cores'])
+        workers = (self.usb, self.calculated)
+        totals = (sum(w.get('cpu', 0.) for w in workers), sum(w.get('rss') or 0 for w in workers))
+        s.viewer.system_status.workers = totals
         if s.metrics:
-            workers = (self.usb, self.calculated)
-            s.metrics.worker_cpu = sum(worker.get('cpu', 0) for worker in workers)
-            s.metrics.worker_rss = sum(worker.get('rss') or 0 for worker in workers)
+            s.metrics.worker_cpu, s.metrics.worker_rss = totals
         for mac, (fix, bad) in self.calculated.get('stats', {}).items():
             stats = tr.for_mac(mac).stat
             stats['fix'], stats['bad_d1'] = fix, bad
@@ -435,6 +441,7 @@ class ProcessRuntime:
     def _consume(self, kind, *args):
         s = self.session
         v = s.viewer
+        mark_cpu()
         if kind == 'reply':
             (number, method, body, result, error), rows, status = args
             self._publish(rows)

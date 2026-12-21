@@ -44,6 +44,27 @@ class SystemStatusTests(unittest.TestCase):
         self.assertGreater(len(rows), 0)
         self.assertTrue(all(total >= idle >= 0 for total, idle in rows))
 
+    def test_four_cpus_only_recent_workers_visible_and_resources_combined(self):
+        monitor = status.SystemStatus()
+        with (patch.object(status, 'sys', SimpleNamespace(platform='linux')),
+              patch.object(status.time, 'monotonic', side_effect=[1, 2]),
+              patch.object(status.time, 'process_time', side_effect=[2., 2.25]),
+              patch.object(status.activity, 'recent', side_effect=[[], [1, 3]]),
+              patch.object(status, 'linux_cpu', side_effect=[
+                  ((400, 200), [(100, 50)]*4),
+                  ((800, 400), [(200, 130), (200, 120), (200, 80), (200, 70)])]),
+              patch.object(status, 'linux_memory', return_value=None),
+              patch.object(status, 'cpu_temperature', return_value=None),
+              patch('host.classes.performance_monitor.rss_bytes', return_value=100)):
+            monitor.workers = (1., 50)
+            self.assertEqual(monitor.snapshot()['active_cpu_ids'], [])
+            monitor.workers = (1.75, 70)
+            snapshot = monitor.snapshot()
+            self.assertEqual(snapshot['active_cpu_ids'], [1, 3])
+            self.assertEqual([snapshot['cpu_cores_pct'][i] for i in snapshot['active_cpu_ids']], [30., 80.])
+            self.assertEqual(snapshot['process_cpu_pct'], 100.)
+            self.assertEqual(snapshot['process_rss'], 170)
+
     def test_only_cpu_temperature(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -60,6 +81,7 @@ class SystemStatusTests(unittest.TestCase):
     def test_cached_cpu_deltas_and_resume(self):
         monitor = status.SystemStatus()
         with (patch.object(status, 'sys', SimpleNamespace(platform='linux')),
+              patch.object(status.activity, 'recent', return_value=[0, 4]),
               patch.object(status.time, 'monotonic', side_effect=[1, 1.5, 2, 10]),
               patch.object(status.time, 'process_time', side_effect=[1, 2.5, 4]),
               patch.object(status, 'linux_cpu', side_effect=[
@@ -70,7 +92,7 @@ class SystemStatusTests(unittest.TestCase):
             first = monitor.snapshot()
             self.assertIsNone(first['cpu_pct'])
             self.assertIs(monitor.snapshot(), first)
-            self.assertEqual(monitor.snapshot(), dict(cpu_pct=25, cpu_cores_pct=[75], cpu_temp_c=61.5, ram_total=1024,
+            self.assertEqual(monitor.snapshot(), dict(cpu_pct=25, cpu_cores_pct=[75], active_cpu_ids=[0], cpu_temp_c=61.5, ram_total=1024,
                                                       ram_used=768, process_cpu_pct=150, process_rss=128))
             self.assertIsNone(monitor.snapshot()['process_cpu_pct'])
 
@@ -88,6 +110,7 @@ class SystemStatusTests(unittest.TestCase):
                     self.assertIn('cpu_temp_c', data)
                     self.assertIn('ram_total', data)
                     self.assertIsInstance(data['cpu_cores_pct'], list)
+                    self.assertIsInstance(data['active_cpu_ids'], list)
                     self.assertNotIn('system', viewer.snapshot())
                 else:
                     with self.assertRaises(HTTPError) as error:

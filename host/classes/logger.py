@@ -11,6 +11,7 @@ from queue import Queue
 from threading import Event, Thread
 
 from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
+from .cpu_activity import mark_cpu
 from ..common.binlog import FIX_SLAVES, FIX_TIMING, SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
@@ -156,6 +157,7 @@ class Logger(SensorLog):
             data = self.writes.get()
             if data is None:
                 return
+            mark_cpu()
             try:
                 if self.write_error is None:
                     if isinstance(data, Event):

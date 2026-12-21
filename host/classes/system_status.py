@@ -5,6 +5,8 @@ import time
 from pathlib import Path
 from threading import Lock
 
+from .cpu_activity import activity
+
 
 def linux_cpu():
     """한 번 읽은 /proc/stat에서 전체와 논리 CPU별 누적·유휴 시간을 구한다 [tick]."""
@@ -94,17 +96,26 @@ if sys.platform == 'win32':
         if ct.windll.kernel32.GlobalMemoryStatusEx(ct.byref(status)):
             return status.total, status.available
 
+    class ProcessMemory(ct.Structure):
+        _fields_ = [('size', ct.c_uint32), ('faults', ct.c_uint32),
+                    ('peak', ct.c_size_t), ('working_set', ct.c_size_t),
+                    ('remaining', ct.c_size_t * 6)]
+
     def windows_rss():
         """현재 프로세스의 작업 집합 크기 [B]를 읽는다."""
-        class ProcessMemory(ct.Structure):
-            _fields_ = [('size', ct.c_uint32), ('faults', ct.c_uint32),
-                        ('peak', ct.c_size_t), ('working_set', ct.c_size_t),
-                        ('remaining', ct.c_size_t * 6)]
-
         memory = ProcessMemory()
         size = ct.sizeof(memory)
         if ct.windll.psapi.GetProcessMemoryInfo(ct.c_void_p(-1), ct.byref(memory), size):
             return memory.working_set
+
+
+def process_rss():
+    """현재 실행 중인 프로세스의 상주 메모리 [B]."""
+    if sys.platform == 'win32':
+        return windows_rss()
+    if sys.platform.startswith('linux'):
+        from .performance_monitor import rss_bytes
+        return rss_bytes()
 
 
 class SystemStatus:
@@ -115,9 +126,10 @@ class SystemStatus:
         self.previous = None
         self.latest = None
         self.previous_cores = []
+        self.workers = (0., 0)
 
     def snapshot(self):
-        """전체 CPU·RAM과 현재 프로세스 사용량을 반환한다. 결측값은 None이다."""
+        """전체 CPU·RAM과 실행 중인 호스트 프로세스의 합계를 반환한다. 결측값은 None이다."""
         with self.lock:
             now = time.monotonic()
             if self.previous and now - self.previous[0] < 1:
@@ -145,7 +157,10 @@ class SystemStatus:
                 rss, temperature = rss_bytes(), cpu_temperature()
 
             #[2]: 패널을 오래 닫았다가 열면 새 기준부터 다시 잰다.
-            process = time.process_time()
+            worker_cpu, worker_rss = self.workers
+            process = time.process_time() + worker_cpu
+            if rss is not None:
+                rss += worker_rss
             total_pct = process_pct = None
             cores_pct = [None] * len(cores)
             if self.previous:
@@ -164,7 +179,8 @@ class SystemStatus:
                             total_pct = round(100 * (total - idle) / total, 1)
             self.previous = now, cpu, process
             self.previous_cores = cores
-            self.latest = dict(cpu_pct=total_pct, cpu_cores_pct=cores_pct, cpu_temp_c=temperature,
+            ids = [i for i in activity.recent() if 0 <= i < len(cores)]
+            self.latest = dict(cpu_pct=total_pct, cpu_cores_pct=cores_pct, active_cpu_ids=ids, cpu_temp_c=temperature,
                                ram_total=ram[0] if ram else None,
                                ram_used=ram[0] - ram[1] if ram else None,
                                process_cpu_pct=process_pct, process_rss=rss)
