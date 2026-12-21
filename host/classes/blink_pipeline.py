@@ -108,7 +108,7 @@ class BlinkPipeline:
         self.work = deque()
         self.outbox = []
         self.pending = self.peak = 0
-        self.skip = BlinkSkip(enabled=session.config.auto_skip)
+        self.skip = BlinkSkip(enabled=session.config.dynamic_delay_control)
         self.closed = False
         self.error = None
         self.completed = self.unpaired = self.rejected = 0

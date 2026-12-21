@@ -11,23 +11,23 @@ from host import realtime
 
 
 class ExecutionConfigTests(unittest.TestCase):
-    def test_auto_skip_default_and_boolean_validation(self):
+    def test_dynamic_delay_control_default_and_boolean_validation(self):
         raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
-        self.assertIs(raw.pop("auto_skip"), True)
-        self.assertIs(parse_run_config(raw).auto_skip, True)
+        self.assertIs(raw.pop("dynamic_delay_control"), True)
+        self.assertIs(parse_run_config(raw).dynamic_delay_control, True)
         for value in (True, False):
             with self.subTest(value=value):
-                self.assertIs(parse_run_config(raw | {"auto_skip": value}).auto_skip, value)
+                self.assertIs(parse_run_config(raw | {"dynamic_delay_control": value}).dynamic_delay_control, value)
         for value in (None, 0, 1, 0.0, 1.0, "true", "false", [], {}):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "auto_skip"):
-                parse_run_config(raw | {"auto_skip": value})
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "dynamic_delay_control"):
+                parse_run_config(raw | {"dynamic_delay_control": value})
 
-    def test_auto_skip_startup_migration_preserves_custom_and_false(self):
+    def test_dynamic_delay_control_startup_migration_preserves_custom_and_false(self):
         for configured in (None, False, True):
             raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
-            raw.pop("auto_skip")
+            raw.pop("dynamic_delay_control")
             if configured is not None:
-                raw["auto_skip"] = configured
+                raw["dynamic_delay_control"] = configured
             raw["tag_k_m"] = 1.234
             raw["custom_setting"] = {"keep": [1, 2, 3]}
             expected = True if configured is None else configured
@@ -35,12 +35,32 @@ class ExecutionConfigTests(unittest.TestCase):
                 path = Path(directory) / "run.config"
                 path.write_text(json.dumps(raw), encoding="utf-8")
                 config = load_startup_config(path, update_missing=True)
-                self.assertIs(config.auto_skip, expected)
+                self.assertIs(config.dynamic_delay_control, expected)
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(saved, raw | {"auto_skip": expected})
-                self.assertIs(saved["auto_skip"], expected)
-                self.assertIs(load_startup_config(path, update_missing=True).auto_skip, expected)
+                self.assertEqual(saved, raw | {"dynamic_delay_control": expected})
+                self.assertIs(saved["dynamic_delay_control"], expected)
+                self.assertIs(load_startup_config(path, update_missing=True).dynamic_delay_control, expected)
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
+
+    def test_legacy_auto_skip_migration_and_new_key_precedence(self):
+        for current, expected in ((None, False), (True, True), (False, False)):
+            raw = copy.deepcopy(DEFAULT_RUN_CONFIG)
+            raw.pop("dynamic_delay_control")
+            raw["auto_skip"] = False
+            raw["custom_setting"] = {"keep": True}
+            if current is not None:
+                raw["dynamic_delay_control"] = current
+            with self.subTest(current=current), TemporaryDirectory() as directory:
+                self.assertIs(parse_run_config(raw).dynamic_delay_control, expected)
+                path = Path(directory) / "run.config"
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIs(load_startup_config(path, update_missing=True).dynamic_delay_control, expected)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                expected_raw = raw | {"dynamic_delay_control": expected}
+                expected_raw.pop("auto_skip")
+                self.assertEqual(saved, expected_raw)
+                self.assertNotIn("auto_skip", saved)
+                self.assertIs(saved["dynamic_delay_control"], expected)
 
     def test_led_matrix_default_and_validation(self):
         raw = copy.deepcopy(DEFAULT_RUN_CONFIG)

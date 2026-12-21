@@ -59,7 +59,7 @@ class BlinkSkipTests(unittest.TestCase):
 
 class BlinkSkipIntegrationTests(unittest.TestCase):
     def test_control_and_live_cadence(self):
-        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[], auto_skip=False))
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[], dynamic_delay_control=False))
         with closing(WebViewer(config, port=0, controls=SimpleNamespace(access_code='test'))) as viewer:
             pipeline = BlinkPipeline(SimpleNamespace(config=config, viewer=viewer, sensors=SimpleNamespace(),
                                                      tracker=SimpleNamespace(by_mac={})))
@@ -71,7 +71,7 @@ class BlinkSkipIntegrationTests(unittest.TestCase):
                               headers={'Origin': url, 'Content-Type': 'application/json'})
             with urlopen(command, timeout=3) as response:
                 self.assertTrue(json.load(response)['blink_skip']['enabled'])
-            self.assertFalse(config.auto_skip)  # 웹 변경은 이번 실행에만 적용한다.
+            self.assertFalse(config.dynamic_delay_control)  # 웹 변경은 이번 실행에만 적용한다.
             pipeline.skip.decide(3, 10, 0)
             for i in range(4):
                 pipeline.skip.decide(3, 11, 500_000_000+i)

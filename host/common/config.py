@@ -16,7 +16,7 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "multi_processing": True,
-    "auto_skip": True,
+    "dynamic_delay_control": True,
     "led_matrix": False,
     "save_logs": True,
     "print_log_console": True,
@@ -78,7 +78,7 @@ class RunConfig:
     multi_processing: bool = True
     led_matrix: bool = False
     print_log_console: bool = True
-    auto_skip: bool = True
+    dynamic_delay_control: bool = True
 
 
 def finite_number(value):
@@ -124,6 +124,8 @@ def load_startup_config(path: Path, *, update_missing: bool = False) -> RunConfi
         return config
     updated = DEFAULT_RUN_CONFIG | raw
     updated.pop("execution", None)
+    updated.pop("auto_skip", None)
+    updated["dynamic_delay_control"] = config.dynamic_delay_control
     updated["multi_processing"] = config.multi_processing
     updated["host_performance_monitor"] = config.host_performance_monitor
     updated["uwb_performance_monitor"] = config.uwb_performance_monitor
@@ -169,9 +171,11 @@ def parse_run_config(config: dict) -> RunConfig:
         if execution not in ("threads", "processes"):
             raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
         multi_processing = execution == "processes"
-    auto_skip = config.get("auto_skip", DEFAULT_RUN_CONFIG["auto_skip"])
-    if type(auto_skip) is not bool:
-        raise ValueError("auto_skip에는 true 또는 false를 지정하세요.")
+    dynamic_delay_control = config.get(
+        "dynamic_delay_control", config.get("auto_skip", DEFAULT_RUN_CONFIG["dynamic_delay_control"])
+    )
+    if type(dynamic_delay_control) is not bool:
+        raise ValueError("dynamic_delay_control에는 true 또는 false를 지정하세요.")
     led_matrix = config.get("led_matrix", False)
     if type(led_matrix) is not bool:
         raise ValueError("led_matrix에는 true 또는 false를 지정하세요.")
@@ -255,4 +259,4 @@ def parse_run_config(config: dict) -> RunConfig:
                      print_log_console=print_log_console, save_performance_logs=save_performance_logs,
                      filters=filters, neural_networks=list(networks),
                      imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix,
-                     auto_skip=auto_skip)
+                     dynamic_delay_control=dynamic_delay_control)

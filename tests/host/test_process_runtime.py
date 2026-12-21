@@ -20,7 +20,7 @@ class ComputeProcessTests(unittest.TestCase):
         self.addCleanup(ring.unlink)
         self.addCleanup(ring.close)
         cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), neural_networks=[], filters=['kalman.py'],
-                      save_logs=False, uwb_performance_monitor=True, auto_skip=False)
+                      save_logs=False, uwb_performance_monitor=True, dynamic_delay_control=False)
         args = build_parser().parse_args(['--execution', 'processes'])
         reader, sender = ctx.Pipe(False)
         commands, settings = ctx.Pipe()
