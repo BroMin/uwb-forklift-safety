@@ -1279,7 +1279,7 @@ function drawMap(visible){
     const stale=series.ageMs>=staleMs;
     const text=tagName(series.mac)+(stale?' · '+(series.ageMs/1000).toFixed(1)+'초 전':'');
     if(showIds.checked && !labels.some(p=>p.text===text && Math.hypot(x-p.x,y-p.y)<3))
-      labels.push({x,y,text,color:series.color});
+      labels.push({x,y,text,color:series.color,mac:series.mac,index:series.index});
     mc.setLineDash(stale?[4,3]:[]);
     mc.strokeStyle=series.color;mc.lineWidth=2;
     if(series.comparison)mc.strokeRect(x-7,y-7,14,14);

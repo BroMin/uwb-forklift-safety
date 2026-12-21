@@ -183,7 +183,8 @@ function mapProjector(view,center,half,rotation=null){
   };
 }
 
-// 화면 경계 안에서 가까운 태그 ID가 서로 겹치지 않는 자리를 먼저 찾는다.
+// 경과 시간 문구나 상세 태그가 바뀌어도 MAC·좌표 종류별로 직전 자리를 우선한다.
+let tagLabelSlots=new Map();
 function drawTagLabels(ctx,labels){
   const {width,height}=ctx.canvas;
   if(width<36 || height<26)return;
@@ -191,18 +192,40 @@ function drawTagLabels(ctx,labels){
   ctx.font='600 12px system-ui';
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  const used=[];
-  for(const {x,y,text,color} of labels){
+  const used=[],next=new Map();
+  labels.sort((a,b)=>a.mac-b.mac || a.index-b.index);
+  for(const {x,y,text,color,mac,index} of labels){
+    const key=mac+'-'+index,previous=tagLabelSlots.get(key);
     const w=Math.min(width-6,Math.ceil(ctx.measureText(text).width)+16);
-    let left,top;
-    place:for(const dy of [-29,10,-51,32,-73,54]){
-      for(const dx of [10,-w-10]){
-        left=Math.max(3,Math.min(width-w-3,x+dx));
-        top=Math.max(3,Math.min(height-22,y+dy));
-        if(!used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x) &&
-           !labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))break place;
+    let slot;
+    function place(side,dy){
+      // 점의 작은 흔들림은 라벨까지 전달하지 않는다.
+      const same=previous?.side===side && previous.dy===dy;
+      const px=same && Math.abs(x-previous.px)<=4?previous.px:Math.round(x);
+      const py=same && Math.abs(y-previous.py)<=4?previous.py:Math.round(y);
+      const left=Math.max(3,Math.min(width-w-3,px+(side>0?14:-w-14)));
+      const top=Math.max(3,Math.min(height-22,py+dy));
+      if(used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x))return false;
+      if(labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))return false;
+      slot={side,dy,px,py,left,top};
+      return true;
+    }
+    if(previous && Math.abs(previous.dy)<=95)place(previous.side,previous.dy);
+    if(!slot){
+      const side=previous?.side??(x+w+17<=width?1:-1);
+      for(const dy of [-29,10,-51,32,-73,54,-95,76]){
+        if(place(side,dy) || place(-side,dy))break;
       }
     }
+    // 여러 점이 한쪽 모서리에 모이면 빈 행을 찾아 기존 라벨을 가리지 않는다.
+    if(!slot){
+      for(let dy=98;dy<height+22;dy+=22){
+        if(place(1,dy) || place(-1,dy) || place(1,-dy) || place(-1,-dy))break;
+      }
+    }
+    if(!slot)continue;
+    next.set(key,slot);
+    const {left,top}=slot;
     used.push({x:left,y:top,right:left+w+2,bottom:top+21});
     ctx.fillStyle=chartTheme.page;
     ctx.fillRect(left,top,w,19);
@@ -211,6 +234,7 @@ function drawTagLabels(ctx,labels){
     ctx.fillStyle=chartTheme.text;
     ctx.fillText(text,left+8,top+9.5,w-13);
   }
+  tagLabelSlots=next;
   ctx.restore();
 }
 
