@@ -16,6 +16,7 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "multi_processing": True,
+    "nn_process": True,
     "dynamic_delay_control": True,
     "led_matrix": False,
     "save_logs": True,
@@ -76,6 +77,7 @@ class RunConfig:
     imu_filters: list[str] = field(default_factory=lambda: DEFAULT_RUN_CONFIG["imu_filters"].copy())
     neural_networks: list[str] = field(default_factory=list)
     multi_processing: bool = True
+    nn_process: bool = True
     led_matrix: bool = False
     print_log_console: bool = True
     dynamic_delay_control: bool = True
@@ -171,6 +173,9 @@ def parse_run_config(config: dict) -> RunConfig:
         if execution not in ("threads", "processes"):
             raise ValueError("execution에는 threads 또는 processes를 지정하세요.")
         multi_processing = execution == "processes"
+    nn_process = config.get("nn_process", DEFAULT_RUN_CONFIG["nn_process"])
+    if type(nn_process) is not bool:
+        raise ValueError("nn_process에는 true 또는 false를 지정하세요.")
     dynamic_delay_control = config.get(
         "dynamic_delay_control", config.get("auto_skip", DEFAULT_RUN_CONFIG["dynamic_delay_control"])
     )
@@ -258,5 +263,5 @@ def parse_run_config(config: dict) -> RunConfig:
                      stages, host_performance_monitor, uwb_performance_monitor, period, rate, delays.copy(),
                      print_log_console=print_log_console, save_performance_logs=save_performance_logs,
                      filters=filters, neural_networks=list(networks),
-                     imu_filters=list(imu_filters), multi_processing=multi_processing, led_matrix=led_matrix,
+                     imu_filters=list(imu_filters), multi_processing=multi_processing, nn_process=nn_process, led_matrix=led_matrix,
                      dynamic_delay_control=dynamic_delay_control)

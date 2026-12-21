@@ -326,7 +326,7 @@ class ProcessRuntime:
         self.communication = None
         self.usb = {}
         self.calculated = {}
-        self.nn = {} if session.config.neural_networks else None
+        self.nn = {} if session.config.neural_networks and session.config.nn_process else None
         self.last_reason = ''
         self.commands, self.device = self.ctx.Pipe()
         self.compute, self.settings = self.ctx.Pipe()

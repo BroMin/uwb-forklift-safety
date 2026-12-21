@@ -416,7 +416,9 @@ class RealtimeSession:
         print(f'원격 웹 장치 제어 코드 {self.controls.access_code}')
         execution = '멀티스레드'
         if self.process_mode:
-            execution = '4프로세스 · NN 분리' if self.config.neural_networks else '3프로세스'
+            execution = '3프로세스'
+            if self.config.neural_networks:
+                execution = '4프로세스 · NN 분리' if self.config.nn_process else '3프로세스 · 계산 프로세스에서 NN 실행'
         print(f'수신 설정 {self.group} · J20 · {execution}')
         for role in filter(is_tag_role, registered):
             serial = registered[role] or '미등록'
