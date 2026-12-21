@@ -361,13 +361,15 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
 }
 
 //[4]: 표시할 열과 너비 비율을 별도로 저장한다.
-function setupColumns(wrap){
+function setupColumns(wrap, playback=false){
   const key='uwb.viewer.columns.v1', hiddenKey='uwb.viewer.hiddenColumns.v1';
   const toggles=[...document.querySelectorAll('#column-toggles input')];
   const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
   const bars=[...wrap.querySelectorAll('.splitter')];
   const openAll=document.getElementById('open-columns');
-  const defaults=[.29,.14,.13,.13,.15,.16];
+  const defaults=[.2552,.1232,.1144,.1144,.132,.12,.1408];
+  const matrixIndex=columns.findIndex(column=>column.id==='matrix');
+  if(playback)document.getElementById('matrix-toggle').hidden=true;
   let ratios=defaults.slice(), visible=[];
   try{
     let saved=JSON.parse(localStorage.getItem(key));
@@ -375,6 +377,8 @@ function setupColumns(wrap){
       const [map,imu,cir,sidebar]=saved.map(n=>n*.71);
       saved=[map,.14,imu,cir,.15,sidebar];
     }
+    if(Array.isArray(saved) && saved.length===6 && saved.every(n=>Number.isFinite(n) && n>0 && n<1) && Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)
+      saved=[...saved.slice(0,5).map(n=>n*.88),.12,saved[5]*.88];
     if(Array.isArray(saved) && saved.length===columns.length &&
        saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
        Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
@@ -387,9 +391,9 @@ function setupColumns(wrap){
     wrap.style.setProperty('--tracks',visible.map(i=>ratios[i]*100+'fr').join(' 14px ')||'1fr');
   }
   function layout(){
-    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked);
+    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked && !(playback && i===matrixIndex));
     const opened=columns.filter((column,i)=>column.hidden && toggles[i].checked);
-    columns.forEach((column,i)=>{column.hidden=!toggles[i].checked;});
+    columns.forEach((column,i)=>{column.hidden=!visible.includes(i);});
     bars.forEach((bar,i)=>{
       const j=visible.indexOf(i);
       bar.hidden=j<0 || j===visible.length-1;
@@ -398,7 +402,7 @@ function setupColumns(wrap){
         bar.setAttribute('aria-label',names.join(' / ')+' 열 너비');
       }
     });
-    openAll.disabled=visible.length===columns.length;
+    openAll.disabled=visible.length===columns.length-(playback?1:0);
     wrap.classList.toggle('empty',!visible.length);
     const charts=visible.filter(i=>columns[i].tagName==='SECTION');
     wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,1.6fr)':'minmax(180px,1fr)').join(' ')||'1fr');
@@ -407,7 +411,7 @@ function setupColumns(wrap){
   }
   function change(){
     layout();
-    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter(c=>c.hidden).map(c=>c.id)));}catch{}
+    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter((c,i)=>!toggles[i].checked).map(c=>c.id)));}catch{}
   }
   layout();
   for(const input of toggles)input.onchange=change;

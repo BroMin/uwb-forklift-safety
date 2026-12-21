@@ -48,7 +48,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #wrap.empty::before{
   content:"위에서 표시할 열을 선택하세요.";place-self:center;color:var(--muted)}
 #position{display:flex;flex-direction:column;min-width:0;min-height:0}
-#filters,#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
+#matrix,#filters,#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
 .splitter{display:none}
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
@@ -58,6 +58,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
   #wrap #timing{min-width:190px}
   #wrap #imu,#wrap #cir{min-width:175px}
   #wrap #filters{min-width:215px}
+  #wrap #matrix{min-width:230px;overflow-y:auto}
   /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
   #filters,#sidebar{min-width:220px;overflow-y:auto;scrollbar-gutter:stable;
     background:var(--page);contain:layout paint;will-change:scroll-position}
@@ -71,7 +72,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 @media(min-width:920px) and (max-width:1199px){
   #wrap{grid-template-columns:var(--charts,2fr 1fr 1fr)}
   #wrap>section{height:max(580px,100dvh - 70px)}
-  #filters,#sidebar{grid-column:1/-1}
+  #matrix,#filters,#sidebar{grid-column:1/-1}
 }
 @media(max-width:919px){
   #position{height:clamp(630px,95dvh,920px)}
@@ -80,8 +81,11 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 }
 @media(min-width:620px) and (max-width:919px){
   #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
-  #position,#timing,#filters,#sidebar{grid-column:1/-1}
+  #position,#timing,#matrix,#filters,#sidebar{grid-column:1/-1}
 }
+#matrix canvas{width:100%;max-width:640px;background:#080a09;border-radius:4px;image-rendering:pixelated}
+#matrix .matrix-meta{color:var(--secondary);font-size:12px;line-height:1.6}
+#matrix .matrix-labels{display:flex;justify-content:space-around;color:var(--secondary);font-size:12px}
 canvas{display:block;max-width:100%;height:auto;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px}
 canvas[tabindex]{touch-action:none;cursor:grab}
 canvas[tabindex]:focus{outline:2px solid var(--accent);outline-offset:-2px}
@@ -368,6 +372,7 @@ b{font-weight:500;color:var(--strong)}
     <label><input type=checkbox checked aria-controls=imu>IMU</label>
     <label><input type=checkbox checked aria-controls=cir>CIR</label>
     <label><input type=checkbox checked id=toggle-filters aria-controls=filters>필터 설정 <span id=filter-state></span></label>
+    <label id=matrix-toggle><input type=checkbox checked aria-controls=matrix>LED 매트릭스</label>
     <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
     <button type=button id=open-columns disabled>모두 열기</button>
   </div>
@@ -560,7 +565,22 @@ b{font-weight:500;color:var(--strong)}
     </form>
   </aside>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=filters
-       aria-label="필터와 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+       aria-label="필터와 LED 매트릭스 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <aside id=matrix aria-labelledby=matrix-title>
+    <h2 id=matrix-title>LED 매트릭스</h2>
+    <div class=matrix-meta>전방 · 위</div>
+    <div class=matrix-labels><span>좌</span><span>중앙</span><span>우</span></div>
+    <canvas id=matrix-display width=320 height=160 aria-label="64 × 32 LED 매트릭스"></canvas>
+    <div class=matrix-meta>후방 · 아래</div>
+    <p class=matrix-meta id=matrix-status role=status>판정 대기 · 패널 미사용</p>
+    <details id=matrix-example>
+      <summary>고정 점등 예시 · 웹 전용</summary>
+      <p class=matrix-meta>6구역 테스트 패턴입니다. 실제 패널에는 전송되지 않습니다.</p>
+      <canvas id=matrix-pattern width=320 height=160 aria-label="고정 색상 예시"></canvas>
+    </details>
+  </aside>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=matrix
+       aria-label="LED 매트릭스와 장치 및 성능 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
   <aside id=sidebar aria-label="장치 및 성능">
     <details id=device-controls hidden>
       <summary>장치 설정 · J20</summary>
@@ -626,7 +646,41 @@ b{font-weight:500;color:var(--strong)}
 /* VIEWER_CONTROLS */
 /* VIEWER_METRICS */
 const positionColumn=document.getElementById('position'), sidebar=document.getElementById('sidebar');
-setupColumns(document.getElementById('wrap'));
+setupColumns(document.getElementById('wrap'), PLAYBACK_DURATION_JSON!==null);
+const MATRIX=MATRIX_JSON;
+const matrixCanvas=document.getElementById('matrix-display');
+let matrixKey='';
+function updateMatrix(value){
+  if(!value)return;
+  const key=JSON.stringify(value);
+  if(key===matrixKey)return;
+  matrixKey=key;
+  document.getElementById('matrix-status').textContent=[value.status,value.device,value.error].filter(Boolean).join(' · ');
+  drawMatrix(matrixCanvas,value.sectors);
+}
+function drawMatrix(canvas,sectors){
+  const ctx=canvas.getContext('2d');
+  ctx.fillStyle='#080a09';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  const palette={};
+  for(const [key,rgb] of Object.entries(MATRIX.colors)){
+    palette[key]=rgb.some(n=>n)?'rgb('+rgb.map(n=>Math.round(255*n/Math.max(...rgb))).join(',')+')':'#171b19';
+  }
+  for(let y=0;y<MATRIX.height;y++)for(let x=0;x<MATRIX.width;x++){
+    const col=x<MATRIX.x[1]?0:x<MATRIX.x[2]?1:2;
+    const row=y<MATRIX.y[1]?0:1;
+    const gap=x===MATRIX.x[1] || x===MATRIX.x[2] || y===MATRIX.y[1];
+    ctx.fillStyle=gap?palette.off:palette[sectors[row*3+col]]??palette.unknown;
+    ctx.fillRect(x*5,y*5,4,4);
+  }
+}
+if(PLAYBACK_DURATION_JSON===null){
+  updateMatrix({sectors:[],status:'판정 대기',device:'패널 미사용'});
+  const example=document.getElementById('matrix-example');
+  example.ontoggle=()=>{
+    if(example.open)drawMatrix(document.getElementById('matrix-pattern'),MATRIX.example);
+  };
+}
 const A=ANCHORS_JSON, MASTER=MASTER_JSON, TRUE=TRUE_JSON;
 const trueRange=TRUE ? Math.hypot(TRUE[0]-A[MASTER][0],TRUE[1]-A[MASTER][1]) : null;
 const map=document.getElementById('map'), mc=map.getContext('2d');
@@ -2553,7 +2607,7 @@ async function tick(){
     if(request!==active)return;
 
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
-    if(!replay)showBlinkBuffer(j.blink_buffer,j.blink_timing);
+    if(!replay){showBlinkBuffer(j.blink_buffer,j.blink_timing);updateMatrix(j.led_matrix);}
     if(replay)nextReplayFrame=j.next_frame??Infinity;
     if(replay?fetchFrame:j.graph_revision!==undefined){
       if(!replay)graphRevision=j.graph_revision;
