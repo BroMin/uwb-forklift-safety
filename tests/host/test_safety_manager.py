@@ -66,7 +66,9 @@ class SafetyTests(unittest.TestCase):
         with closing(WebViewer(CONFIG, port=0, output_only=True)) as viewer, patch('display.controller.open_display') as factory:
             driver = factory.return_value
             self.addCleanup(viewer.matrix.close)
-            viewer.matrix.start('PI5')
+            driver.model = 'PI5'
+            viewer.matrix.start()
+            factory.assert_called_once_with()
             viewer.start()
             output = SimpleNamespace(session=SimpleNamespace(viewer=viewer))
             for _ in range(2):
@@ -77,17 +79,23 @@ class SafetyTests(unittest.TestCase):
                 state = json.load(response)['led_matrix']
             self.assertEqual(state['sectors'], list(FIXED_PATTERN))
             self.assertEqual(state['error'], '')
+            self.assertEqual(state['device'], 'PI5 출력 활성')
             viewer.matrix.close()
             driver.close.assert_called_once()
 
     def test_unsupported_and_disconnected_panel_leave_preview_available(self):
         with redirect_stderr(StringIO()):
             panel = MatrixOutput()
-            panel.start('PI4')
-            self.assertIn('Pi 4', panel.state['error'])
+            with patch('display.detect_pi_model', side_effect=RuntimeError('미지원 호스트')):
+                panel.start()
+            self.assertEqual(panel.state['error'], '미지원 호스트')
+            self.assertIsNone(panel.driver)
+            with patch('display.detect_pi_model', return_value='PI4'), patch.dict('sys.modules', {'rgbmatrix': None}):
+                panel.start()
+            self.assertIn('rgbmatrix', panel.state['error'])
             with patch('display.controller.open_display') as factory:
                 panel = MatrixOutput()
-                panel.start('PI5')
+                panel.start()
                 factory.return_value.update.side_effect = OSError('link lost')
                 panel.update(FIXED_PATTERN)
                 self.assertEqual(panel.state['error'], 'link lost')

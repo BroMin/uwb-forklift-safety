@@ -1,21 +1,18 @@
-# LED Matrix Display — Raspberry Pi 5
+# LED Matrix Display — Raspberry Pi 4 / 5
 
 UWB 지게차–작업자 상대 측위 시스템의 방향별 위험 상태를 표시하기 위한 RGB LED Matrix 모듈입니다.
 
-실시간 측위와 두 점등 테스트는 같은 Pi 5 드라이버를 사용합니다. **위험도 판정은 아직 구현되지 않았습니다.** 실시간 실행 중에는 여섯 구역이 모두 미판정으로 소등됩니다. 소등을 안전 신호로 해석할 수 없습니다.
+실시간 측위와 두 점등 테스트는 실행 중인 보드에 맞는 드라이버를 자동으로 선택합니다. **위험도 판정은 아직 구현되지 않았습니다.** 실시간 실행 중에는 여섯 구역이 모두 미판정으로 소등됩니다. 소등을 안전 신호로 해석할 수 없습니다.
 
 ## 실시간 실행
 
-`run.config`의 `led_matrix`는 기본값이 `false`입니다. 웹 뷰어는 물리 패널 없이도 사용할 수 있습니다. Pi 5에서 아래의 LED 의존성을 설치하고 패널 출력을 사용하려면 기존 설정에서 다음 두 항목을 지정한 뒤 `realtime.py`를 다시 실행합니다.
+물리 패널을 사용하려면 해당 보드의 라이브러리를 설치한 뒤 `run.config`에서 `"led_matrix": true`로 설정하고 `realtime.py`를 다시 실행합니다. 기본값은 `false`이며, 이때는 GPIO에 접근하지 않고 웹 미리보기만 사용합니다.
 
-```json
-{
-    "device_group": "PI5",
-    "led_matrix": true
-}
-```
+`device_group`은 UWB 장치 등록 그룹입니다. LED 드라이버는 이 설정과 별개로 Linux 장치 트리의 `/proc/device-tree/model` 또는 `/sys/firmware/devicetree/base/model`을 읽어서 선택합니다. Pi 4와 Pi 5 중 실제 호스트 한 대만 사용합니다.
 
-Pi 4와 Pi 5 중 실행 중인 호스트 한 대만 사용합니다. Pi 4 드라이버는 구현 전입니다. 패널 초기화 또는 출력에 실패하면 오류를 알리고 측위와 웹 뷰어는 계속 실행합니다. 패널 종료 시에는 소등을 시도합니다.
+- Raspberry Pi 4는 `display/pi4.py`에서 `rgbmatrix`를 사용합니다.
+- Raspberry Pi 5는 `display/pi5.py`에서 PioMatter를 사용합니다.
+- 모델을 확인할 수 없거나 초기화 중 예외가 발생하면 출력 오류를 표시하고 측위와 미리보기를 계속합니다. 다른 보드의 드라이버로 재시도하지 않습니다. 종료 시에는 패널 소등을 시도합니다.
 
 - `host/classes/safety_manager.py`에서 동일 Blink의 위치, 앵커별 추론, 태그·보드 속력과 시각을 받습니다. 필터에서 제외된 위치는 미확인으로 전달합니다.
 - 계산 프로세스가 구역 상태를 만들고 웹·로깅 프로세스가 `display/controller.py`를 통해 패널 출력을 담당합니다. 멀티스레드 모드에서도 같은 구역 순서와 드라이버를 사용합니다.
@@ -29,7 +26,7 @@ Pi 4와 Pi 5 중 실행 중인 호스트 한 대만 사용합니다. Pi 4 드라
 
 | 항목 | 사양 |
 |---|---|
-| 호스트 | Raspberry Pi 5 |
+| 호스트 | Raspberry Pi 4 또는 5 |
 | LED 컨트롤러 | Adafruit RGB Matrix Bonnet |
 | LED 패널 | P2.5 RGB LED Matrix |
 | 해상도 | 64 × 32 (2,048 pixels) |
@@ -38,9 +35,9 @@ Pi 4와 Pi 5 중 실행 중인 호스트 한 대만 사용합니다. Pi 4 드라
 | 주소선 | A, B, C, D (4개) |
 | 패널 전원 | DC 5V / 2.5A 이상 |
 | 현재 테스트 전원 | DC 5V / 3A |
-| 제어 라이브러리 | Adafruit Piomatter (RP1 PIO) |
+| 제어 라이브러리 | Pi 4는 rgbmatrix, Pi 5는 Adafruit PioMatter |
 
-연결 구성:
+Pi 5에서 확인한 연결 구성
 
 - Raspberry Pi 5의 40핀 GPIO에 RGB Matrix Bonnet 장착
 - Bonnet의 HUB75 출력과 LED 패널의 HUB75 INPUT 연결
@@ -51,13 +48,23 @@ Pi 4와 Pi 5 중 실행 중인 호스트 한 대만 사용합니다. Pi 4 드라
 
 ## 2. 소프트웨어 환경
 
-- OS: Raspberry Pi OS (Raspberry Pi 5)
-- Language: Python 3
-- LED Library: `adafruit_blinka_raspberry_pi5_piomatter`
-- Dependencies: `numpy`, `adafruit-blinka`, `Adafruit-Blinka-Raspberry-Pi5-Piomatter`
-- Virtual Environment: 저장소의 `.venv`
+프로젝트 폴더에서 `./setup.sh`로 가상환경을 준비합니다. 사용 중인 보드의 라이브러리만 설치하면 됩니다.
 
-### 가상환경과 LED 의존성 설치
+### Pi 4
+
+[Adafruit Bonnet 가이드](https://learn.adafruit.com/adafruit-rgb-matrix-bonnet-for-raspberry-pi?view=all)와 [rgbmatrix Python 설치 안내](https://github.com/hzeller/rpi-rgb-led-matrix/tree/master/bindings/python)를 참고하세요. 이미 내려받은 라이브러리가 있다면 해당 소스 경로를 사용하세요.
+
+```bash
+cd ~/uwb-forklift-safety
+source .venv/bin/activate
+sudo apt-get install git build-essential python3-dev cython3
+git clone https://github.com/hzeller/rpi-rgb-led-matrix.git ~/rpi-rgb-led-matrix
+python -m pip install ~/rpi-rgb-led-matrix
+```
+
+일반 사용자로 실행할 때는 `/dev/gpiomem` 접근 권한을 확인하세요. 기본 Bonnet 배선(`adafruit-hat`)과 `gpio_slowdown=2`를 시작값으로 사용합니다. Pi 4 실기에서 고정 점등과 깜빡임을 확인한 후 사용하세요.
+
+### Pi 5
 
 ```bash
 cd ~/uwb-forklift-safety
@@ -76,7 +83,7 @@ deactivate
 
 ## 3. LED Matrix 구동 설정
 
-현재 정상적인 6구역 표시가 확인된 설정입니다.
+Pi 5에서 6구역 표시를 확인한 설정입니다.
 
 ```python
 WIDTH = 64
@@ -196,4 +203,4 @@ python tests/run_tests.py 6
 
 여러 태그가 같은 구역에 존재할 때의 판정 통합 정책도 별도로 구현하고 검증해야 합니다.
 
-현재 테스트 코드는 Raspberry Pi 5의 PioMatter 환경을 기준으로 작성되었습니다.
+Pi 4는 모의 드라이버로 출력 순서와 구역별 픽셀을 검증했습니다. 물리 패널의 색상과 밝기, 갱신 안정성은 실기 확인이 필요합니다.

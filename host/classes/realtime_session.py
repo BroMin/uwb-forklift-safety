@@ -749,7 +749,7 @@ class RealtimeSession:
                 resources.callback(self.pipeline.close)
             if self.config.led_matrix:
                 resources.callback(self.viewer.matrix.close)
-                self.viewer.matrix.start(self.group)
+                self.viewer.matrix.start()
             try:
                 self.viewer.start()
             except OSError as error:

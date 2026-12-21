@@ -19,3 +19,15 @@ def validate_sectors(sectors):
         raise ValueError("전방과 후방 6구역의 색상을 튜플로 지정하세요.")
     if any(not isinstance(value, str) or value not in COLORS for value in sectors):
         raise ValueError("지원하지 않는 구역 색상입니다.")
+
+
+def sector_rectangles(sectors):
+    """6구역의 (시작 x, 시작 y, 끝 x, 끝 y, RGB)를 반환한다. 끝 좌표와 검은 경계선은 제외한다."""
+    validate_sectors(sectors)
+    rectangles = []
+    for index, color in enumerate(sectors):
+        row, col = divmod(index, 3)
+        x0 = X_EDGE[col] + int(col > 0)
+        y0 = Y_EDGE[row] + int(row > 0)
+        rectangles.append((x0, y0, X_EDGE[col + 1], Y_EDGE[row + 1], COLORS[color]))
+    return rectangles

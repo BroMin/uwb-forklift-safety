@@ -1,8 +1,10 @@
 """Pi 5 전용 Piomatter 드라이버. 실제 점등을 요청한 경우에만 라이브러리를 불러온다."""
-from .base import WIDTH, HEIGHT, X_EDGE, Y_EDGE, COLORS, validate_sectors
+from .base import WIDTH, HEIGHT, COLORS, sector_rectangles
 
 
 class Pi5Display:
+    model = "PI5"
+
     def __init__(self):
         import numpy as np
         import adafruit_blinka_raspberry_pi5_piomatter as piomatter
@@ -20,14 +22,10 @@ class Pi5Display:
 
     def update(self, sectors):
         """전방 좌·중·우, 후방 좌·중·우의 6개 색상 키를 패널 한 프레임에 반영한다."""
-        validate_sectors(sectors)
-        for index, color in enumerate(sectors):
-            row, col = divmod(index, 3)
-            self.framebuffer[Y_EDGE[row]:Y_EDGE[row + 1],
-                             X_EDGE[col]:X_EDGE[col + 1]] = COLORS[color]
-        self.framebuffer[Y_EDGE[1], :, :] = COLORS["off"]
-        for edge in X_EDGE[1:-1]:
-            self.framebuffer[:, edge, :] = COLORS["off"]
+        rectangles = sector_rectangles(sectors)
+        self.framebuffer[:] = COLORS["off"]
+        for x0, y0, x1, y1, rgb in rectangles:
+            self.framebuffer[y0:y1, x0:x1] = rgb
         self.matrix.show()
 
     def close(self):

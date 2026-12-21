@@ -1,4 +1,4 @@
-"""Pi 5 LED 매트릭스의 여섯 구역을 고정 색상으로 점등한다."""
+"""Pi 4·5 LED 매트릭스의 여섯 구역을 고정 색상으로 점등한다."""
 
 import argparse
 import time
@@ -22,7 +22,7 @@ def main():
     args = parser.parse_args()
     if args.seconds is not None and args.seconds <= 0:
         parser.error("--seconds는 양의 정수여야 합니다.")
-    driver = open_display("PI5")
+    driver = open_display()
     try:
         draw_zones(driver)
         print("Fixed 6-zone display running")

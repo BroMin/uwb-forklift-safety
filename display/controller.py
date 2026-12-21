@@ -17,12 +17,12 @@ class MatrixOutput:
         self.driver = None
         self.state = dict(sectors=UNKNOWN, device='패널 미사용', status='판정 대기', error='')
 
-    def start(self, group: str):
+    def start(self):
         """출력 요청 시에만 장치를 열고 이전 실행에서 남은 픽셀을 지운다."""
         try:
-            self.driver = open_display(group)
+            self.driver = open_display()
             self.driver.update(UNKNOWN)
-            self.state = dict(self.state, device=f'{group} 출력 활성')
+            self.state = dict(self.state, device=f'{self.driver.model} 출력 활성')
         except Exception as error:
             self._failed(error)
 

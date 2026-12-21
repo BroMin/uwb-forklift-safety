@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from display import open_display
+from display import detect_pi_model, open_display
 from display.base import COLORS
 
 
@@ -25,7 +25,9 @@ class MatrixDriverTests(unittest.TestCase):
             Pinout=SimpleNamespace(AdafruitMatrixBonnet=2),
         )
         with patch.dict(sys.modules, {'adafruit_blinka_raspberry_pi5_piomatter': backend}):
-            driver = open_display('PI5')
+            with patch.object(Path, 'read_bytes', return_value=b'Raspberry Pi 5 Model B Rev 1.0\0'):
+                driver = open_display()
+        self.assertEqual(driver.model, 'PI5')
         geometry.assert_called_once_with(width=64, height=32, n_addr_lines=4,
                                         n_planes=6, n_temporal_planes=0, rotation=0)
         self.assertIs(backend.PioMatter.call_args.kwargs['framebuffer'], driver.framebuffer)
@@ -48,11 +50,21 @@ class MatrixDriverTests(unittest.TestCase):
         self.assertFalse(driver.framebuffer.any())
         self.assertEqual(matrix.show.call_count, 2)
 
-    def test_groups(self):
-        with self.assertRaises(NotImplementedError):
-            open_display('PI4')
-        with self.assertRaises(ValueError):
-            open_display('other')
+    def test_pi4_secondary_device_tree(self):
+        with patch.object(Path, 'read_bytes', side_effect=[
+            FileNotFoundError(), b'Raspberry Pi 4 Model B Rev 1.5\0'
+        ]) as read, patch('display.pi4.Pi4Display') as pi4, patch('display.pi5.Pi5Display') as pi5:
+            self.assertIs(open_display(), pi4.return_value)
+            self.assertEqual(read.call_count, 2)
+            pi5.assert_not_called()
+
+    def test_unknown_host_does_not_guess_a_driver(self):
+        for name in (b'Raspberry Pi 400 Rev 1.0', b'Raspberry Pi 500', b'Raspberry Pi 3 Model B', b'PC', b''):
+            with self.subTest(name=name), patch.object(Path, 'read_bytes', return_value=name):
+                with self.assertRaises(RuntimeError):
+                    detect_pi_model()
+        with patch.object(Path, 'read_bytes', side_effect=PermissionError()), self.assertRaises(RuntimeError):
+            open_display()
 
     def test_scripts(self):
         for name in ['01_six_zone', '02_random_zone']:
@@ -63,7 +75,7 @@ class MatrixDriverTests(unittest.TestCase):
                 spec.loader.exec_module(module)
                 driver = Mock()
                 output = io.StringIO()
-                with patch.object(module, 'open_display', return_value=driver), \
+                with patch.object(module, 'open_display', return_value=driver) as factory, \
                      patch.object(sys, 'argv', [str(path), '--seconds', '1']), \
                      patch.object(module.time, 'sleep'), contextlib.redirect_stdout(output):
                     if name.startswith('02'):
@@ -71,6 +83,7 @@ class MatrixDriverTests(unittest.TestCase):
                             module.main()
                     else:
                         module.main()
+                factory.assert_called_once_with()
                 driver.update.assert_called_once()
                 self.assertEqual(len(driver.update.call_args.args[0]), 6)
                 driver.close.assert_called_once()
