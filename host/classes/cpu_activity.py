@@ -52,7 +52,7 @@ class CpuActivity:
             return self._seen.copy()
 
     def merge(self, observations):
-        """USB·계산 프로세스가 보낸 코어별 실제 관측 시각을 합친다."""
+        """USB·계산·신경망 프로세스가 보낸 코어별 실제 관측 시각을 합친다."""
         with self._lock:
             for core, stamp in observations.items():
                 self._seen[core] = max(self._seen.get(core, stamp), stamp)

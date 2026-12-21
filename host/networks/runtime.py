@@ -9,10 +9,32 @@ from types import MappingProxyType
 from . import CirInput, Network, Observation, Output, Result
 
 
-class Runner:
+class ResultCache:
+    """결과를 최대 256건, 16 MiB 안에서 유지하고 원본 식별자로만 조회한다."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.results = OrderedDict()
+        self.cached_bytes = 0
+
+    def remember(self, result, limit=256):
+        source = result.source
+        size = sum(t.nbytes for t in result.values.values())
+        self.cached_bytes += size - self.results.pop(source, (None, 0))[1]
+        self.results[source] = (result, size)
+        while len(self.results) > limit or self.cached_bytes > 16*1024*1024:
+            self.cached_bytes -= self.results.popitem(last=False)[1][1]
+
+    def lookup(self, source):
+        with self.lock:
+            return self.results.get(source, (None, 0))[0]
+
+
+class Runner(ResultCache):
     """한 모델의 불변 추론 결과와 계측. 모델 연산 중에는 잠금을 잡지 않는다."""
 
     def __init__(self, name, model: Network, performance=None):
+        super().__init__()
         self.name, self.model, self.performance = name, model, performance
         self.specs = MappingProxyType(dict(model.outputs))
         if not self.specs or not all(isinstance(k, str) and k and isinstance(v, Output)
@@ -22,10 +44,9 @@ class Runner:
         self.share_preprocessing = getattr(model, 'share_preprocessing', False)
         if not all(callable(layer) for layer in (*self.layers, model.predict)):
             raise ValueError(f'{name} 모델의 전처리 또는 추론 함수 오류')
-        self.lock = Lock()
         self.busy = False
-        self.results = OrderedDict()
-        self.completed = self.dropped = self.failed = self.cached_bytes = 0
+        self.result_limit = 256
+        self.completed = self.dropped = self.failed = 0
         self.error = ''
         self.enabled = True
         self.total_ns = self.timed = 0
@@ -70,7 +91,6 @@ class Runner:
             values = self.model.predict(inputs)
             stamp = self._measure('predict', stamp)
             result = Result.checked(self.name, source, self.specs, values)
-            size = sum(t.nbytes for t in result.values.values())
             self._measure('output', stamp)
         except Exception as error:
             with self.lock:
@@ -82,20 +102,13 @@ class Runner:
 
         with self.lock:
             self.completed += 1
-            self.cached_bytes += size - self.results.pop(source, (None, 0))[1]
-            self.results[source] = (result, size)
-            while len(self.results) > 256 or self.cached_bytes > 16*1024*1024:
-                self.cached_bytes -= self.results.popitem(last=False)[1][1]
+            self.remember(result, self.result_limit)
             finished = monotonic_ns()
             self.total_ns += finished - start
             self.timed += 1
         if self.performance is not None:
             self.performance.observe(f'network.{self.name}.total', start, finished)
         return result
-
-    def lookup(self, source):
-        with self.lock:
-            return self.results.get(source, (None, 0))[0]
 
     def status(self):
         """표에는 크기와 식별자만 노출한다. 생성 파형이나 대형 텐서는 전송하지 않는다."""
@@ -131,10 +144,13 @@ class Networks:
             except Exception as error:
                 raise ValueError(f'모델 {name} ({filename}) 로드 실패 · {error}') from error
 
-    def select(self, keys):
+    def validate_selection(self, keys):
         if (not isinstance(keys, list) or any(not isinstance(k, str) or k not in self.runners for k in keys)
                 or len(set(keys)) != len(keys)):
             raise ValueError('시작할 때 등록한 모델만 선택할 수 있습니다.')
+
+    def select(self, keys):
+        self.validate_selection(keys)
         for name, runner in self.runners.items():
             runner.enable(name in keys)
         self.runners = {k: self.runners[k] for k in keys + [k for k in self.runners if k not in keys]}

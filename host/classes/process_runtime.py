@@ -1,4 +1,4 @@
-"""USB·동기화 → 단일 계산 → 웹·기록. 실행 중인 호스트만 접근하는 공유 메모리와 파이프를 사용한다."""
+"""USB·동기화 → 계산(신경망 전용 프로세스와 동기 통신) → 웹·기록. 실행 중인 호스트만 접근하는 공유 메모리와 파이프를 사용한다."""
 
 from collections import deque
 from functools import partial
@@ -227,7 +227,26 @@ class Calculation:
                         active={k: r.mean_us() for k, r in v.networks.runners.items() if r.enabled}))
 
 
-def _compute(output, cfg, ring, commands, args):
+def _neural(output, cfg, ring, pipe):
+    """모델은 이 프로세스에서만 로드하고 추론 결과는 계산 프로세스로 직접 돌려준다."""
+    from ..networks.process import serve_networks
+    next_update = 0.
+
+    def heartbeat():
+        nonlocal next_update
+        mark_cpu()
+        now = time.monotonic()
+        if now >= next_update:
+            output.send(('nn', dict(cpu=time.process_time(), cpu_sample_time=now,
+                                    rss=process_rss(), cores=activity.observations())))
+            next_update = now + .1
+
+    serve_networks(pipe, cfg[0].neural_networks, heartbeat)
+    next_update = 0.
+    heartbeat()
+
+
+def _compute(output, cfg, ring, commands, args, network_pipe=None):
     config, k, delta, monitor = cfg
     perf = load_stage(config.stages, 'performance') if monitor else None
     tracker = Tracker(k, delta, config, load_stage(config.stages, 'solver').build(config),
@@ -235,7 +254,7 @@ def _compute(output, cfg, ring, commands, args):
     if config.uwb_performance_monitor:
         tracker.metrics = ModuleEvents(config.save_performance_logs)
     args.execution = 'threads'  # 여기서는 서버·수신·기록·계산 스레드를 시작하지 않는다.
-    s = RealtimeSession(args, config, tracker, performance=perf, compute_only=True,
+    s = RealtimeSession(args, config, tracker, performance=perf, compute_only=True, network_pipe=network_pipe,
                         comparison_estimator=load_stage(config.stages, 'solver').build(config),
                         postprocessor=load_stage(config.stages, 'postprocessing'))
     pipeline = BlinkPipeline(s)
@@ -286,11 +305,12 @@ def _worker(target, output, config, ring, *args):
         output.send(('error', traceback.format_exc()))
     finally:
         output.close()
-        ring.close()
+        if ring is not None:
+            ring.close()
 
 
 class ProcessRuntime:
-    """메인 프로세스가 웹 서버와 로그를 소유하고 두 자식의 출력과 제어 응답을 소비한다."""
+    """메인 프로세스가 웹 서버와 로그를 소유하고 자식 프로세스의 출력과 제어 응답을 소비한다."""
 
     def __init__(self, session):
         self.session = session
@@ -301,6 +321,7 @@ class ProcessRuntime:
         self.communication = None
         self.usb = {}
         self.calculated = {}
+        self.nn = {} if session.config.neural_networks else None
         self.last_reason = ''
         self.commands, self.device = self.ctx.Pipe()
         self.compute, self.settings = self.ctx.Pipe()
@@ -313,6 +334,8 @@ class ProcessRuntime:
         self.closed = False
         v = session.viewer
         v.system_status.worker_samples = dict(usb=None, compute=None)
+        if self.nn is not None:
+            v.system_status.worker_samples['nn'] = None
         v.controls = self
         v.blink_status = self.status
         for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks'):
@@ -413,19 +436,23 @@ class ProcessRuntime:
                         print('J20 계측 기록 중단')
             elif timing:
                 data['comm']['timing'] = self.communication.timing
+        elif kind == 'nn':
+            self.nn = data
         else:
             self.calculated = data
             self.last_reason = data['reason']
             s.viewer.computed = data['computed']
         activity.merge(data['cores'])
-        workers = (self.usb, self.calculated)
+        workers = {'usb': self.usb, 'compute': self.calculated}
+        if self.nn is not None:
+            workers['nn'] = self.nn
         status = s.viewer.system_status
-        status.worker_rss = sum(w.get('rss') or 0 for w in workers)
+        status.worker_rss = sum(w.get('rss') or 0 for w in workers.values())
         status.worker_samples = {
             role: (worker['cpu_sample_time'], worker['cpu']) if 'cpu_sample_time' in worker else None
-            for role, worker in zip(('usb', 'compute'), workers)}
+            for role, worker in workers.items()}
         if s.metrics:
-            s.metrics.worker_cpu = sum(w.get('cpu', 0.) for w in workers)
+            s.metrics.worker_cpu = sum(w.get('cpu', 0.) for w in workers.values())
             s.metrics.worker_rss = status.worker_rss
         for mac, (fix, bad) in self.calculated.get('stats', {}).items():
             stats = tr.for_mac(mac).stat
@@ -473,7 +500,7 @@ class ProcessRuntime:
             if number == self.waiting:
                 self.answer = result, error
                 self.answered.set()
-        elif kind in ('usb', 'calculated'):
+        elif kind in ('usb', 'calculated', 'nn'):
             self._update(kind, args[0])
         elif kind in ('raw', 'rows'):
             if kind == 'raw':
@@ -501,16 +528,25 @@ class ProcessRuntime:
         previous = None
         if threading.current_thread() is threading.main_thread():
             previous = signal.signal(signal.SIGINT, lambda *_: s.stop.set())
+        nn_client = nn_server = None
         try:
-            for name, target, args in (
-                    ('UWB-Compute', _compute, (self.settings, s.args)),
-                    ('UWB-USB', _usb, (self.device, self.stop, ports, tags))):
+            jobs = []
+            if self.nn is not None:
+                nn_client, nn_server = self.ctx.Pipe()
+                jobs.append(('UWB-NN', _neural, None, (nn_server,)))
+            jobs.extend([
+                ('UWB-Compute', _compute, self.ring, (self.settings, s.args, nn_client)),
+                ('UWB-USB', _usb, self.ring, (self.device, self.stop, ports, tags)),
+            ])
+            for name, target, ring, args in jobs:
                 reader, sender = self.ctx.Pipe(duplex=False)
-                child = self.ctx.Process(target=_worker, name=name, args=(target, sender, config, self.ring, *args))
+                child = self.ctx.Process(target=_worker, name=name, args=(target, sender, config, ring, *args))
                 child.start()
                 children[reader] = child
                 sender.close()
                 args[0].close()
+                if target is _compute and nn_client is not None:
+                    nn_client.close()
             active = set(children)
             start = flush = printed = updated = time.monotonic()
             while active:
@@ -543,6 +579,9 @@ class ProcessRuntime:
             if disconnected:
                 raise RuntimeError('수신 중인 J20 앵커 포트가 없습니다.')
         finally:
+            if nn_server is not None:
+                nn_server.close()
+                nn_client.close()
             if previous is not None:
                 signal.signal(signal.SIGINT, previous)
             try:

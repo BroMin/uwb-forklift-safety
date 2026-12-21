@@ -125,7 +125,8 @@ function setupSystemStatus(panel){
         :'—';
       const roles=s.process_cpu_by_role;
       const roleRows=roles && ['usb','compute','output'].some(key=>Object.hasOwn(roles,key))
-        ?[['USB·동기화 CPU',roles.usb],['계산 CPU',roles.compute],['웹·로깅 CPU',roles.output]]
+        ?[['USB·동기화 CPU',roles.usb],['계산 CPU',roles.compute],
+           ...(Object.hasOwn(roles,'nn')?[['신경망 CPU',roles.nn]]:[]),['웹·로깅 CPU',roles.output]]
           .map(([label,value])=>[label,value===null?'측정 중':metric(value,'%',1)])
         :[];
       updateMetricTables(panel,[['시스템 · 1초 간격',['항목','사용량'],[

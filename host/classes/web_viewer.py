@@ -365,7 +365,7 @@ class WebViewer:
 
     def __init__(self, config, *, port=8000, span=None, trail=400, true_xy=None, playback=None,
                  filename='', library=None, recording_id=None, live=None, controls=None, filter_modules=None, performance=None,
-                 imu_modules=None, output_only=False, compute_only=False):
+                 imu_modules=None, output_only=False, compute_only=False, network_pipe=None):
         """웹 화면 설정과 실시간 표본 버퍼를 준비한다.
 
         입력
@@ -399,7 +399,11 @@ class WebViewer:
         self.output_only = output_only
         self.matrix = MatrixOutput() if self.live and not compute_only else None
         self.computed = {}
-        self.networks = Networks(files if self.live else preview, performance, catalog_only=output_only)
+        if network_pipe is not None:
+            from ..networks.process import RemoteNetworks
+            self.networks = RemoteNetworks(files, performance, network_pipe)
+        else:
+            self.networks = Networks(files if self.live else preview, performance, catalog_only=output_only)
         if output_only:
             preview = []
         self.preview_models = {key[:-3]: self.networks.runners[key[:-3]] for key in preview}

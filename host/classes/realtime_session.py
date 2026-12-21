@@ -350,7 +350,7 @@ class RealtimeSession:
 
     def __init__(self, args, config: RunConfig, tracker: Tracker, *, performance=None, recording=None,
                  modes=None, comparison_estimator=None, postprocessor: PostProcessor | None = None, filter_modules=None,
-                 imu_modules=None, compute_only=False):
+                 imu_modules=None, compute_only=False, network_pipe=None):
         """args (Namespace)의 실행 옵션과 config의 앵커 배치를 tracker에 맞춰 사용한다."""
         self.args = args
         self.process_mode = getattr(args, 'execution', 'threads') == 'processes'
@@ -378,7 +378,8 @@ class RealtimeSession:
         self.controls = DeviceControl(config.master, config)
         self.viewer  = WebViewer(config, port=args.port, span=args.span, trail=args.trail, true_xy=args.true_xy,
                                  controls=self.controls, filter_modules=filter_modules, performance=performance,
-                                 imu_modules=imu_modules, output_only=self.process_mode, compute_only=compute_only)
+                                 imu_modules=imu_modules, output_only=self.process_mode, compute_only=compute_only,
+                                 network_pipe=network_pipe)
         self.stop    = threading.Event()
         self.usb_thread = self.reader_error = None
         self.recent  = deque(maxlen=400)
@@ -413,7 +414,9 @@ class RealtimeSession:
             print('로그 저장 꺼짐')
         print(f'웹 뷰어 http://localhost:{self.viewer.port}  ·  Ctrl+C 로 종료\n')
         print(f'원격 웹 장치 제어 코드 {self.controls.access_code}')
-        execution = '3프로세스' if self.process_mode else '멀티스레드'
+        execution = '멀티스레드'
+        if self.process_mode:
+            execution = '4프로세스 · NN 분리' if self.config.neural_networks else '3프로세스'
         print(f'수신 설정 {self.group} · J20 · {execution}')
         for role in filter(is_tag_role, registered):
             serial = registered[role] or '미등록'
