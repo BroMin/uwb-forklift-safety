@@ -185,14 +185,14 @@ function mapProjector(view,center,half,rotation=null){
 
 // 경과 시간 문구나 상세 태그가 바뀌어도 MAC·좌표 종류별로 직전 자리를 우선한다.
 let tagLabelSlots=new Map();
-function drawTagLabels(ctx,labels){
+function drawTagLabels(ctx,labels,statusBounds){
   const {width,height}=ctx.canvas;
   if(width<36 || height<26)return;
   ctx.save();
   ctx.font='600 12px system-ui';
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  const used=[],next=new Map();
+  const used=statusBounds?[statusBounds]:[],next=new Map();
   labels.sort((a,b)=>a.mac-b.mac || a.index-b.index);
   for(const {x,y,text,color,mac,index} of labels){
     const key=mac+'-'+index,previous=tagLabelSlots.get(key);
