@@ -70,6 +70,7 @@
 !tests/host/*.py
 # Raspberry Pi 5 LED Matrix
 !display/README.md
+!display/*.py
 !display/tests/*.py
 
 # Python bytecode
