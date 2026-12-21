@@ -27,6 +27,7 @@ class Runner:
         self.completed = self.dropped = self.failed = self.cached_bytes = 0
         self.error = ''
         self.enabled = True
+        self.total_ns = self.timed = 0
 
     def enable(self, active):
         with self.lock:
@@ -34,6 +35,12 @@ class Runner:
                 self.enabled = active
                 self.results.clear()
                 self.cached_bytes = 0
+                self.total_ns = self.timed = 0
+
+    def mean_us(self):
+        """현재 활성 구간에서 성공한 앵커 CIR 한 건당 평균 처리 시간 [µs]."""
+        with self.lock:
+            return round(self.total_ns / self.timed / 1000, 2) if self.timed else None
 
     def _measure(self, stage, start):
         end = monotonic_ns()
@@ -70,7 +77,11 @@ class Runner:
             self.results[source] = (result, size)
             while len(self.results) > 256 or self.cached_bytes > 16*1024*1024:
                 self.cached_bytes -= self.results.popitem(last=False)[1][1]
-        self._measure('total', start)
+            finished = monotonic_ns()
+            self.total_ns += finished - start
+            self.timed += 1
+        if self.performance is not None:
+            self.performance.observe(f'network.{self.name}.total', start, finished)
         return result
 
     def lookup(self, source):

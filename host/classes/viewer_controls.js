@@ -549,9 +549,8 @@ function setupFilterOrder(list,items,saved,changed){
     m.check.setAttribute('aria-label',m.title);
     m.name=document.createElement('span');
     m.time=document.createElement('output');
-    m.time.title='평균 처리 시간';
-    label.append(m.check,m.name);
-    if(m.group!=='network')label.append(m.time);
+    m.time.title=m.group==='network'?'앵커 CIR 한 건당 평균 처리 시간 · 전처리, 추론, 출력 검증 포함':'평균 처리 시간';
+    label.append(m.check,m.name,m.time);
     const movable=items.some(target=>canMove(m,target));
     const handle=m.handle=document.createElement(movable?'button':'span');
     handle.className='filter-handle';

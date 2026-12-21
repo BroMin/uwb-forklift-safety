@@ -1871,6 +1871,7 @@ function updateFilterPanel(frame){
   if(networkOrder && !networkDirty && frame.active_networks && networkKey!==JSON.stringify(frame.active_networks)){
     networkKey=JSON.stringify(frame.active_networks);
     networkOrder.restore(frame.active_networks);
+    filterRefresh=0;
     for(const item of networkModules)if(item.check)item.check.checked=frame.active_networks.includes(item.key);
   }
   const imu=frame.imu_filters;
@@ -1895,10 +1896,14 @@ function updateFilterPanel(frame){
   if(!filterColumn.hidden && (changed || showImuChange || performance.now()>=filterRefresh)){
     filterRefresh=performance.now()+1000;
     imuError.textContent=imu?.error?'모듈 오류 · '+imu.error:'';
-    for(const item of [...filterModules,...imuModules]){
-      const us=(item.group==='imu'?imu:current)?.mean_us?.[item.key];
-      const text=us===undefined?'—':us.toFixed(2)+' µs';
-      if(item.time.value!==text)item.time.value=text;
+    const groups=[[filterModules,current?.mean_us],[imuModules,imu?.mean_us]];
+    if(networkOrder)groups.push([networkModules,frame.network_mean_us]);
+    for(const [modules,times] of groups){
+      for(const item of modules){
+        const us=times?.[item.key];
+        const text=us==null?'—':us.toFixed(2)+' µs';
+        if(item.time.value!==text)item.time.value=text;
+      }
     }
     if(diagnostics.open){
       const v=current?.validity,wls=current?.cir_wls;

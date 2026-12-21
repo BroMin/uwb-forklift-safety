@@ -6,6 +6,7 @@ from dataclasses import replace
 from tempfile import TemporaryDirectory
 from threading import get_ident
 import unittest
+from unittest.mock import patch
 
 from host.classes.logger import Logger
 from host.classes.log_library import LogPlayback
@@ -86,6 +87,28 @@ class TestNetworks(unittest.TestCase):
         self.assertEqual(net.status()['second']['dropped'], 0)
         self.assertIn('network.second.predict', perf.snapshot()['durations'])
 
+    def test_live_times_per_cir_without_monitor_and_reset_on_toggle(self):
+        cfg = parse_run_config(dict(DEFAULT_RUN_CONFIG, neural_networks=[]))
+        with closing(WebViewer(cfg)) as viewer:
+            viewer.networks.runners = {k: Runner(k, Generator()) for k in ('a', 'b')}
+            def times():
+                return viewer.snapshot()['network_mean_us']
+
+            self.assertEqual(times(), {'a': None, 'b': None})
+            # 두 모델의 입력 해석, 추론, 출력 검증, 결과 저장까지 각각 측정한다.
+            with patch('host.networks.runtime.monotonic_ns', side_effect=[
+                    0, 1000, 2000, 3000, 4150, 5000, 6000, 7000, 8000, 10350,
+                    11000, 12000, 13000, 14000, 17150, 18000, 19000, 20000, 21000, 25350]):
+                viewer.publish_binary_cir(2, 'RX1', sample())
+                viewer.publish_binary_cir(3, 'RX2', sample(8))
+            self.assertEqual(times(), {'a': 5.15, 'b': 6.35})
+            viewer.set_networks(['b', 'a'])
+            self.assertEqual(list(times().items()), [('b', 6.35), ('a', 5.15)])
+            viewer.set_networks(['b'])
+            self.assertEqual(times(), {'b': 6.35})
+            viewer.set_networks(['a', 'b'])
+            self.assertEqual(times(), {'a': None, 'b': 6.35})
+
     def test_invalid_output_is_isolated(self):
         row = sample()
         key = Observation.from_row(3, 'RX1', row)
@@ -94,6 +117,7 @@ class TestNetworks(unittest.TestCase):
         instance.predict = lambda frame: {'score': np.nan, 'wave': frame.iq}
         self.assertIsNone(runner.run(key, row))
         self.assertEqual(runner.status()['failed'], 1)
+        self.assertIsNone(runner.mean_us())
         self.assertIsNone(runner.lookup(key))
         with self.assertRaises(ValueError):
             Output('cir_iq', (None,)).validate([1, 2, 3])

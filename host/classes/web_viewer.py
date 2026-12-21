@@ -890,7 +890,9 @@ class WebViewer:
                                  filters=self.filters.status(mac))
                 state['imu_filters'] = self.imu_filters.status()
                 if self.networks.runners:
-                    state['active_networks'] = [k for k, v in self.networks.runners.items() if v.enabled]
+                    active = {k: runner.mean_us() for k, runner in self.networks.runners.items() if runner.enabled}
+                    state['active_networks'] = list(active)
+                    state['network_mean_us'] = active
                 if self.filter_revision:
                     state['filter_revision'] = self.filter_revision
                 if compare:
