@@ -1,5 +1,5 @@
 """Pi 5 전용 Piomatter 드라이버. 실제 점등을 요청한 경우에만 라이브러리를 불러온다."""
-from .base import WIDTH, HEIGHT, COLORS, sector_rectangles
+from .base import WIDTH, HEIGHT, COLORS, PIXEL_MAP, validate_sectors
 
 
 class Pi5Display:
@@ -14,6 +14,8 @@ class Pi5Display:
             n_temporal_planes=0, rotation=piomatter.Orientation.Normal,
         )
         self.framebuffer = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+        self.indices = np.asarray(PIXEL_MAP, dtype=np.intp).reshape(HEIGHT, WIDTH)
+        self.palette = np.zeros((7, 3), dtype=np.uint8)  # -1은 소등된 경계선
         self.matrix = piomatter.PioMatter(
             colorspace=piomatter.Colorspace.RGB888Packed,
             pinout=piomatter.Pinout.AdafruitMatrixBonnet,
@@ -22,10 +24,9 @@ class Pi5Display:
 
     def update(self, sectors):
         """전방 좌·중·우, 후방 좌·중·우의 6개 색상 키를 패널 한 프레임에 반영한다."""
-        rectangles = sector_rectangles(sectors)
-        self.framebuffer[:] = COLORS["off"]
-        for x0, y0, x1, y1, rgb in rectangles:
-            self.framebuffer[y0:y1, x0:x1] = rgb
+        validate_sectors(sectors)
+        self.palette[:6] = [COLORS[key] for key in sectors]
+        self.framebuffer[:] = self.palette[self.indices]
         self.matrix.show()
 
     def close(self):

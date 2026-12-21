@@ -1,7 +1,7 @@
 """Pi 4 Adafruit Matrix Bonnet output using hzeller's rgbmatrix binding."""
 import os
 
-from .base import WIDTH, HEIGHT, sector_rectangles
+from .base import WIDTH, HEIGHT, COLORS, PIXEL_MAP, validate_sectors
 
 
 class Pi4Display:
@@ -26,12 +26,11 @@ class Pi4Display:
 
     def update(self, sectors):
         """6구역을 모두 그린 후 수직 동기 시점에 한 프레임으로 표시한다."""
-        rectangles = sector_rectangles(sectors)
+        validate_sectors(sectors)
         self.canvas.Clear()
-        for x0, y0, x1, y1, rgb in rectangles:
-            for y in range(y0, y1):
-                for x in range(x0, x1):
-                    self.canvas.SetPixel(x, y, *rgb)
+        for offset, index in enumerate(PIXEL_MAP):
+            if index >= 0:
+                self.canvas.SetPixel(offset % WIDTH, offset // WIDTH, *COLORS[sectors[index]])
         self.canvas = self.matrix.SwapOnVSync(self.canvas)
 
     def close(self):

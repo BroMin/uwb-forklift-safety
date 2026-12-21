@@ -4,11 +4,11 @@ import sys
 from threading import Lock
 
 from . import open_display
-from .base import WIDTH, HEIGHT, X_EDGE, Y_EDGE, COLORS, validate_sectors
+from .base import WIDTH, HEIGHT, PIXEL_MAP, COLORS, validate_sectors
 
 
 # 패널 배선의 G/B 교환을 화면용 RGB로 되돌린다.
-LAYOUT = dict(width=WIDTH, height=HEIGHT, x=X_EDGE, y=Y_EDGE,
+LAYOUT = dict(width=WIDTH, height=HEIGHT, pixels=list(PIXEL_MAP),
               colors={k: (r, g, b) for k, (r, b, g) in COLORS.items()})
 UNKNOWN = ('unknown',) * 6
 OFF = ('off',) * 6

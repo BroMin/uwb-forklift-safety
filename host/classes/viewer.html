@@ -684,16 +684,14 @@ function drawMatrix(canvas,sectors){
     palette[key]=rgb.some(n=>n)?'rgb('+rgb.map(n=>Math.round(255*n/Math.max(...rgb))).join(',')+')':'#171b19';
   }
   for(let y=0;y<MATRIX.height;y++)for(let x=0;x<MATRIX.width;x++){
-    const col=x<MATRIX.x[1]?0:x<MATRIX.x[2]?1:2;
-    const row=y<MATRIX.y[1]?0:1;
-    const gap=x===MATRIX.x[1] || x===MATRIX.x[2] || y===MATRIX.y[1];
-    ctx.fillStyle=gap?palette.off:palette[sectors[row*3+col]]??palette.unknown;
+    const sector=MATRIX.pixels[y*MATRIX.width+x];
+    ctx.fillStyle=sector<0?palette.off:palette[sectors[sector]]??palette.unknown;
     ctx.fillRect(x*5,y*5,4,4);
   }
 }
 const matrixControls=document.getElementById('matrix-controls'), matrixAuto=document.getElementById('matrix-auto');
 const matrixManual=document.getElementById('matrix-manual'), matrixMessage=document.getElementById('matrix-message');
-for(const [i,name] of ['전방 좌','전방 중앙','전방 우','후방 좌','후방 중앙','후방 우'].entries()){
+for(const [i,name] of ['전방 좌','정면','전방 우','후방 좌','정후방','후방 우'].entries()){
   const label=document.createElement('label'), select=document.createElement('select');
   label.textContent=name;
   for(const [value,text] of [['off','소등'],['green','초록'],['yellow','노랑'],['red','빨강']])select.add(new Option(text,value));

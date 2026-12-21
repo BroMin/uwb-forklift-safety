@@ -11,10 +11,21 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from display import detect_pi_model, open_display
-from display.base import COLORS
+from display.base import COLORS, PIXEL_MAP, sector_index
 
 
 class MatrixDriverTests(unittest.TestCase):
+    def test_sector_geometry(self):
+        import math
+        self.assertEqual(sector_index(0, 0), 1)
+        for angle, expected in ((-150, 5), (-90, 2), (-30, 1), (30, 0), (90, 3), (150, 4)):
+            radians = math.radians(angle)
+            self.assertEqual(sector_index(math.cos(radians), math.sin(radians)), expected)
+        self.assertEqual(len(PIXEL_MAP), 2048)
+        self.assertEqual(set(PIXEL_MAP), set(range(6)) | {-1})
+        self.assertEqual(PIXEL_MAP[31], 1)
+        self.assertEqual(PIXEL_MAP[-32], 4)
+
     def test_backend(self):
         geometry = Mock()
         matrix = Mock()
@@ -33,11 +44,9 @@ class MatrixDriverTests(unittest.TestCase):
         self.assertIs(backend.PioMatter.call_args.kwargs['framebuffer'], driver.framebuffer)
         states = ('green', 'yellow', 'red', 'unknown', 'off', 'green')
         driver.update(states)
-        for i, state in enumerate(states):
-            row, col = divmod(i, 3)
-            self.assertEqual(tuple(driver.framebuffer[row * 16 + 1, (1, 22, 44)[col]]), COLORS[state])
-        self.assertFalse(driver.framebuffer[16].any())
-        self.assertFalse(driver.framebuffer[:, (21, 43)].any())
+        for offset, index in enumerate(PIXEL_MAP):
+            expected = COLORS[states[index]] if index >= 0 else COLORS['off']
+            self.assertEqual(tuple(driver.framebuffer[offset // 64, offset % 64]), expected)
         self.assertEqual(COLORS['green'], (0, 0, 40))
         self.assertEqual(COLORS['yellow'], (56, 0, 56))
         self.assertEqual(COLORS['red'], (100, 0, 0))
