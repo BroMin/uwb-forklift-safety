@@ -8,6 +8,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 
+from ..classes.zone import DEFAULT_RADII_M, make_zones
 from .constants import ANCHOR_ROLES
 from .serial import unique_json_keys
 from .schedule import schedule_command
@@ -15,6 +16,7 @@ from .schedule import schedule_command
 
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
+    "detection_radii_m": list(DEFAULT_RADII_M),
     "multi_processing": True,
     "nn_process": True,
     "dynamic_delay_control": True,
@@ -81,6 +83,7 @@ class RunConfig:
     led_matrix: bool = False
     print_log_console: bool = True
     dynamic_delay_control: bool = True
+    detection_radii_m: tuple[float, ...] = DEFAULT_RADII_M
 
 
 def finite_number(value):
@@ -160,6 +163,7 @@ def parse_run_config(config: dict) -> RunConfig:
     """config에 담긴 앵커 배치·역할과 보정값을 검증한다."""
     if not isinstance(config, dict):
         raise ValueError("설정은 JSON 객체여야 합니다.")
+    zones = make_zones(config.get("detection_radii_m", DEFAULT_RADII_M))
     device_group = config.get("device_group")
     if not isinstance(device_group, str) or not device_group.strip():
         raise ValueError("device_group에는 일련번호표의 그룹 코드명을 지정하세요.")
@@ -264,4 +268,5 @@ def parse_run_config(config: dict) -> RunConfig:
                      print_log_console=print_log_console, save_performance_logs=save_performance_logs,
                      filters=filters, neural_networks=list(networks),
                      imu_filters=list(imu_filters), multi_processing=multi_processing, nn_process=nn_process, led_matrix=led_matrix,
-                     dynamic_delay_control=dynamic_delay_control)
+                     dynamic_delay_control=dynamic_delay_control,
+                     detection_radii_m=tuple(z.stopped_m for z in zones))

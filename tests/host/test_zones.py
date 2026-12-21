@@ -9,7 +9,7 @@ from unittest.mock import patch
 from host.classes.log_library import LogPlayback
 from host.classes.logger import Logger
 from host.classes.web_viewer import WebViewer
-from host.classes.zone import ZONES, zone_state
+from host.classes.zone import ZONES, make_zones, zone_state
 from host.common.config import DEFAULT_RUN_CONFIG, parse_run_config
 
 
@@ -19,6 +19,17 @@ LIMIT = [(10., 7.), (8.5, 5.5), (7., 4.)]
 
 
 class ZoneTests(unittest.TestCase):
+    def test_configured_radii_and_rejected_values(self):
+        zones = make_zones([8, 5, 2])
+        self.assertEqual(zone_state(10/3.6, 1, zones)['axes_m'], [(12., 9.), (9., 6.), (6., 3.)])
+        self.assertEqual(zone_state(None, 1, zones)['radii_m'], [8., 5., 2.])
+        self.assertEqual(parse_run_config(DEFAULT_RUN_CONFIG | {'detection_radii_m': [8, 5, 2]}).detection_radii_m,
+                         (8., 5., 2.))
+        for values in ([True, 2, 1], [3, 3, 1], [3, 2, 0], [3, 2], [float('inf'), 2, 1],
+                       [3, float('nan'), 1], ['3', 2, 1], [1e100, 2, 1], [10**1000, 2, 1]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                make_zones(values)
+
     def test_speed_limits_and_invalid_samples(self):
         for speed in (None, -1., float('inf'), float('nan')):
             state = zone_state(speed, 100.)

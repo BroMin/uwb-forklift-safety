@@ -21,7 +21,7 @@ from ..filters import FilterChain, validate
 from ..filters.imu import ImuFilters
 from ..networks.runtime import Networks
 from ..filters.base import CIR_HISTORY, CIR_EXACT_AGE_S, match_cir
-from .zone import zone_state
+from .zone import DEFAULT_RADII_M, make_zones, zone_state
 from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
                          blink_measurement, imu_window, normalize_view, observation_row, observation_window,
                          sensor_log_record, twr_window)
@@ -619,7 +619,8 @@ class LogPlayback:
             primary = imu_window(samples, wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
-            state['zones'] = zone_state(*board_motion(self.anchor_imu, wall))
+            state['zones'] = zone_state(*board_motion(self.anchor_imu, wall),
+                                        zones=make_zones(getattr(self.config, 'detection_radii_m', DEFAULT_RADII_M)))
             state['board_speed'] = board_window(self.anchor_imu, wall, imu_since, GRAPH_WINDOW_S)
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:

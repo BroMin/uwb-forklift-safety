@@ -1,4 +1,4 @@
-"""앵커 보드 속력에 따른 위치 지도용 경계. 충돌 경보 판정과 분리한다."""
+"""앵커 보드 속력에 따라 지도와 LED 방향 판정에 공통 적용하는 탐지 경계."""
 
 from dataclasses import dataclass
 from math import isfinite
@@ -21,13 +21,37 @@ class Zone:
         return self.stopped_m + (self.maximum_m - self.stopped_m) * ratio, self.stopped_m + ratio
 
 
-# 계획서 7쪽의 위험 반경 예시와 3쪽의 최대 10 m를 기준으로 주의·경고 간격을 정했다.
-ZONES = (Zone(1, '주의', 6., 10.), Zone(2, '경고', 4.5, 8.5), Zone(3, '위험', 3., 7.))
+DEFAULT_RADII_M = (6., 4.5, 3.)
 
 
-def zone_state(speed_mps, valid_until):
+def make_zones(radii_m):
+    """바깥쪽부터 세 정지 반경 [m]을 검증하고 구역을 생성한다."""
+    message = "detection_radii_m에는 주의 > 경고 > 위험 > 0인 유한한 숫자 세 개를 지정하세요."
+    if not isinstance(radii_m, (list, tuple)) or len(radii_m) != 3:
+        raise ValueError(message)
+    try:
+        if any(type(r) not in (int, float) for r in radii_m):
+            raise ValueError(message)
+        radii = tuple(float(r) for r in radii_m)
+        if not all(isfinite(r) and r > 0 and isfinite(r + 4.) and r + 4. > r
+                   and r + 1. > r for r in radii):
+            raise ValueError(message)
+        for expansion in (0., 1., 4.):
+            if not radii[0] + expansion > radii[1] + expansion > radii[2] + expansion:
+                raise ValueError(message)
+    except (OverflowError, TypeError) as error:
+        raise ValueError(message) from error
+    return tuple(Zone(i, name, r, r + 4.)
+                 for i, name, r in zip((1, 2, 3), ('주의', '경고', '위험'), radii))
+
+
+ZONES = make_zones(DEFAULT_RADII_M)
+
+
+def zone_state(speed_mps, valid_until, zones=ZONES):
     """시각화에 쓰는 보드 속력, 유효 시각과 바깥쪽부터 세 경계의 장·단반경 [m]을 반환한다."""
     if speed_mps is None or not isfinite(speed_mps) or speed_mps < 0:
         speed_mps = valid_until = None
     return dict(speed_mps=speed_mps, valid_until=valid_until,
-                axes_m=[z.axes_m(speed_mps) for z in ZONES])
+                axes_m=[z.axes_m(speed_mps) for z in zones],
+                radii_m=[z.stopped_m for z in zones])
