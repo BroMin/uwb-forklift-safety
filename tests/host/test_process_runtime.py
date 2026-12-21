@@ -17,6 +17,8 @@ class ComputeProcessTests(unittest.TestCase):
     def test_commands_fifo_and_drain_in_spawned_process(self):
         ctx = mp.get_context('spawn')
         ring = BlinkRing(ctx, capacity=8, size=65536)
+        self.addCleanup(ring.unlink)
+        self.addCleanup(ring.close)
         cfg = replace(parse_run_config(DEFAULT_RUN_CONFIG), neural_networks=[], filters=['kalman.py'],
                       save_logs=False, uwb_performance_monitor=True)
         args = build_parser().parse_args(['--execution', 'processes'])

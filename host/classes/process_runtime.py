@@ -1,4 +1,4 @@
-"""USB·동기화 → 단일 계산 → 웹·기록. 실행 중인 호스트만 접근하는 익명 IPC를 사용한다."""
+"""USB·동기화 → 단일 계산 → 웹·기록. 실행 중인 호스트만 접근하는 공유 메모리와 파이프를 사용한다."""
 
 from collections import deque
 from functools import partial
@@ -269,15 +269,16 @@ def _compute(output, cfg, ring, commands, args):
             return
 
 
-def _worker(target, output, *args):
+def _worker(target, output, config, ring, *args):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        target(output, *args)
+        target(output, config, ring, *args)
         output.send(('done',))
     except Exception:
         output.send(('error', traceback.format_exc()))
     finally:
         output.close()
+        ring.close()
 
 
 class ProcessRuntime:
@@ -529,13 +530,15 @@ class ProcessRuntime:
         finally:
             if previous is not None:
                 signal.signal(signal.SIGINT, previous)
-            self.close()
-            for reader, child in children.items():
-                if failed and child.is_alive():
-                    child.terminate()
-                child.join()
-                reader.close()
-                child.close()
+            try:
+                for reader, child in children.items():
+                    if failed and child.is_alive():
+                        child.terminate()
+                    child.join()
+                    reader.close()
+                    child.close()
+            finally:
+                self.close()
 
     def close(self):
         if not self.closed:
@@ -545,3 +548,5 @@ class ProcessRuntime:
             self.answered.set()
             for conn in (self.commands, self.compute, self.device, self.settings):
                 conn.close()
+            self.ring.close()
+            self.ring.unlink()
