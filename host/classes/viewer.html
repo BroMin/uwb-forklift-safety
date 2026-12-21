@@ -31,7 +31,7 @@ try{
   --checker-b:#fff;
 }
 body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-serif}
-#column-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:10px 14px 0}
+#column-tools{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:8px 16px;margin:10px 14px 0}
 #column-tools [hidden],#wrap>[hidden]{display:none}
 #column-toggles,#tag-controls,#graph-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 #graph-actions{margin-left:auto}
@@ -98,8 +98,9 @@ canvas[tabindex]:active{cursor:grabbing}
 .graph-panel canvas{border:0;border-radius:0}
 #position>.graph-caption{margin-bottom:8px;flex-wrap:wrap}
 #position-title{margin-right:auto}
-#tag-freshness{display:flex;flex-wrap:wrap;gap:4px 15px}
-#tag-freshness span{white-space:nowrap}
+#tag-freshness{flex:1;min-width:0;display:grid;gap:4px 12px;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,16em),1fr))}
+#tag-freshness span{word-break:keep-all;overflow-wrap:anywhere}
 #timing{display:grid;min-width:0;grid-template-rows:auto auto minmax(440px,1fr) auto;gap:8px;overflow-y:auto;
   scrollbar-width:thin;scrollbar-color:var(--outline) transparent;container-type:inline-size}
 #timing .graph-caption{flex-wrap:wrap}
@@ -289,6 +290,9 @@ b{font-weight:500;color:var(--strong)}
 #control-message{color:var(--message)}
 #filter-state{color:var(--accent);font-size:12px;margin-left:4px}
 #blink-buffer,#blink-delay{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--secondary)}
+/* 자릿수와 ‘이상’ 표시가 바뀌어도 제어 도구가 다음 줄로 밀리지 않게 한다. */
+#blink-buffer{min-inline-size:calc(8em + 12ch)}
+#blink-delay{min-inline-size:calc(7.5em + 8ch)}
 #blink-delay.stale{color:var(--warn)}
 #filter-form{overflow-wrap:anywhere;font-size:13px}
 #filter-form h2{margin:0;font-size:14px}
