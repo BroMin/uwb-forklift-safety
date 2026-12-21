@@ -6,7 +6,7 @@ UWB 지게차–작업자 상대 측위 시스템의 방향별 위험 상태를 
 
 ## 실시간 실행
 
-물리 패널을 사용하려면 해당 보드의 라이브러리를 설치한 뒤 `run.config`에서 `"led_matrix": true`로 설정하고 `realtime.py`를 다시 실행합니다. 기본값은 `false`이며, 이때는 GPIO에 접근하지 않고 웹 미리보기만 사용합니다.
+물리 패널을 사용하려면 공통 가상환경을 준비한 뒤 `run.config`에서 `"led_matrix": true`로 설정하고 `realtime.py`를 다시 실행합니다. 기본값은 `false`이며, 이때는 GPIO에 접근하지 않고 웹 미리보기만 사용합니다.
 
 `device_group`은 UWB 장치 등록 그룹입니다. LED 드라이버는 이 설정과 별개로 Linux 장치 트리의 `/proc/device-tree/model` 또는 `/sys/firmware/devicetree/base/model`을 읽어서 선택합니다. Pi 4와 Pi 5 중 실제 호스트 한 대만 사용합니다.
 
@@ -48,38 +48,26 @@ Pi 5에서 확인한 연결 구성
 
 ## 2. 소프트웨어 환경
 
-프로젝트 폴더에서 `./setup.sh`로 가상환경을 준비합니다. 사용 중인 보드의 라이브러리만 설치하면 됩니다.
+Pi 4와 Pi 5 모두 `./setup.sh`로 같은 `requirements.txt`를 사용합니다. ARM Linux에서는 프로젝트 `.venv`에 Blinka, PioMatter, rgbmatrix를 함께 설치합니다. 실제 출력 시에만 해당 보드의 드라이버를 불러옵니다. Windows 개발 환경에서는 LED 패키지를 생략합니다.
 
-### Pi 4
+Python 3.11 이상이 필요합니다. 64비트 Raspberry Pi OS와 Python 3.11~3.13 조합에서는 [PioMatter 배포 휠](https://pypi.org/project/Adafruit-Blinka-Raspberry-Pi5-Piomatter/1.0.0/#files)을 사용할 수 있습니다. 그 외 환경에서는 소스 빌드가 필요할 수 있습니다. [rgbmatrix](https://github.com/hzeller/rpi-rgb-led-matrix/tree/6d137a4abea24dbb543844462862b508938670f7/bindings/python)는 양쪽 모두 같은 버전의 소스로 빌드합니다.
 
-[Adafruit Bonnet 가이드](https://learn.adafruit.com/adafruit-rgb-matrix-bonnet-for-raspberry-pi?view=all)와 [rgbmatrix Python 설치 안내](https://github.com/hzeller/rpi-rgb-led-matrix/tree/master/bindings/python)를 참고하세요. 이미 내려받은 라이브러리가 있다면 해당 소스 경로를 사용하세요.
+최초 한 번 시스템 빌드 도구와 Python 헤더를 준비합니다.
 
 ```bash
-cd ~/uwb-forklift-safety
-source .venv/bin/activate
-sudo apt-get install git build-essential python3-dev cython3
-git clone https://github.com/hzeller/rpi-rgb-led-matrix.git ~/rpi-rgb-led-matrix
-python -m pip install ~/rpi-rgb-led-matrix
+sudo apt-get install build-essential cmake python3-dev python3-venv
 ```
 
-일반 사용자로 실행할 때는 `/dev/gpiomem` 접근 권한을 확인하세요. 기본 Bonnet 배선(`adafruit-hat`)과 `gpio_slowdown=2`를 시작값으로 사용합니다. Pi 4 실기에서 고정 점등과 깜빡임을 확인한 후 사용하세요.
-
-### Pi 5
+프로젝트를 받거나 의존성이 변경된 경우 아래 명령을 실행합니다.
 
 ```bash
 cd ~/uwb-forklift-safety
 ./setup.sh
-source .venv/bin/activate
-python -m pip install adafruit-blinka Adafruit-Blinka-Raspberry-Pi5-Piomatter
+.venv/bin/python -m pip check
+.venv/bin/python -m pip show Adafruit-Blinka Adafruit-Blinka-Raspberry-Pi5-Piomatter rgbmatrix
 ```
 
-가상환경을 활성화하면 터미널에 `(.venv)`가 표시됩니다. `sh tests/run_tests.sh`는 같은 환경을 사용합니다.
-
-비활성화:
-
-```bash
-deactivate
-```
+Pi 4에서는 `/dev/gpiomem` 접근 권한을 확인하세요. 기본 Bonnet 배선(`adafruit-hat`)과 `gpio_slowdown=2`를 시작값으로 사용합니다. Pi 5에서는 PIO 장치 접근 권한이 필요합니다. 실제 점등은 아래의 6구역 테스트로 확인하세요.
 
 ## 3. LED Matrix 구동 설정
 
