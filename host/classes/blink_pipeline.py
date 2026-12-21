@@ -2,6 +2,7 @@
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from math import lcm
 from threading import Condition, Lock, Thread
 from time import monotonic_ns, time
 from typing import Callable
@@ -31,19 +32,25 @@ class Blink:
 class BlinkSkip:
     """공통 버퍼의 추세로 비율을 정하고 태그별로 같은 비율을 적용한다."""
 
-    INTERVAL_NS = 500_000_000
-    MIN_PENDING = 4
-    RATES = ((0, 0), (1, 4), (1, 3), (1, 2), (2, 3), (3, 4))
+    TARGET = 1
+    STEP_NS = 100_000_000
+    RELAX_NS = 200_000_000
+    RATES = ((0, 0), (1, 4), (1, 3), (1, 2), (2, 3), (3, 4),
+             (4, 5), (5, 6), (7, 8), (15, 16), (31, 32), (63, 64))
+    DRAIN_LEVELS = ((64, RATES.index((63, 64))), (16, RATES.index((31, 32))),
+                    (8, RATES.index((7, 8))))
+    SCALE = lcm(*(period for _, period in RATES[1:]))
 
-    def __init__(self, enabled=True):
+    def __init__(self, enabled=True, tag_count=1):
         self.lock = Lock()
         self.enabled = enabled
+        self.tag_count = max(1, tag_count)
         self.skipped = self.revision = 0
         self._reset()
 
     def _reset(self):
-        self.level = 0
-        self.next_check = self.previous = 0
+        self.level = self.steady = self.drain = 0
+        self.high_since = self.low_since = None
         self.credit = {}
 
     def _state(self):
@@ -70,25 +77,46 @@ class BlinkSkip:
         with self.lock:
             if not self.enabled:
                 return False
-            if pending < self.MIN_PENDING:
-                if self.next_check:
-                    self._reset()
-                    self.revision += 1
+            if pending > self.TARGET:
+                self.low_since = None
+                # 적체를 비우는 임시 비율과 평소 처리량을 맞추는 비율을 분리한다.
+                if self.high_since is None:
+                    self.high_since, self.previous = now_ns, pending
+                elif now_ns - self.high_since >= self.STEP_NS:
+                    if not self.drain:
+                        self.steady = min(self.steady + 1, len(self.RATES) - 1)
+                    elif pending >= self.previous:
+                        self.drain = min(self.drain + 1, len(self.RATES) - 1)
+                    self.high_since, self.previous = now_ns, pending
+                for threshold, level in self.DRAIN_LEVELS:
+                    if pending >= threshold:
+                        if not self.drain and self.steady < level:
+                            self.steady += 1
+                        self.drain = max(self.drain, level)
+                        break
+            else:
+                self.drain = 0
+                self.high_since = None
+                if self.low_since is None:
+                    self.low_since = now_ns
+                if self.steady and now_ns - self.low_since >= self.RELAX_NS:
+                    self.steady -= 1
+                    self.low_since = now_ns
+
+            level = max(self.steady, self.drain)
+            if level != self.level:
+                self.level = level
+                self.revision += 1
+            if not level:
                 return False
-            if now_ns >= self.next_check:
-                if self.next_check:
-                    change = 1 if pending >= self.previous else -1
-                    self.level = min(len(self.RATES)-1, max(0, self.level + change))
-                    self.revision += 1
-                self.previous = pending
-                self.next_check = now_ns + self.INTERVAL_NS
-            if not self.level:
-                return False
-            # 3과 4의 공배수로 누적해 주기가 바뀌어도 진행률과 태그 간 균형을 유지한다.
-            count, period = self.RATES[self.level]
-            total = self.credit.get(mac, 0) + 12 * count // period
-            self.credit[mac] = total % 12
-            if total < 12:
+            # 주기가 달라져도 태그별 누적 비율을 유지한다.
+            count, period = self.RATES[level]
+            # 태그들이 한꺼번에 무거운 계산을 시작하지 않도록 첫 주기의 위상을 나눈다.
+            if mac not in self.credit:
+                self.credit[mac] = (len(self.credit) % self.tag_count) * self.SCALE // self.tag_count
+            total = self.credit[mac] + self.SCALE * count // period
+            self.credit[mac] = total % self.SCALE
+            if total < self.SCALE:
                 return False
             self.skipped += 1
             self.revision += 1
@@ -108,7 +136,8 @@ class BlinkPipeline:
         self.work = deque()
         self.outbox = []
         self.pending = self.peak = 0
-        self.skip = BlinkSkip(enabled=session.config.dynamic_delay_control)
+        self.skip = BlinkSkip(enabled=session.config.dynamic_delay_control,
+                              tag_count=len(session.config.tag_delays_us))
         self.closed = False
         self.error = None
         self.completed = self.unpaired = self.rejected = 0

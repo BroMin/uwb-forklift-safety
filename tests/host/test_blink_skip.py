@@ -27,22 +27,54 @@ class BlinkSkipTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises((ValueError, TypeError)):
                 policy.configure(payload)
 
-    def test_growth_cap_and_recovery(self):
+    def test_small_backlog_and_recovery(self):
         policy = BlinkSkip()
-        policy.configure({"enabled": True})
-        policy.decide(2, 10, 0)
-        policy.decide(2, 10, 499_999_999)
+        policy.decide(2, 2, 0)
+        policy.decide(2, 2, 99_999_999)
         self.assertEqual(policy.snapshot()["skip_count"], 0)
-        for step, ratio in enumerate(((1, 4), (1, 3), (1, 2), (2, 3), (3, 4), (3, 4)), 1):
-            policy.decide(2, 10, step * 500_000_000)
+        for step, ratio in enumerate(((1, 4), (1, 3), (1, 2), (2, 3), (3, 4), (4, 5)), 1):
+            policy.decide(2, 2, step * 100_000_000)
             state = policy.snapshot()
             self.assertEqual((state["skip_count"], state["period"]), ratio)
-        for step, pending, ratio in ((7, 9, (2, 3)), (8, 8, (1, 2)), (9, 7, (1, 3)), (10, 6, (1, 4))):
-            policy.decide(2, pending, step * 500_000_000)
-            state = policy.snapshot()
-            self.assertEqual((state["skip_count"], state["period"]), ratio)
-        policy.decide(2, 3, 5_000_000_001)
+        for step in range(7):
+            policy.decide(2, step % 2, 700_000_000 + step * 200_000_000)
         self.assertEqual(policy.snapshot()["skip_count"], 0)
+
+    def test_drain_until_near_empty_then_release_boost(self):
+        policy = BlinkSkip()
+        for step, (pending, period) in enumerate(((8, 8), (16, 32), (273, 64), (272, 64),
+                                                  (40, 64), (2, 64), (1, 4), (0, 0))):
+            policy.decide(2, pending, step * 200_000_000)
+            self.assertEqual(policy.snapshot()["period"], period)
+
+    def test_stalled_drain_keeps_increasing_even_below_next_threshold(self):
+        policy = BlinkSkip()
+        for step, period in enumerate((8, 16, 32, 64, 64)):
+            policy.decide(2, 8, step * 100_000_000)
+            self.assertEqual(policy.snapshot()["period"], period)
+        policy.decide(2, 0, 500_000_000)
+        self.assertEqual(policy.snapshot()["period"], 4)
+
+    def test_heavy_load_drains_without_starving_either_tag(self):
+        # 초당 100건 유입, 스킵 시 1ms, 전부 계산하면 40ms.
+        policy = BlinkSkip(tag_count=2)
+        now = 0
+        solved = [0, 0]
+        depths = []
+        for index in range(1273):
+            now = max(now, (index - 273) * 10)
+            pending = 273 + now // 10 - index
+            if index >= 500:
+                depths.append(pending)
+            if policy.decide(2 + index % 2, pending, now * 1_000_000):
+                now += 1
+            else:
+                solved[index % 2] += 1
+                now += 40
+        self.assertLessEqual(max(depths), 12)
+        self.assertLessEqual(min(depths), 1)
+        self.assertGreater(min(solved), 70)
+        self.assertLess(abs(solved[0] - solved[1]), 10)
 
     def test_threshold_tag_counters_and_disable(self):
         policy = BlinkSkip()
@@ -72,9 +104,9 @@ class BlinkSkipIntegrationTests(unittest.TestCase):
             with urlopen(command, timeout=3) as response:
                 self.assertTrue(json.load(response)['blink_skip']['enabled'])
             self.assertFalse(config.dynamic_delay_control)  # 웹 변경은 이번 실행에만 적용한다.
-            pipeline.skip.decide(3, 10, 0)
+            pipeline.skip.decide(3, 3, 0)
             for i in range(4):
-                pipeline.skip.decide(3, 11, 500_000_000+i)
+                pipeline.skip.decide(3, 4, 100_000_000+i)
             with urlopen(url + '/data?after=-1', timeout=3) as response:
                 state = json.load(response)['blink_skip']
             self.assertEqual((state['period'], state['skip_count'], state['skipped']), (4, 1, 1))
