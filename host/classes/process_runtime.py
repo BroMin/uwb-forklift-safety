@@ -180,7 +180,10 @@ class Calculation:
         self.last_matrix = None
         session.on_result = self.fix
 
-    def publish_binary_cir(self, mac, anchor, row):
+    def publish_binary_cir(self, mac, anchor, row, *, infer=True):
+        if not infer:
+            self.rows.append(('cir', mac, anchor, dict(row, nlos={'message': '자동 스킵'})))
+            return
         self.viewer.publish_binary_cir(mac, anchor, row)
         preview = dict(tag_mac=mac, cir={anchor: row})
         self.viewer._cir_preview(preview, history=True, compact=True)
@@ -216,7 +219,8 @@ class Calculation:
 
     def status(self, s, pipeline):
         v = self.viewer
-        return dict(completed=pipeline.completed, rejected=pipeline.rejected, reason=pipeline.last_reason,
+        return dict(blink_skip=pipeline.skip.snapshot(), completed=pipeline.completed,
+                    rejected=pipeline.rejected, reason=pipeline.last_reason,
                     cpu=time.process_time(), cpu_sample_time=time.monotonic(), rss=process_rss(), cores=activity.observations(),
                     unpaired=pipeline.unpaired, last_ms=pipeline.last_delay_ms,
                     perf=s.performance.snapshot() if s.performance else {},
@@ -258,6 +262,7 @@ def _compute(output, cfg, ring, commands, args, network_pipe=None):
                         comparison_estimator=load_stage(config.stages, 'solver').build(config),
                         postprocessor=load_stage(config.stages, 'postprocessing'))
     pipeline = BlinkPipeline(s)
+    s.viewer.set_blink_skip = pipeline.skip.configure
     pipeline.viewer = calc = Calculation(s)
     next_update = 0.
     while True:
@@ -276,7 +281,7 @@ def _compute(output, cfg, ring, commands, args, network_pipe=None):
             if item.solve is not None:
                 pipeline.outstanding[item.mac] = deque([item.ready_ns])
             calc.started = item.started
-            pipeline._run_blink(item)
+            pipeline._run_blink(item, pending=ring.pending.value)
             if item.solve is not None:
                 ring.finished.value += 1
         elif item:
@@ -338,7 +343,7 @@ class ProcessRuntime:
             v.system_status.worker_samples['nn'] = None
         v.controls = self
         v.blink_status = self.status
-        for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks'):
+        for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks', 'set_blink_skip'):
             setattr(v, method, partial(self.configure, method))
 
     def snapshot(self):
@@ -383,7 +388,7 @@ class ProcessRuntime:
         for mac, stamp in usb.get('last_rx', {}).items():
             start = usb['pending'].get(mac)
             tags[mac] = dict(rx_age_ms=(now-stamp)//1_000_000, pending_ms=(now-start)//1_000_000 if start else None)
-        return dict(blink_buffer=self.buffer(),
+        return dict(blink_buffer=self.buffer(), blink_skip=self.calculated.get('blink_skip'),
                     blink_timing=dict(last_ms=self.calculated.get('last_ms'),
                                       usb_blocked=bool(self.ring.blocked.value), tags=tags))
 
@@ -394,7 +399,8 @@ class ProcessRuntime:
                     writer=logger.writes.qsize() if getattr(logger, 'writer', None) else 0,
                     busy_ms=(time.monotonic_ns()-stamp)//1_000_000 if stamp else 0,
                     complete=self.calculated.get('completed', 0), unpaired=self.calculated.get('unpaired', 0),
-                    rejected=self.calculated.get('rejected', 0))
+                    rejected=self.calculated.get('rejected', 0),
+                    skipped=self.calculated.get('blink_skip', {}).get('skipped', 0))
 
     def merge(self, snapshot):
         for source in (self.usb, self.calculated):

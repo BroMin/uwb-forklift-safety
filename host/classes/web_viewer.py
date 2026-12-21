@@ -426,6 +426,7 @@ class WebViewer:
         self._performance = None
         self.blink_lock = threading.Lock()
         self.blink_status = None
+        self.set_blink_skip = None
         self._updates = threading.Condition()
         revision = time.monotonic_ns() // 1000
         self._graph_revision = self._performance_revision = revision
@@ -480,7 +481,7 @@ class WebViewer:
             return
         mac = state['tag_mac']
         for name, row in state['cir'].items():
-            if 'rx_ts40' not in row or 'blink_seq' not in row:
+            if 'nlos' in row or 'rx_ts40' not in row or 'blink_seq' not in row:
                 continue
             source = Observation.from_row(mac, name, row)
             first = row['fp_index_q6']//64-row['sample_start'] if 'fp_index_q6' in row else None
@@ -705,11 +706,13 @@ class WebViewer:
             self._updates.notify_all()
             return samples
 
-    def publish_binary_cir(self, mac: int, anchor: str, record: dict):
+    def publish_binary_cir(self, mac: int, anchor: str, record: dict, *, infer=True):
         """UW1에서 검증한 CIR은 호스트가 만든 Base64를 다시 풀지 않고 표시한다."""
         if anchor not in SENSOR_ANCHORS:
             return
-        if not self.output_only:
+        if not infer:
+            record = dict(record, nlos={'message': '자동 스킵'})
+        elif not self.output_only:
             self.networks.submit(mac, anchor, record)
         with self._updates:
             tag = self._history(mac)
@@ -1081,7 +1084,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         mark_cpu()
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix', '/blink-skip') or controls is None:
             self.send_error(404)
             return
         try:
@@ -1105,7 +1108,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             if len(payload) != length or self.headers.get_content_type() != 'application/json':
                 raise ValueError('장치 설정 요청 형식이 잘못됐습니다.')
             body = json.loads(payload)
-            if self.path == '/led-matrix':
+            if self.path == '/blink-skip':
+                if viewer.set_blink_skip is None:
+                    raise RuntimeError('실시간 수신이 시작되면 설정할 수 있습니다.')
+                result = viewer.set_blink_skip(body)
+            elif self.path == '/led-matrix':
                 result = viewer.set_matrix(body)
             elif self.path == '/imu-zero':
                 result = viewer.zero_imu(body)

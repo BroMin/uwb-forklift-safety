@@ -29,6 +29,9 @@ class ComputeProcessTests(unittest.TestCase):
         commands.send((3, 'set_networks', []))
         commands.send((4, 'set_imu_filters', []))
         commands.send((5, 'zero_imu', {'target': 4}))
+        commands.send((6, 'set_blink_skip', {'enabled': True}))
+        commands.send((7, 'set_blink_skip', {'enabled': 0}))
+        commands.send((8, 'set_blink_skip', {'enabled': False}))
         now = time.monotonic_ns()
         for mac in (3, 2, 3, 2):
             timing = BlinkTiming(1000, (1200, 1100, 1100, 1100), (0.,)*4, 4)
@@ -65,6 +68,9 @@ class ComputeProcessTests(unittest.TestCase):
         self.assertIsInstance(replies[0][-1], ValueError)
         self.assertTrue(all(row[-1] is None for row in replies[1:4]))
         self.assertIsInstance(replies[4][-1], ValueError)
+        self.assertTrue(replies[5][3]['blink_skip']['enabled'])
+        self.assertIsInstance(replies[6][-1], ValueError)
+        self.assertFalse(replies[7][3]['blink_skip']['enabled'])
         self.assertEqual([row[1] for row in results if row[0] == 'matrix'], [('unknown',) * 6])
         results = [row for row in results if row[0] == 'fix']
         self.assertEqual([row[1] for row in results], [3, 2, 3, 2])

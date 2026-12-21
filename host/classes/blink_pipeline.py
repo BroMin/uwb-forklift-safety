@@ -2,7 +2,7 @@
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic_ns, time
 from typing import Callable
 
@@ -28,6 +28,73 @@ class Blink:
     ready_ns: int = 0
 
 
+class BlinkSkip:
+    """공통 버퍼의 추세로 비율을 정하고 태그별로 같은 비율을 적용한다."""
+
+    INTERVAL_NS = 500_000_000
+    MIN_PENDING = 4
+    RATES = ((0, 0), (1, 4), (1, 3), (1, 2), (2, 3), (3, 4))
+
+    def __init__(self):
+        self.lock = Lock()
+        self.enabled = False
+        self.skipped = self.revision = 0
+        self._reset()
+
+    def _reset(self):
+        self.level = 0
+        self.next_check = self.previous = 0
+        self.credit = {}
+
+    def _state(self):
+        count, period = self.RATES[self.level]
+        return dict(enabled=self.enabled, skip_count=count, period=period,
+                    skipped=self.skipped, revision=self.revision)
+
+    def snapshot(self):
+        with self.lock:
+            return self._state()
+
+    def configure(self, body):
+        if not isinstance(body, dict) or body.keys() != {'enabled'} or type(body['enabled']) is not bool:
+            raise ValueError('자동 스킵은 true 또는 false로 지정하세요.')
+        with self.lock:
+            if self.enabled != body['enabled']:
+                self.enabled = body['enabled']
+                self._reset()
+                self.revision += 1
+            return dict(blink_skip=self._state())
+
+    def decide(self, mac, pending, now_ns):
+        """동기화 완료 세트를 꺼낸 직후의 대기 건수와 단조 시각 [ns]을 사용한다."""
+        with self.lock:
+            if not self.enabled:
+                return False
+            if pending < self.MIN_PENDING:
+                if self.next_check:
+                    self._reset()
+                    self.revision += 1
+                return False
+            if now_ns >= self.next_check:
+                if self.next_check:
+                    change = 1 if pending >= self.previous else -1
+                    self.level = min(len(self.RATES)-1, max(0, self.level + change))
+                    self.revision += 1
+                self.previous = pending
+                self.next_check = now_ns + self.INTERVAL_NS
+            if not self.level:
+                return False
+            # 3과 4의 공배수로 누적해 주기가 바뀌어도 진행률과 태그 간 균형을 유지한다.
+            count, period = self.RATES[self.level]
+            total = self.credit.get(mac, 0) + 12 * count // period
+            self.credit[mac] = total % 12
+            if total < 12:
+                return False
+            self.skipped += 1
+            self.revision += 1
+            return True
+
+
 class BlinkPipeline:
     """USB 수신과 계산 사이의 공통 FIFO. 같은 번호의 다른 태그·Sync를 구분한다."""
 
@@ -41,6 +108,7 @@ class BlinkPipeline:
         self.work = deque()
         self.outbox = []
         self.pending = self.peak = 0
+        self.skip = BlinkSkip()
         self.closed = False
         self.error = None
         self.completed = self.unpaired = self.rejected = 0
@@ -62,6 +130,7 @@ class BlinkPipeline:
         for tag in self.session.tracker.by_mac.values():
             tag.defer = self.prepared
         self.viewer.blink_status = self.status
+        self.viewer.set_blink_skip = self.skip.configure
 
     def start(self):
         self.bind()
@@ -80,7 +149,7 @@ class BlinkPipeline:
                 work = self.outstanding.get(mac)
                 tags[mac] = dict(rx_age_ms=(now-stamp)//1_000_000,
                                  pending_ms=(now-work[0])//1_000_000 if work else None)
-            return dict(blink_buffer=self.buffer(),
+            return dict(blink_buffer=self.buffer(), blink_skip=self.skip.snapshot(),
                         blink_timing=dict(last_ms=self.last_delay_ms, usb_blocked=self.usb_blocked, tags=tags))
 
     def counters(self):
@@ -89,7 +158,8 @@ class BlinkPipeline:
         return dict(assembling=len(self.groups), work=self.pending, peak=self.peak,
                     writer=logger.writes.qsize() if getattr(logger, 'writer', None) else 0,
                     busy_ms=max(0, (monotonic_ns()-stamp)//1_000_000) if stamp else 0,
-                    complete=self.completed, unpaired=self.unpaired, rejected=self.rejected)
+                    complete=self.completed, unpaired=self.unpaired, rejected=self.rejected,
+                    skipped=self.skip.snapshot()['skipped'])
 
     def check(self):
         if self.error is not None:
@@ -226,18 +296,29 @@ class BlinkPipeline:
                 self.ready.notify_all()
             self.session.stop.set()
 
-    def _run_blink(self, group):
+    def _run_blink(self, group, pending=None):
         """한 계산 스레드에서 모든 모델·센서·좌표·후처리를 끝낸다."""
         self.busy_since = group.started
         started = monotonic_ns()
+        depth = self.pending if pending is None else pending
+        skip = group.solve is not None and self.skip.decide(group.mac, depth, started)
         for anchor, row in group.cir:
-            self.viewer.publish_binary_cir(group.mac, anchor, row)
+            if skip:
+                self.viewer.publish_binary_cir(group.mac, anchor, row, infer=False)
+            else:
+                self.viewer.publish_binary_cir(group.mac, anchor, row)
         tag_speed = None
         for callback, args in group.events:
             rows = callback(*args)
             # tag_imu가 이 Blink에 등록한 표본의 처리 결과만 사용한다.
             if group.tag_samples and args[-1] is group.tag_samples and rows:
                 tag_speed = rows[-1].get('speed_mps')
+        if skip:
+            # 원본 수신·기록과 IMU 갱신은 완료했다. 좌표 누락이나 필터 오류로 집계하지 않는다.
+            with self.ready:
+                self.outstanding[group.mac].popleft()
+            self.busy_since = 0
+            return
         if isinstance(group.solve, tuple):
             tag = self.session.tracker.for_mac(group.mac)
             result = tag.solve_blink(group.wall, *group.solve)

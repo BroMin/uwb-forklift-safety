@@ -580,7 +580,7 @@ class RealtimeSession:
         if self.pipeline:
             p = self.pipeline.counters()
             lines.append(f"[Blink] 조합 {p['assembling']} 동기화 완료 버퍼 {p['work']}/{self.pipeline.capacity} 기록 {p['writer']} "
-                         f"처리 중 {p['busy_ms']}ms 완료 {p['complete']} 미결합 {p['unpaired']} 추론 제외 {p['rejected']}")
+                         f"처리 중 {p['busy_ms']}ms 완료 {p['complete']} 자동 스킵 {p['skipped']} 미결합 {p['unpaired']} 추론 제외 {p['rejected']}")
             if self.pipeline.last_reason:
                 lines.append('        최근 제외 ' + self.pipeline.last_reason)
         if summary:
