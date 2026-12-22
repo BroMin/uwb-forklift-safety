@@ -367,7 +367,7 @@ function setupColumns(wrap, playback=false){
   const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
   const bars=[...wrap.querySelectorAll('.splitter')];
   const openAll=document.getElementById('open-columns');
-  const defaults=[.2552,.1232,.1144,.1144,.132,.12,.1408];
+  const defaults=[.22968,.11088,.10296,.10296,.1,.1188,.108,.12672];
   const matrixIndex=columns.findIndex(column=>column.id==='matrix');
   if(playback)document.getElementById('matrix-toggle').hidden=true;
   let ratios=defaults.slice(), visible=[];
@@ -379,6 +379,8 @@ function setupColumns(wrap, playback=false){
     }
     if(Array.isArray(saved) && saved.length===6 && saved.every(n=>Number.isFinite(n) && n>0 && n<1) && Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)
       saved=[...saved.slice(0,5).map(n=>n*.88),.12,saved[5]*.88];
+    if(Array.isArray(saved) && saved.length===7 && saved.every(n=>Number.isFinite(n) && n>0 && n<1) && Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)
+      saved=[...saved.slice(0,4).map(n=>n*.9),.1,...saved.slice(4).map(n=>n*.9)];
     if(Array.isArray(saved) && saved.length===columns.length &&
        saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
        Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;

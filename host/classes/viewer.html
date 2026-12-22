@@ -45,10 +45,16 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #column-tools select{max-width:16ch}
 #column-tools button:disabled{opacity:.45;cursor:default}
 #wrap{display:grid;gap:14px;padding:10px 14px 14px;grid-template-columns:minmax(0,1fr)}
+#positioning-form{border:1px solid var(--outline);border-radius:7px;padding:10px}
+#positioning-form p{margin:0 0 10px}
+#positioning-form label{display:flex;align-items:center;justify-content:space-between;gap:6px}
+#positioning-form :is(input,select){box-sizing:border-box;width:94px}
+#positioning-form output{font-size:12px}
+#positioning-help{font-size:12px;color:var(--muted);line-height:1.5}
 #wrap.empty::before{
   content:"위에서 표시할 열을 선택하세요.";place-self:center;color:var(--muted)}
 #position{display:flex;flex-direction:column;min-width:0;min-height:0}
-#matrix,#filters,#sidebar{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
+#matrix,#filters,#sidebar,#position-settings{min-width:0;overflow-wrap:anywhere;scrollbar-color:var(--outline) transparent;scrollbar-width:thin}
 .splitter{display:none}
 @media(min-width:1200px){
   body{display:flex;flex-direction:column;height:100dvh}
@@ -57,10 +63,10 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
   #wrap #position{min-width:330px}
   #wrap #timing{min-width:190px}
   #wrap #imu,#wrap #cir{min-width:175px}
-  #wrap #filters{min-width:215px}
+  #wrap #filters,#wrap #position-settings{min-width:215px}
   #wrap #matrix{min-width:230px;overflow-y:auto}
   /* 그래프를 연속으로 다시 그릴 때도 설정·성능 열은 자체 배경 안에서 스크롤한다. */
-  #filters,#sidebar{min-width:220px;overflow-y:auto;scrollbar-gutter:stable;
+  #filters,#sidebar,#position-settings{min-width:220px;overflow-y:auto;scrollbar-gutter:stable;
     background:var(--page);contain:layout paint;will-change:scroll-position}
   .splitter{display:grid;place-items:center;cursor:col-resize;touch-action:none;user-select:none;
     background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
@@ -72,7 +78,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 @media(min-width:920px) and (max-width:1199px){
   #wrap{grid-template-columns:var(--charts,2fr 1fr 1fr)}
   #wrap>section{height:max(580px,100dvh - 70px)}
-  #matrix,#filters,#sidebar{grid-column:1/-1}
+  #matrix,#filters,#sidebar,#position-settings{grid-column:1/-1}
 }
 @media(max-width:919px){
   #position{height:clamp(630px,95dvh,920px)}
@@ -81,7 +87,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 }
 @media(min-width:620px) and (max-width:919px){
   #wrap:has(#imu:not([hidden])):has(#cir:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr))}
-  #position,#timing,#matrix,#filters,#sidebar{grid-column:1/-1}
+  #position,#timing,#matrix,#filters,#sidebar,#position-settings{grid-column:1/-1}
 }
 #matrix canvas{width:100%;max-width:640px;background:#080a09;border-radius:4px;image-rendering:pixelated}
 #matrix .matrix-meta{color:var(--secondary);font-size:12px;line-height:1.6}
@@ -390,6 +396,7 @@ b{font-weight:500;color:var(--strong)}
     <label><input type=checkbox checked aria-controls=timing>측위 관측값</label>
     <label><input type=checkbox checked aria-controls=imu>IMU</label>
     <label><input type=checkbox checked aria-controls=cir>CIR</label>
+    <label><input type=checkbox checked aria-controls=position-settings>측위 설정</label>
     <label><input type=checkbox checked id=toggle-filters aria-controls=filters>필터 설정 <span id=filter-state></span></label>
     <label id=matrix-toggle><input type=checkbox checked aria-controls=matrix>LED 매트릭스</label>
     <label><input type=checkbox checked aria-controls=sidebar>장치·성능</label>
@@ -549,7 +556,19 @@ b{font-weight:500;color:var(--strong)}
     </header>
   </section>
   <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=cir
-       aria-label="CIR과 필터 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+       aria-label="CIR과 측위 설정 열 너비" title="드래그 또는 좌우 방향키로 너비 조절 · 더블클릭으로 전체 너비 초기화"></div>
+  <aside id=position-settings aria-labelledby=position-settings-title>
+    <h2 id=position-settings-title>측위 설정</h2>
+    <form id=positioning-form>
+      <p><label>측위 방식 <select id=positioning-mode><option>2D</option><option>2.5D</option><option>3D</option></select></label></p>
+      <p id=positioning-anchor-row><label>앵커 높이 (m) <input id=positioning-anchor-height type=number min=0 step=any required></label></p>
+      <p id=positioning-tag-row><label>태그 높이 (m) <input id=positioning-tag-height type=number min=0 step=any required></label></p>
+      <p id=positioning-side-row><label>태그 위치 <select id=positioning-side><option value=below>앵커 아래</option><option value=above>앵커 위</option></select></label></p>
+      <p id=positioning-help></p>
+      <button type=submit>적용</button> <output role=status></output>
+    </form>
+  </aside>
+  <div class=splitter role=separator tabindex=0 aria-orientation=vertical aria-controls=position-settings aria-label="측위 설정 열 너비"></div>
   <aside id=filters aria-label="필터 설정">
     <form id=filter-form>
       <header><h2>필터 설정</h2></header>
@@ -675,6 +694,62 @@ b{font-weight:500;color:var(--strong)}
 /* VIEWER_METRICS */
 const positionColumn=document.getElementById('position'), sidebar=document.getElementById('sidebar');
 setupColumns(document.getElementById('wrap'), PLAYBACK_DURATION_JSON!==null);
+const positioningForm=document.getElementById('positioning-form');
+const positioningMode=document.getElementById('positioning-mode');
+const positioningAnchor=document.getElementById('positioning-anchor-height');
+const positioningTag=document.getElementById('positioning-tag-height');
+const positioningSide=document.getElementById('positioning-side');
+const positioningMessage=positioningForm.querySelector('output');
+const positioningApply=positioningForm.querySelector('button');
+let positioningRevision=-1, positioningDirty=false, positioningPending=false;
+function positioningVisibility(){
+  document.getElementById('positioning-tag-row').hidden=positioningMode.value!=='2.5D';
+  document.getElementById('positioning-side-row').hidden=positioningMode.value!=='3D';
+  document.getElementById('positioning-anchor-row').hidden=positioningMode.value==='2D';
+  positioningTag.disabled=PLAYBACK_DURATION_JSON!==null || positioningMode.value!=='2.5D';
+  positioningAnchor.disabled=PLAYBACK_DURATION_JSON!==null || positioningMode.value==='2D';
+  document.getElementById('positioning-help').textContent={
+    '2D':'높이를 고려하지 않고 평면 위치를 계산합니다.',
+    '2.5D':'지면에서 잰 앵커와 태그 높이를 각각 입력하세요. 모든 태그에 같은 높이를 적용합니다.',
+    '3D':'지면에서 잰 앵커 높이를 입력하세요. 선택한 방향에서 태그 높이를 추정합니다.'
+  }[positioningMode.value];
+}
+function updatePositioning(state){
+  if(!state || !['2D','2.5D','3D'].includes(state.mode))return;
+  if(PLAYBACK_DURATION_JSON===null && Number.isInteger(state.revision) && state.revision<positioningRevision)return;
+  if(Number.isInteger(state.revision))positioningRevision=state.revision;
+  if(positioningDirty || positioningPending)return;
+  if(positioningMode.value===state.mode && positioningAnchor.value===String(state.anchor_height_m) &&
+     positioningTag.value===String(state.tag_height_m) && positioningSide.value===state.height_side)return;
+  positioningMode.value=state.mode;
+  positioningAnchor.value=state.anchor_height_m??2;
+  positioningTag.value=state.tag_height_m??1;
+  positioningSide.value=state.height_side??'below';
+  positioningVisibility();
+}
+positioningForm.addEventListener('input',()=>{positioningDirty=true;positioningMessage.textContent='';positioningVisibility();});
+positioningForm.onsubmit=async event=>{
+  event.preventDefault();
+  if(positioningPending || PLAYBACK_DURATION_JSON!==null)return;
+  const body={mode:positioningMode.value,anchor_height_m:Number(positioningAnchor.value),tag_height_m:Number(positioningTag.value),height_side:positioningSide.value};
+  if(!Number.isFinite(body.anchor_height_m) || !Number.isFinite(body.tag_height_m)){
+    positioningMessage.textContent='높이를 확인하세요.';return;
+  }
+  positioningPending=true;positioningApply.disabled=true;positioningMessage.textContent='적용 중…';
+  try{
+    const response=await postControl('/positioning',body,5000);
+    const result=await response.json();
+    if(!response.ok || result.ok===false)throw new Error(result.error || '적용하지 못했습니다.');
+    positioningDirty=false;positioningPending=false;updatePositioning(result.positioning);
+    positioningMessage.textContent='적용됨';
+  }catch(error){positioningMessage.textContent=error.message || '적용하지 못했습니다.';}
+  finally{positioningPending=false;positioningApply.disabled=false;}
+};
+updatePositioning({mode:'2D',anchor_height_m:2,tag_height_m:1,height_side:'below'});
+if(PLAYBACK_DURATION_JSON!==null){
+  positioningForm.querySelectorAll('input,select,button').forEach(element=>element.disabled=true);
+  positioningMessage.textContent='재생 중에는 변경할 수 없습니다.';
+}
 const MATRIX=MATRIX_JSON;
 const matrixCanvas=document.getElementById('matrix-display');
 let matrixKey='', matrixRevision=-1, matrixState=null, matrixPending=false;
@@ -1345,10 +1420,10 @@ function firstPositionSeries(visible){
 }
 
 function coordinateOrigin(){return mapOrigin.value==='centroid'?centroid:[0,0];}
-function positionText(x,y){
+function positionText(x,y,z){
   const [ox,oy]=coordinateOrigin();
   const planar=(x-ox).toFixed(3)+', '+(y-oy).toFixed(3);
-  return '('+planar+(mapMode.value==='3d'?', 0.000':'')+')';
+  return '('+planar+(Number.isFinite(z)?', '+z.toFixed(3):'')+')';
 }
 function bounds(visible){
   const ax=anchorPoints.map(p=>p[0]), ay=anchorPoints.map(p=>p[1]);
@@ -1369,7 +1444,13 @@ function bounds(visible){
   // 범례의 반경이 변해도 지도 축척은 고정해 확장과 축소를 눈으로 비교한다.
   const fitZones=showZones.checked && zoneSettings.some(z=>z.toggle.checked);
   const zoneHalf=fitZones?(Math.max(...(sensorFrame.zones?.radii_m??zoneRadii))+4)*1.12+Math.hypot(cx0-centroid[0],cy0-centroid[1]):0;
-  return {center,half:Math.max(mapHalf,zoneHalf)};
+  let height=0;
+  if(mapMode.value==='3d' && sensorFrame.positioning && sensorFrame.positioning.mode!=='2D'){
+    height=sensorFrame.positioning.anchor_height_m;
+    if(sensorFrame.positioning.mode==='2.5D')height=Math.max(height,sensorFrame.positioning.tag_height_m);
+    else if(autoScale.checked)for(const series of visible)height=Math.max(height,series.points.at(-1)?.[5]??0);
+  }
+  return {center,half:Math.max(mapHalf,zoneHalf,height*1.28)};
 }
 function drawZones(P){
   const state=sensorFrame.zones;
@@ -1440,6 +1521,8 @@ function drawMap(visible){
   const b=bounds(visible);
   const is3d=mapMode.value==='3d';
   const P=mapProjector(mapView,b.center,b.half,is3d?rotation:null);
+  const spatial=is3d && sensorFrame.positioning && sensorFrame.positioning.mode!=='2D';
+  const top=spatial?sensorFrame.positioning.anchor_height_m:0;
   const [ox,oy]=coordinateOrigin();
   const line=(from,to)=>{
     mc.beginPath();mc.moveTo(...from);mc.lineTo(...to);mc.stroke();
@@ -1449,12 +1532,30 @@ function drawMap(visible){
   drawZones(P);
   if(showArea.checked && boundary.length>=3){
     mc.save();
-    mc.globalAlpha=mapStyle.alpha;
-    mc.fillStyle=areaColor.value;
-    mc.beginPath();
-    boundary.forEach(([x,y],i)=>i?mc.lineTo(...P(x,y)):mc.moveTo(...P(x,y)));
-    mc.closePath();
-    mc.fill();
+    mc.fillStyle=mc.strokeStyle=areaColor.value;
+    const floor=boundary.map(([x,y])=>P(x,y));
+    const face=(vertices,opacity)=>{
+      mc.beginPath();
+      vertices.forEach((v,i)=>i?mc.lineTo(...v):mc.moveTo(...v));
+      mc.closePath();
+      mc.globalAlpha=mapStyle.alpha*opacity;
+      mc.fill();
+    };
+    if(top>0){
+      const roof=boundary.map(([x,y])=>P(x,y,top));
+      face(floor,.45);
+      floor.forEach((point,i)=>{
+        const j=(i+1)%floor.length;
+        face([point,floor[j],roof[j],roof[i]],.55);
+      });
+      face(roof,1);
+      mc.globalAlpha=Math.min(1,mapStyle.alpha*3);
+      mc.lineWidth=1.2;
+      floor.forEach((point,i)=>{
+        const j=(i+1)%floor.length;
+        line(point,floor[j]);line(point,roof[i]);line(roof[i],roof[j]);
+      });
+    }else face(floor,1);
     mc.restore();
   }
   mc.lineWidth=1;mc.textAlign='left';mc.font='11px system-ui';
@@ -1474,7 +1575,7 @@ function drawMap(visible){
     series.off=0;
     mc.fillStyle=series.color;
     rec.forEach((p,i)=>{
-      const [x,y]=P(p[1],p[2]);
+      const [x,y]=P(p[1],p[2],p[5]);
       if(mapOffscreen(x,y)){series.off++;return;}
       const f=rec.length>1?i/(rec.length-1):1;
       mc.globalAlpha=(0.15+0.75*f)*(series.ageMs>=staleMs ? .45 : 1);
@@ -1490,22 +1591,45 @@ function drawMap(visible){
     mc.moveTo(x,y-9);mc.lineTo(x,y+9);mc.stroke();
   }
   for(const [name,p] of Object.entries(A)){
-    const [x,y]=P(...p);
+    const [x,y]=P(p[0],p[1],top);
     mc.fillStyle=chartTheme.anchor;mc.fillRect(x-5,y-5,10,10);
     mc.fillStyle=chartTheme.secondary;mc.font='11px system-ui';
     mc.textAlign=p[0]<b.center[0]?'right':'left';
     mc.fillText(name,x+(p[0]<b.center[0]?-9:9),y+(p[1]<b.center[1]?12:-6));
   }
   mc.textAlign='left';
+  // 태그별 최신 좌표 한 곳에만 높이를 표시한다. 같은 시각이면 필터 결과를 우선한다.
+  const elevated=new Map();
+  if(spatial){
+    for(const series of visible){
+      const last=series.points.at(-1);
+      if(Number.isFinite(last?.[5]) && last[0]>=(elevated.get(series.mac)?.points.at(-1)[0]??-Infinity))
+        elevated.set(series.mac,series);
+    }
+    mc.save();
+    for(const series of elevated.values()){
+      const [,x,y,,,z]=series.points.at(-1);
+      const ground=P(x,y), actual=P(x,y,z);
+      mc.strokeStyle=series.color;
+      mc.lineWidth=1.6;
+      mc.setLineDash([4,4]);
+      const dx=actual[0]-ground[0],dy=actual[1]-ground[1],length=Math.hypot(dx,dy);
+      if(length>7)line([ground[0]+7*dx/length,ground[1]+7*dy/length],actual);
+      mc.setLineDash([]);
+      mc.beginPath();mc.arc(...ground,7,0,Math.PI*2);mc.stroke();
+    }
+    mc.restore();
+  }
   const labels=[];
   for(const series of visible){
     const last=series.points.at(-1);
     if(!last)continue;
-    const [x,y]=P(last[1],last[2]);
+    const [x,y]=P(last[1],last[2],last[5]);
     if(mapOffscreen(x,y))continue;
     const stale=series.ageMs>=staleMs;
-    const text=tagName(series.mac)+(stale?' · '+(series.ageMs/1000).toFixed(1)+'초 전':'');
-    if(showIds.checked && !labels.some(p=>p.text===text && Math.hypot(x-p.x,y-p.y)<3))
+    const height=elevated.get(series.mac)===series?'Z '+last[5].toFixed(2)+' m':'';
+    const text=[showIds.checked?tagName(series.mac):'',height,stale?(series.ageMs/1000).toFixed(1)+'초 전':''].filter(Boolean).join(' · ');
+    if((height || (showIds.checked && !elevated.has(series.mac))) && !labels.some(p=>p.text===text && Math.hypot(x-p.x,y-p.y)<3))
       labels.push({x,y,text,color:series.color,mac:series.mac,index:series.index});
     mc.setLineDash(stale?[4,3]:[]);
     mc.strokeStyle=series.color;mc.lineWidth=2;
@@ -1630,13 +1754,13 @@ function stats(series){
     const last=rec.at(-1);
     for(const item of positionSeries(latestFrame)){
       const other=item.points.at(-1);
-      rows.push([item.label,other?.[0]===last[0]?positionText(other[1],other[2])+'m':'—']);
+      rows.push([item.label,other?.[0]===last[0]?positionText(other[1],other[2],other[5])+'m':'—']);
     }
     let outside=series.off;
     if(outside===undefined && mapProjection){
-      outside=series.points.slice(-mapTrail).filter(point=>mapOffscreen(...mapProjection(point[1],point[2]))).length;
+      outside=series.points.slice(-mapTrail).filter(point=>mapOffscreen(...mapProjection(point[1],point[2],point[5]))).length;
     }
-    rows.push(['중앙값',positionText(mx,my)+'m'],
+    rows.push(['중앙값',positionText(mx,my,last.length>5?med(rec.map(p=>p[5])):undefined)+'m'],
               ['TWR 거리',ds.length?med(ds).toFixed(3)+'m':'—'],
               ['산포 중앙',(spread[Math.floor(spread.length*.5)]*100).toFixed(1)+'cm'],
               ['산포 P95',(spread[Math.floor(spread.length*.95)]*100).toFixed(1)+'cm'],
@@ -2767,6 +2891,9 @@ async function tick(){
     const j=await response.json();
     if(request!==active)return;
 
+    if(!replay && j.positioning?.revision<positioningRevision)return;
+    updatePositioning(j.positioning);
+
     //[3]: 새 그래프와 성능 집계를 받은 경우에만 각각 다시 그림
     if(!replay){
       showBlinkBuffer(j.blink_buffer,j.blink_timing,j.blink_skip);
@@ -2797,7 +2924,7 @@ async function tick(){
       tagChangePending=false;
       showFilterChange=false;
     }else if(!replay){
-      latestFrame={...latestFrame,blink_timing:j.blink_timing,zones:j.zones??latestFrame.zones};
+      latestFrame={...latestFrame,blink_timing:j.blink_timing,zones:j.zones??latestFrame.zones,positioning:j.positioning??latestFrame.positioning};
       advanceTime(performance.now()/1000);
     }
     if(replay?fetchMetrics:j.performance_revision!==undefined){
