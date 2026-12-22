@@ -4,6 +4,7 @@ import argparse
 from bisect import bisect_left, bisect_right, insort_right
 from collections import deque
 from copy import deepcopy
+from dataclasses import replace
 import csv
 import hmac
 import ipaddress
@@ -25,6 +26,7 @@ from .cpu_activity import mark_cpu
 from .system_status import SystemStatus
 from .zone import DEFAULT_RADII_M, make_zones, zone_state
 from .safety_manager import SafetyManager
+from ..common.config import positioning_options
 from ..common.constants import ANCHOR_ROLES, CNT_M, POSITION_LIMIT_M as LIMIT_M, U, WRAP
 from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window, recent_zero
 from ..common.serial import is_tag_role, tag_display_names
@@ -349,7 +351,7 @@ class TagHistory:
         if solver is not None:
             self.append_point(self.solver_observations, (wall, *solver))
         if result is not None and abs(result[0]) < LIMIT_M and abs(result[1]) < LIMIT_M:
-            self.append_point(self._filtered, (wall, *result, rsl))
+            self.append_point(self._filtered, (wall, *result[:3], rsl, *result[3:]))
             self._filtered_rows += 1
         else:
             self._filtered_bad += 1
@@ -419,6 +421,11 @@ class WebViewer:
             performance.observe('startup.networks', started, time.monotonic_ns())
         self.system_status = SystemStatus() if self.live and not compute_only else None
         self.config = config
+        self.on_positioning = None
+        self.positioning = dict(mode=getattr(config, 'positioning_mode', '2D'),
+                                anchor_height_m=getattr(config, 'anchor_height_m', 2.),
+                                tag_height_m=getattr(config, 'tag_height_m', 1.),
+                                height_side=getattr(config, 'height_side', 'below'), revision=0)
         self._span    = span
         self._trail   = trail
         self._tags = {}
@@ -543,10 +550,39 @@ class WebViewer:
                 self._updates.notify_all()
             return dict(selection=plan.selection, revision=self.imu_revision)
 
+    def set_positioning(self, body):
+        """한 Blink의 전체 연산이 끝난 뒤 측위 설정과 필터 이력을 함께 교체한다."""
+        if not self.live:
+            raise RuntimeError('로그 재생 중에는 측위 설정을 바꿀 수 없습니다.')
+        if not isinstance(body, dict) or set(body) != {'mode', 'anchor_height_m', 'tag_height_m', 'height_side'}:
+            raise ValueError('측위 모드, 앵커·태그 높이와 방향을 확인하세요.')
+        options = positioning_options(dict(body, positioning_mode=body['mode']))
+        with self.blink_lock, self._updates:
+            config = replace(self.config, **options)
+            if config == self.config:
+                return dict(positioning=self.positioning)
+            filters = FilterChain(self.filters.selection, config, self.filter_modules, solver=self.solver,
+                                  performance=self.performance) if self.filters else None
+            if self.on_positioning:
+                self.on_positioning(config)
+            self.config, self.filters = config, filters
+            self.positioning = dict(body, revision=self.positioning['revision'] + 1)
+            for tag in self._tags.values():
+                tag._points.clear()
+                tag._comparison.clear()
+                tag.observations.clear()
+                tag._rows = tag._bad = tag._comparison_rows = tag._comparison_bad = 0
+                tag._view = tag._blink = None
+                tag.clear_filtered()
+            self._history_id += 1
+            self._graph_revision += 1
+            self._updates.notify_all()
+            return dict(positioning=self.positioning)
+
     def set_filters(self, selection):
         """새 설정을 한 번에 적용하고 이전 필터 궤적과 태그별 내부 상태만 초기화한다."""
-        chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver, performance=self.performance)
         with self.blink_lock, self._updates:
+            chain = FilterChain(selection, self.config, self.filter_modules, solver=self.solver, performance=self.performance)
             if (self.filters.selection if self.filters else []) == chain.selection:
                 return dict(selection=chain.selection, revision=self.filter_revision)
             self.filters = chain if chain.selection else None
@@ -558,8 +594,8 @@ class WebViewer:
             return dict(selection=chain.selection, revision=self.filter_revision)
 
     def publish_fix(self, wall, x, y, d1, rsls, *, tag_mac=2, seq=None, dts=None, delta=0.,
-                    comparison: tuple[float, float, float] | None = None, comparison_ranges=None, timing=None, tag_k=None,
-                    view: dict | None = None, blink_imu=None, report=None):
+                    comparison: tuple[float, ...] | None = None, comparison_ranges=None, timing=None, tag_k=None,
+                    view: dict | None = None, blink_imu=None, report=None, z_m=None):
         """새 좌표를 실시간 궤적에 추가한다.
 
         입력
@@ -600,7 +636,7 @@ class WebViewer:
                 matched = time.monotonic_ns()
                 self.performance.observe('synchronization.sensors', started, matched)
             result = chain.run(tag_mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
-                               timing=timing, tag_k=tag_k, comparison=comparison, inference=inference)
+                               timing=timing, tag_k=tag_k, comparison=comparison, inference=inference, z_m=z_m)
             if self.performance is not None:
                 self.performance.observe('positioning.chain', matched, time.monotonic_ns())
         with self._updates:
@@ -619,14 +655,15 @@ class WebViewer:
             rsl = min(rsls, default=0)
             rsl = rsl if math.isfinite(rsl) else None
             if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                tag.append_point(tag._points, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                point = (wall, x, y, d1 if math.isfinite(d1) else None, rsl)
+                tag.append_point(tag._points, point if z_m is None else (*point, z_m))
                 tag._rows += 1
             else:
                 tag._bad += 1
             if comparison is not None and not self.compute_only:
-                x, y, d1 = comparison
+                x, y, d1, *height = comparison
                 if abs(x) < LIMIT_M and abs(y) < LIMIT_M:
-                    tag.append_point(tag._comparison, (wall, x, y, d1 if math.isfinite(d1) else None, rsl))
+                    tag.append_point(tag._comparison, (wall, x, y, d1 if math.isfinite(d1) else None, rsl, *height))
                     tag._comparison_rows += 1
                 else:
                     tag._comparison_bad += 1
@@ -933,6 +970,7 @@ class WebViewer:
                 state.update(self.blink_status())
             if after != self._graph_revision:
                 now = time.time() if self.live else 0
+                state['positioning'] = self.positioning
                 state['zones'] = self._zone_state(now)
                 if self.matrix is not None:
                     state['led_matrix'] = self._matrix_state()
@@ -1133,7 +1171,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         mark_cpu()
         viewer = self.server.viewer
         controls = viewer.controls
-        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix', '/blink-skip', '/zones') or controls is None:
+        if self.path not in ('/controls', '/filters', '/imu-filters', '/networks', '/imu-zero', '/led-matrix', '/blink-skip', '/zones', '/positioning') or controls is None:
             self.send_error(404)
             return
         try:
@@ -1161,6 +1199,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 if viewer.set_blink_skip is None:
                     raise RuntimeError('실시간 수신이 시작되면 설정할 수 있습니다.')
                 result = viewer.set_blink_skip(body)
+            elif self.path == '/positioning':
+                result = viewer.set_positioning(body)
             elif self.path == '/zones':
                 result = viewer.set_zones(body)
             elif self.path == '/led-matrix':

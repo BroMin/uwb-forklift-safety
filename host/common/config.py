@@ -17,6 +17,10 @@ from .schedule import schedule_command
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "run.config"
 DEFAULT_RUN_CONFIG = {
     "detection_radii_m": list(DEFAULT_RADII_M),
+    "positioning_mode": "2D",
+    "anchor_height_m": 2.0,
+    "tag_height_m": 1.0,
+    "height_side": "below",
     "multi_processing": True,
     "nn_process": True,
     "dynamic_delay_control": True,
@@ -84,6 +88,10 @@ class RunConfig:
     print_log_console: bool = True
     dynamic_delay_control: bool = True
     detection_radii_m: tuple[float, ...] = DEFAULT_RADII_M
+    positioning_mode: str = "2D"
+    anchor_height_m: float = 2.0
+    tag_height_m: float = 1.0
+    height_side: str = "below"
 
 
 def finite_number(value):
@@ -94,6 +102,23 @@ def finite_number(value):
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def positioning_options(values):
+    """실행 파일과 실시간 설정에서 측위 방식과 지면 기준 높이 [m]를 검증한다."""
+    mode = values.get("positioning_mode", DEFAULT_RUN_CONFIG["positioning_mode"])
+    side = values.get("height_side", DEFAULT_RUN_CONFIG["height_side"])
+    if mode not in ("2D", "2.5D", "3D"):
+        raise ValueError("측위 모드는 2D, 2.5D, 3D 중 하나여야 합니다.")
+    if side not in ("below", "above"):
+        raise ValueError("태그 방향은 below 또는 above여야 합니다.")
+    options = dict(positioning_mode=mode, height_side=side)
+    for key in ("anchor_height_m", "tag_height_m"):
+        height = values.get(key, DEFAULT_RUN_CONFIG[key])
+        if not finite_number(height) or height < 0 or height > 1e6:
+            raise ValueError(f"{key}에는 0~1,000,000 m 사이의 높이를 입력하세요.")
+        options[key] = float(height)
+    return options
 
 
 def load_run_config(path: Path | None = None) -> RunConfig:
@@ -269,4 +294,4 @@ def parse_run_config(config: dict) -> RunConfig:
                      filters=filters, neural_networks=list(networks),
                      imu_filters=list(imu_filters), multi_processing=multi_processing, nn_process=nn_process, led_matrix=led_matrix,
                      dynamic_delay_control=dynamic_delay_control,
-                     detection_radii_m=tuple(z.stopped_m for z in zones))
+                     detection_radii_m=tuple(z.stopped_m for z in zones), **positioning_options(config))

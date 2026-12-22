@@ -32,6 +32,8 @@ class ComputeProcessTests(unittest.TestCase):
         commands.send((6, 'set_blink_skip', {'enabled': True}))
         commands.send((7, 'set_blink_skip', {'enabled': 0}))
         commands.send((8, 'set_blink_skip', {'enabled': False}))
+        commands.send((9, 'set_positioning', dict(mode='2.5D', anchor_height_m=1.2,
+                                                  tag_height_m=.98, height_side='below')))
         now = time.monotonic_ns()
         for mac in (3, 2, 3, 2):
             timing = BlinkTiming(1000, (1200, 1100, 1100, 1100), (0.,)*4, 4)
@@ -73,11 +75,13 @@ class ComputeProcessTests(unittest.TestCase):
         self.assertTrue(replies[5][3]['blink_skip']['enabled'])
         self.assertIsInstance(replies[6][-1], ValueError)
         self.assertFalse(replies[7][3]['blink_skip']['enabled'])
+        self.assertEqual(replies[8][3]['positioning']['mode'], '2.5D')
         detections = [row[1] for row in results if row[0] == 'detection']
         self.assertEqual([mac for mac, _, _ in detections], [3, 2, 3, 2])
         self.assertTrue(all(point is not None for _, _, point in detections))
         results = [row for row in results if row[0] == 'fix']
         self.assertEqual([row[1] for row in results], [3, 2, 3, 2])
+        self.assertTrue(all(row[2][8] == .98 and row[-1][-1]['result'][3] == .98 for row in results))
         self.assertTrue(all(row[-1][-1]['selection'] == ['kalman.py'] for row in results))
         self.assertEqual(sum(method == 'value' and data[0] == 'solve_us' for method, data in values), 4)
         self.assertEqual((ring.finished.value, ring.pending.value), (4, 0))

@@ -340,7 +340,7 @@ class ProcessRuntime:
             v.system_status.worker_samples['nn'] = None
         v.controls = self
         v.blink_status = self.status
-        for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks', 'set_blink_skip'):
+        for method in ('set_filters', 'set_imu_filters', 'zero_imu', 'set_networks', 'set_blink_skip', 'set_positioning'):
             setattr(v, method, partial(self.configure, method))
 
     def snapshot(self):
@@ -491,7 +491,7 @@ class ProcessRuntime:
         if kind == 'reply':
             (number, method, body, result, error), rows, status = args
             self._publish(rows)
-            if not error and method in ('set_filters', 'set_imu_filters'):
+            if not error and method in ('set_filters', 'set_imu_filters', 'set_positioning'):
                 getattr(WebViewer, method)(v, body)
             elif not error and method == 'set_networks':
                 with v._updates:

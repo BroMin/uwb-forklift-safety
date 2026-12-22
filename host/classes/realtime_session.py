@@ -28,6 +28,7 @@ from ..common.sensors import TAG_MAC, SensorLog, parse_tag_period, serial_report
 from ..common.serial import find_uwb_ports, is_tag_role, open_serial_port
 from ..stages.base import Devices, PostProcessor
 from ..stages.defaults import BinaryRecording
+from ..stages.loading import load_stage
 
 
 CIR_MISSING_S = 2.0
@@ -385,6 +386,22 @@ class RealtimeSession:
         self.recent_tags = {TAG_MAC: self.recent}
         self.terminal_fixes = {}
         self.safety = self.viewer.safety
+        self.viewer.on_positioning = self.change_positioning
+
+    def change_positioning(self, config):
+        """Blink 경계에서 모든 태그의 거리 해법만 교체하고 기존 시계 동기화 상태를 유지한다."""
+        estimator = load_stage(config.stages, 'solver').build(config)
+        comparison = load_stage(config.stages, 'solver').build(config) if self.comparison_estimator else None
+        with self.tracker.lock:
+            for tag in self.tracker.by_mac.values():
+                tag.estimate_xy = estimator
+                tag.config = config
+        self.config = config
+        self.comparison_estimator = comparison
+        self.tag_views.clear()
+        self.terminal_fixes.clear()
+        for recent in self.recent_tags.values():
+            recent.clear()
 
     def find_anchors(self, list_ports):
         """list_ports (serial.tools.list_ports)로 설정된 앵커 포트와 태그 연결 정보를 찾는다."""
@@ -438,11 +455,12 @@ class RealtimeSession:
         self.view = self.tag_views.get(mac)
         wall, seq, x, y, d1, dts, rsls = fix[:7]
         timing = fix[7] if len(fix) > 7 else None
+        spatial = dict(z_m=fix[8]) if len(fix) > 8 else {}
         report = None
         if prepared is None:
             comparison = self.estimate_comparison(comparison_ranges)
             if self.postprocessor is not None and np.isfinite(x) and np.isfinite(y):
-                self.process_position(wall, seq, x, y, d1, **tag)
+                self.process_position(wall, seq, x, y, d1, **spatial, **tag)
                 self.tag_views[mac] = self.view
         else:
             comparison, view, report = prepared
@@ -451,12 +469,15 @@ class RealtimeSession:
             self.view = self.tag_views[mac] = view
 
         if self.logger is not None:
-            self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta,
+            metadata = {}
+            if spatial or self.viewer.positioning['revision']:
+                metadata['positioning'] = self.viewer.positioning
+            self.logger.record_fix(wall, seq, x, y, d1, dts, rsls, tr.tag_k, tr.delta, **spatial, **metadata,
                                    comparison=comparison, timing=timing, comparison_ranges=comparison_ranges, **tag)
         filtered = self.viewer.publish_fix(wall, x, y, d1, rsls, seq=seq, dts=dts, delta=tr.delta,
                                            comparison=comparison, comparison_ranges=comparison_ranges,
                                            timing=timing, tag_k=tr.tag_k, view=self.view, blink_imu=blink_imu,
-                                           report=report, **tag)
+                                           report=report, **spatial, **tag)
         if self.logger is not None:
             if filtered is not None:
                 self.filtered_tags.add(mac)
@@ -474,9 +495,11 @@ class RealtimeSession:
             self.terminal_fixes[mac] = x, y, d1, rsls
         return filtered
 
-    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float, *, tag_mac=TAG_MAC) -> None:
+    def process_position(self, wall: float, seq: int, x: float, y: float, d1: float, *, tag_mac=TAG_MAC, z_m=None) -> None:
         """완성된 좌표로 생성한 표시 상태가 바뀌면 실시간 뷰어와 로그에 전달한다."""
         position = dict(wall_s=wall, blink_seq=seq, x=float(x), y=float(y), master_distance_m=float(d1))
+        if z_m is not None:
+            position['z'] = float(z_m)
         if tag_mac != TAG_MAC:
             position['tag_mac'] = tag_mac
         started = time.monotonic_ns() if self.performance is not None else None
@@ -498,15 +521,15 @@ class RealtimeSession:
                 else:
                     self.logger.record_view(wall, view, tag_mac=tag_mac)
 
-    def estimate_comparison(self, ranges: np.ndarray | None) -> tuple[float, float, float] | None:
+    def estimate_comparison(self, ranges: np.ndarray | None) -> tuple[float, ...] | None:
         """직전 Sync로 구한 ranges [m]에서 비교용 x, y, 마스터 거리 [m]를 계산한다."""
         if ranges is None or self.comparison_estimator is None:
             return None
         started = time.monotonic_ns() if self.performance is not None else None
         try:
-            x, y = self.comparison_estimator(ranges)
-            if np.isfinite(x) and np.isfinite(y):
-                return float(x), float(y), float(ranges[0])
+            x, y, *height = self.comparison_estimator(ranges)
+            if np.isfinite(x) and np.isfinite(y) and all(np.isfinite(z) for z in height):
+                return float(x), float(y), float(ranges[0]), *height
         except (ArithmeticError, ValueError, np.linalg.LinAlgError):
             return None
         finally:

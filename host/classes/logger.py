@@ -12,7 +12,7 @@ from threading import Event, Thread
 
 from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
 from .cpu_activity import mark_cpu
-from ..common.binlog import FIX_SLAVES, FIX_TIMING, SAMPLE_INFO, TAG_ID
+from ..common.binlog import FIX_SPATIAL, FIX_SLAVES, FIX_TIMING, SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
@@ -55,17 +55,25 @@ class Logger(SensorLog):
             break
 
     def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *, tag_mac=None,
-                   comparison: tuple[float, float, float] | None = None, timing=None, comparison_ranges=None):
+                   comparison: tuple[float, ...] | None = None, timing=None, comparison_ranges=None,
+                   z_m=None, positioning=None):
         """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
         payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
         if comparison is not None:
-            payload += FIX_COMPARISON.pack(*comparison)
+            payload += FIX_COMPARISON.pack(*comparison[:3])
             if timing is not None and comparison_ranges is not None:
                 payload += FIX_SLAVES.pack(*comparison_ranges[1:])
         if timing is not None:
             payload += FIX_TIMING.pack(timing.tx, *timing.rx, *timing.offsets,
                                        -1 if timing.sync_id is None else timing.sync_id,
                                        *(math.nan if v is None else v for v in timing.fsl_dbm))
+        if positioning is not None or z_m is not None:
+            position = positioning or {}
+            payload += FIX_SPATIAL.pack(b'XYZ1', math.nan if z_m is None else z_m,
+                comparison[3] if comparison is not None and len(comparison) > 3 and comparison[3] is not None else math.nan,
+                position.get('anchor_height_m', 0.), position.get('tag_height_m', 0.),
+                ('2D', '2.5D', '3D').index(position.get('mode', '3D')),
+                int(position.get('height_side') == 'above'), position.get('revision', 0))
         with self.lock:
             if tag_mac is not None:
                 self.write_entry("tag_fix", "", wall, TAG_ID.pack(tag_mac) + payload)

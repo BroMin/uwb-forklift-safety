@@ -3,6 +3,7 @@
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from copy import copy
+from dataclasses import replace
 import csv
 import json
 import math
@@ -86,6 +87,8 @@ class LogPlayback:
         self.motion_lock = Lock()
         self.recalculation = None
         self.config = None
+        # 태그가 바뀌어도 측위 설정은 전체 데이터에 동시에 적용한다.
+        self.positioning_events = []
         self.tags = {TAG_MAC: self}
 
         #[2]: 좌표·IMU는 표본을, CIR과 성능 집계는 파일 위치를 저장
@@ -191,10 +194,12 @@ class LogPlayback:
                     row = fix_fields(record, self.config)
                     self._tag(record.tag_mac).filter_offsets.append((record.wall, offset))
                     rsls = [row[f'rsl_{anchor}'] for anchor in (self.config.master, *self.config.slaves)]
-                    self._tag(record.tag_mac)._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
+                    self._tag(record.tag_mac)._add_fix(
+                        record.wall, row['x'], row['y'], row['d1'], rsls, z_m=row.get('z'),
+                        positioning=row.get('positioning', dict(mode='2D', revision=0)))
                     if 'x_no_prediction' in row:
                         self._tag(record.tag_mac)._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
-                                      row['d1_no_prediction'], rsls, comparison=True)
+                                      row['d1_no_prediction'], rsls, comparison=True, z_m=row.get("z_no_prediction"))
                 elif record.kind == 'imu':
                     tag = self._tag(record.tag_mac)
                     sample = sensor_fields(record)
@@ -241,6 +246,7 @@ class LogPlayback:
                     except (ValueError, RecursionError):
                         continue
         self.imu.update(recovered)
+        self.positioning_events.sort(key=itemgetter(0))
         for tag in self.tags.values():
             tag.points.sort(key=itemgetter(0))
             tag.bad_times.sort()
@@ -271,8 +277,9 @@ class LogPlayback:
             return
         result = data.get('result')
         if result is not None:
-            if (not isinstance(result, list) or len(result) != 3 or
+            if (not isinstance(result, list) or len(result) not in (3, 4) or
                     not all(type(v) in (float, int) and -LIMIT_M < v < LIMIT_M for v in result[:2]) or
+                    (len(result) == 4 and (type(result[3]) not in (float, int) or not math.isfinite(result[3]))) or
                     (result[2] is not None and (type(result[2]) not in (float, int) or not math.isfinite(result[2])))):
                 result = None
         revision = data.get('revision')
@@ -310,6 +317,8 @@ class LogPlayback:
                         # 실행할 코드는 로컬 설정에서만 가져온다.
                         chain.replay_networks = Networks(getattr(config, 'neural_networks', []))
                     history = TagHistory(limit)
+                    if chain:
+                        chain.replay_solver = solver
                     start = 0
                 else:
                     _, start, chain, history = cached
@@ -320,11 +329,20 @@ class LogPlayback:
                             stamp, active, revision, value, observed, _ = rows[i]
                             if i and rows[i-1][1:3] != (active, revision):
                                 history.clear_filtered()
+                            events = tag.positioning_events
+                            point_index = bisect_right(events, stamp, key=itemgetter(0))
+                            position = events[point_index-1][1] if point_index else None
+                            if getattr(history, 'replay_positioning', None) != position:
+                                history.clear_filtered()
+                                history.replay_positioning = position
                             if active:
                                 history.append_filtered(stamp, value, solver=observed)
                     else:
-                        tag._recalculate(chain, history, mac, start, end)
+                        chain = tag._recalculate(chain, history, mac, start, end)
                 tag.recalculation = selection, end, chain, history
+                index = bisect_right(tag.positioning_events, wall, key=itemgetter(0))
+                if index and end and rows[end-1][0] < tag.positioning_events[index-1][0]:
+                    history.clear_filtered()
                 target['filtered'] = list(history._filtered)[-limit:]
                 if target is state:
                     if 'observations' in state and (recorded or chain.solver_keys):
@@ -351,7 +369,23 @@ class LogPlayback:
 
     def _recalculate(self, chain, history, mac, start, end):
         """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
-        def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None):
+        def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None, z_m=None):
+            nonlocal chain
+            events = self.positioning_events
+            index = bisect_right(events, wall, key=itemgetter(0))
+            position = events[index-1][1] if index else dict(mode='2D', revision=0)
+            if getattr(chain, 'replay_positioning', None) != position:
+                configured = replace(chain.config, positioning_mode=position['mode'],
+                                     anchor_height_m=position.get('anchor_height_m', 2.),
+                                     tag_height_m=position.get('tag_height_m', 1.),
+                                     height_side=position.get('height_side', 'below'))
+                networks = getattr(chain, 'replay_networks', None)
+                solver = getattr(chain, 'replay_solver', None)
+                chain = FilterChain(chain.selection, configured, chain.modules, solver=solver)
+                chain.replay_solver = solver
+                chain.replay_networks = networks
+                chain.replay_positioning = position
+                history.clear_filtered()
             inference = None
             sensors = {} if chain.needs_cir else None
             if chain.needs_sensors:
@@ -377,14 +411,15 @@ class LogPlayback:
                 if chain.needs_inference:
                     inference = chain.replay_networks.match(mac, sensors['blink_cir'], replay=True)
             value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
-                              timing=timing, tag_k=tag_k, comparison=comparison, inference=inference)
+                              timing=timing, tag_k=tag_k, comparison=comparison, inference=inference, z_m=z_m)
             observed = (tag_k, delta, chain.solver_ranges.get(mac)) if chain.solver_keys and dts is not None else None
             history.append_filtered(wall, value, solver=observed)
 
         if not self.binary:
-            for wall, x, y, d1, rsl in self.points[start:end]:
-                process(wall, None, x, y, d1, None, 0, () if rsl is None else (rsl,))
-            return
+            for wall, x, y, d1, rsl, *height in self.points[start:end]:
+                process(wall, None, x, y, d1, None, 0, () if rsl is None else (rsl,),
+                        z_m=height[0] if height else None)
+            return chain
         if self.sensor_path.is_symlink():
             raise FileNotFoundError
         with self.sensor_path.open('rb') as stream:
@@ -394,23 +429,33 @@ class LogPlayback:
                 if not entry or (entry[1].kind, entry[1].wall, entry[1].tag_mac) != ('fix', wall, mac):
                     raise ValueError('좌표 로그가 변경됐습니다.')
                 row = fix_fields(entry[1], self.config)
+                comparison = None
+                if 'x_no_prediction' in row:
+                    comparison = (row['x_no_prediction'], row['y_no_prediction'], row['d1_no_prediction'])
+                    if row.get('z_no_prediction') is not None:
+                        comparison += (row['z_no_prediction'],)
                 process(wall, row['seq'], row['x'], row['y'], row['d1'],
                         [row[f'dt_{k}'] for k in self.config.slaves], row['delta'],
                         [row[f'rsl_{k}'] for k in chain.anchors], fix_timing(entry[1]), row['k'],
-                        (row['x_no_prediction'], row['y_no_prediction'], row['d1_no_prediction'])
-                        if 'x_no_prediction' in row else None)
+                        comparison, z_m=row.get('z'))
+        return chain
 
-    def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
+    def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False, z_m=None, positioning=None):
         """공통 지도 범위와 신호 세기 표시 규칙을 적용해 좌표를 보관한다."""
         if not math.isfinite(wall):
             return
+        if positioning is not None:
+            if not self.positioning_events or self.positioning_events[-1][1] != positioning:
+                self.positioning_events.append((wall, positioning))
+            elif wall < self.positioning_events[-1][0]:
+                self.positioning_events[-1] = (wall, positioning)
         if not (abs(x) < LIMIT_M and abs(y) < LIMIT_M):
             (self.comparison_bad_times if comparison else self.bad_times).append(wall)
             return
         if d1 is not None and not math.isfinite(d1):
             d1 = None
         rsl = min((value for value in rsls if math.isfinite(value)), default=None)
-        (self.comparison if comparison else self.points).append((wall, x, y, d1, rsl))
+        (self.comparison if comparison else self.points).append((wall, x, y, d1, rsl) + ((z_m,) if z_m is not None else ()))
 
     def _read_fixes(self, path):
         """CSV에서 유효한 좌표와 표시 범위를 벗어난 시각을 읽는다.
@@ -427,14 +472,27 @@ class LogPlayback:
             rsl_fields = [name for name in rows.fieldnames if name.startswith('rsl_')]
             for row in rows:
                 try:
+                    if row.get('kind') and row['kind'] != 'fix':
+                        continue
                     wall = float(row['wall'])
                     x, y = float(row['x']), float(row['y'])
+                    z = None
+                    mode = row.get('positioning_mode') or '2D'
+                    settings = dict(mode='2D', revision=0) if 'positioning_mode' in row else None
+                    if mode in ('2.5D', '3D'):
+                        z = float(row.get('z', ''))
+                        anchor, tag = float(row.get('anchor_height_m', '')), float(row.get('tag_height_m', ''))
+                        if not all(math.isfinite(v) and v >= 0 for v in (z, anchor, tag)):
+                            continue
+                        settings = dict(mode=mode, revision=int(row.get('positioning_revision') or 0),
+                                        anchor_height_m=anchor, tag_height_m=tag, height_side=row.get('height_side'))
                     d1   = float(row['d1']) if row.get('d1') else None
                     rsls = [float(row[name]) for name in rsl_fields if row.get(name)]
                 except (ValueError, TypeError):
                     continue
-                self._add_fix(wall, x, y, d1, rsls)
+                self._add_fix(wall, x, y, d1, rsls, z_m=z, positioning=settings)
         self.points.sort(key=itemgetter(0))
+        self.positioning_events.sort(key=itemgetter(0))
         self.bad_times.sort()
 
     def _index_sensors(self, path):
@@ -505,10 +563,13 @@ class LogPlayback:
             if end:
                 latest[mac] = item.points[end-1]
             if all_tags and item is not tag:
-                row = dict(pts=item.points[max(0, end-limit):end])
+                events = item.positioning_events
+                index = bisect_right(events, wall, key=itemgetter(0))
+                cutoff = events[index-1][0] if index else -math.inf
+                row = dict(pts=[p for p in item.points[max(0, end-limit):end] if p[0] >= cutoff])
                 if options.get('include_comparison'):
                     n = bisect_right(item.comparison, wall, key=itemgetter(0))
-                    row['comparison'] = item.comparison[max(0, n-limit):n]
+                    row['comparison'] = [p for p in item.comparison[max(0, n-limit):n] if p[0] >= cutoff]
                 state.setdefault('other_trails', {})[mac] = row
         state.update(tags=sorted(self.tags), tag_mac=tag_mac if tag_mac in self.tags else TAG_MAC, latest_tags=latest)
         return state
@@ -608,6 +669,12 @@ class LogPlayback:
             'cir':         latest,
             'signal':      signal,
         }
+        events = self.positioning_events
+        index = bisect_right(events, wall, key=itemgetter(0))
+        state['positioning'] = events[index-1][1] if index else dict(mode='2D', revision=0)
+        if index:
+            cutoff = events[index-1][0]
+            state['pts'] = [row for row in state['pts'] if row[0] >= cutoff]
         if include_observations:
             state['observations'] = observations
         if include_anchor_imu:
@@ -625,7 +692,8 @@ class LogPlayback:
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
-            state.update(comparison=self.comparison[max(0, end - limit):end],
+            cutoff = events[index-1][0] if index else -math.inf
+            state.update(comparison=[row for row in self.comparison[max(0, end - limit):end] if row[0] >= cutoff],
                          comparison_twr=twr_window(self.comparison, wall),
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
         if include_performance:

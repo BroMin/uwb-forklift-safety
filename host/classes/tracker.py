@@ -37,7 +37,7 @@ class Tracker:
             tag_k (float)          — 마스터와 태그 사이의 왕복 측정량 보정값 [m]
             delta (float)          — 슬레이브 거리차에 더할 보정값 [m]
             config (RunConfig)     — 마스터, 슬레이브 순서, 앵커 좌표 [m]
-            estimate_xy (callable) — 마스터·슬레이브 순서의 거리 배열 [m]을 (x, y) [m]로 변환하는 함수
+            estimate_xy (callable) — 마스터·슬레이브 순서의 거리 배열 [m]을 (x, y[, z]) [m]로 변환하는 함수
             synchronizer (Synchronizer | None) — 시계 보정 구현
             performance (Performance | None) — 시간 체크포인트 수집기
             compare_prediction (bool) — 직전 Sync 오프셋으로 비교용 거리도 계산할지 여부
@@ -447,7 +447,7 @@ class Tracker:
                for name, rx, offset in zip(self.slaves, rx_times[1:], offsets[1:])]
         ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
         started = time.monotonic_ns() if start is not None else None
-        x, y = self.estimate_xy(ranges)
+        x, y, *height = self.estimate_xy(ranges)
         if started is not None:
             finished = time.monotonic_ns()
             if self.performance is not None:
@@ -458,7 +458,7 @@ class Tracker:
                 self.metrics.value('solve_us', (finished - started) / 1000, seq=gm & 255)
         comparison = self._comparison_ranges(timing, previous) if previous else None
         self.stat['fix'] += 1
-        return (wall, gm & 255, x, y, d1, dts, rsls, timing), comparison
+        return (wall, gm & 255, x, y, d1, dts, rsls, timing, *height), comparison
 
     def _comparison_ranges(self, timing, previous):
         """같은 Blink의 수신 시각과 동기화할 때 보관한 직전 오프셋으로 비교 거리 [m]를 구한다."""
