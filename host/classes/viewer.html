@@ -92,7 +92,7 @@ body{margin:0;background:var(--page);color:var(--text);font:14px system-ui,sans-
 #matrix-manual{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 5px;margin-top:10px}
 #matrix-manual label{flex-direction:column;gap:4px;font-size:12px}
 #matrix-manual select{width:100%;min-width:0}
-#matrix-manual button{grid-column:1/-1}
+#matrix-manual button{grid-column:2;grid-row:2}
 #matrix-controls :is(select,button,input){cursor:pointer}
 #matrix-message{display:block;color:var(--secondary);font-size:12px;margin-top:6px}
 #matrix-stale{display:block;color:var(--warn);font-size:12px;line-height:1.5;word-break:keep-all}
@@ -703,15 +703,17 @@ function drawMatrix(canvas,sectors){
   }
   for(let y=0;y<MATRIX.height;y++)for(let x=0;x<MATRIX.width;x++){
     const sector=MATRIX.pixels[y*MATRIX.width+x];
-    ctx.fillStyle=sector<0?palette.off:palette[sectors[sector]]??palette.unknown;
+    ctx.fillStyle=palette[sectors[sector]]??palette.unknown;
     ctx.fillRect(x*5,y*5,4,4);
   }
 }
 const matrixControls=document.getElementById('matrix-controls'), matrixAuto=document.getElementById('matrix-auto');
 const matrixManual=document.getElementById('matrix-manual'), matrixMessage=document.getElementById('matrix-message');
-for(const [i,name] of ['전방 좌','정면','전방 우','후방 좌','정후방','후방 우'].entries()){
+for(const [i,name] of MATRIX.directions.entries()){
   const label=document.createElement('label'), select=document.createElement('select');
   label.textContent=name;
+  const [row,col]=[[1,1],[1,2],[1,3],[3,1],[3,2],[3,3],[2,1],[2,3]][i];
+  label.style.gridRow=row; label.style.gridColumn=col;
   for(const [value,text] of [['off','소등'],['green','초록'],['yellow','노랑'],['red','빨강']])select.add(new Option(text,value));
   select.onchange=()=>sendMatrix({sector:i,color:select.value});
   label.append(select); matrixManual.append(label);
@@ -1412,8 +1414,9 @@ function drawZones(P){
     const outer=zoneSettings.findIndex(z=>z.toggle.checked);
     if(outer>=0){
       mc.strokeStyle=colors[outer]+'99'; mc.fillStyle=colors[outer]; mc.lineWidth=1;
-      for(const degrees of [-150,-90,-30,30,90,150]){
-        const a=degrees*Math.PI/180, c=Math.cos(a), s=Math.sin(a);
+      const step=2*Math.PI/MATRIX.directions.length;
+      for(let i=0;i<MATRIX.directions.length;i++){
+        const a=(i+.5)*step, c=Math.cos(a), s=Math.sin(a);
         const radius=([major,minor])=>1/Math.sqrt(c*c/(major*major)+s*s/(minor*minor));
         const point=r=>P(centroid[0]+r*(zoneCos*c-zoneSin*s),centroid[1]+r*(zoneSin*c+zoneCos*s));
         zoneSettings.forEach((zone,i)=>{

@@ -1,4 +1,4 @@
-"""실제 GPIO 없이 Pi 4 드라이버의 6구역과 프레임 교체를 확인한다."""
+"""실제 GPIO 없이 Pi 4 드라이버의 8구역과 프레임 교체를 확인한다."""
 import sys
 from types import SimpleNamespace
 import unittest
@@ -39,13 +39,19 @@ class Pi4DisplayTests(unittest.TestCase):
         self.driver.update(FIXED_PATTERN)
         expected = {
             (offset % 64, offset // 64): COLORS[FIXED_PATTERN[index]]
-            for offset, index in enumerate(PIXEL_MAP) if index >= 0
+            for offset, index in enumerate(PIXEL_MAP)
         }
         actual = {call.args[:2]: call.args[2:] for call in self.back.SetPixel.call_args_list}
         self.assertEqual(actual, expected)
         self.back.Clear.assert_called_once_with()
         self.matrix.SwapOnVSync.assert_called_once_with(self.back)
         self.assertIs(self.driver.canvas, self.front)
+
+    def test_solid_yellow_fills_panel(self):
+        self.driver.update(("yellow",) * 8)
+        calls = self.back.SetPixel.call_args_list
+        self.assertEqual(len(calls), 2048)
+        self.assertTrue(all(call.args[2:] == COLORS["yellow"] for call in calls))
 
     def test_invalid_frame_does_not_clear_or_swap(self):
         with self.assertRaises(ValueError):

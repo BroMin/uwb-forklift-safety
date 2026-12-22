@@ -1,4 +1,4 @@
-"""Pi 4·5 LED 매트릭스의 여섯 구역 색상을 1초마다 바꾼다."""
+"""Pi 4·5 LED 매트릭스의 여덟 구역 색상을 1초마다 바꾼다."""
 
 import argparse
 import time
@@ -10,9 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from display import open_display
 
 COLORS = ("GREEN", "YELLOW", "RED")
-ZONE_NAMES = ("LEFT FRONT", "FRONT", "RIGHT FRONT", "LEFT REAR", "REAR", "RIGHT REAR")
+ZONE_NAMES = ("LEFT FRONT", "FRONT", "RIGHT FRONT", "LEFT REAR", "REAR", "RIGHT REAR", "LEFT", "RIGHT")
 INTERVAL = 1.0
-previous_colors = [None] * 6
+previous_colors = [None] * 8
 
 
 def update_random_zones(driver):
@@ -36,7 +36,7 @@ def main():
     driver = open_display()
     deadline = time.monotonic() + args.seconds if args.seconds is not None else float("inf")
     try:
-        print("Random 6-zone display running")
+        print("Random 8-zone display running")
         print("Ctrl+C to exit")
         while (remaining := deadline - time.monotonic()) > 0:
             update_random_zones(driver)

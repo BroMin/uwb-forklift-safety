@@ -1,4 +1,4 @@
-"""동일 Blink의 계산 결과, 6구역 전달과 출력 실패를 실장비 없이 확인한다."""
+"""동일 Blink의 계산 결과, 8구역 전달과 출력 실패를 실장비 없이 확인한다."""
 
 from collections import deque
 from contextlib import closing, redirect_stderr
@@ -30,7 +30,8 @@ class SafetyTests(unittest.TestCase):
         # Rotate the default board by +90 degrees and translate its center to (10, 20).
         board = {name: (10 - (y + .225), 20 + (x + .25))
                  for name, (x, y) in CONFIG.anchor_positions_m.items()}
-        for angle, sector in ((0, 1), (60, 0), (120, 3), (180, 4), (-120, 5), (-60, 2)):
+        for angle, sector in ((0, 1), (45, 0), (90, 6), (135, 3),
+                              (180, 4), (-135, 5), (-90, 7), (-45, 2)):
             with self.subTest(angle=angle):
                 manager = SafetyManager(board)
                 theta = radians(angle)
@@ -40,7 +41,7 @@ class SafetyTests(unittest.TestCase):
                 self.assertAlmostEqual(observation[2][1], sin(theta))
                 manager.observe(observation)
                 sectors, stale = manager.evaluate(10., zone_state(None, None)['axes_m'])
-                expected = ['off'] * 6
+                expected = ['off'] * 8
                 expected[sector] = 'red'
                 self.assertEqual(sectors, tuple(expected))
                 self.assertEqual(stale, ())
@@ -62,7 +63,7 @@ class SafetyTests(unittest.TestCase):
         manager.observe((4, 10., (0., -2.)))
         sectors, stale = manager.evaluate(10., axes)
         self.assertEqual(sectors[1], 'yellow')
-        self.assertEqual(sectors[2], 'red')
+        self.assertEqual(sectors[7], 'red')
         self.assertEqual(stale, ())
         manager.observe((3, 11., None))
         self.assertEqual(manager.evaluate(11.99, axes), (sectors, ()))
@@ -118,7 +119,7 @@ class SafetyTests(unittest.TestCase):
             for _ in range(2):
                 ProcessRuntime._publish(output, [('detection', (2, time.time(), (1., 0.)))])
             self.assertEqual(driver.update.call_count, 2)  # 시작 시 소등과 변경 1회
-            expected = ('off', 'red', 'off', 'off', 'off', 'off')
+            expected = ('off', 'red') + ('off',) * 6
             driver.update.assert_called_with(expected)
             with urlopen(f'http://127.0.0.1:{viewer.port}/data?after=-1', timeout=3) as response:
                 state = json.load(response)['led_matrix']
@@ -164,7 +165,7 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(viewer.matrix.state['sectors'][1], 'green')
                 state = viewer.set_matrix({'auto': True})['led_matrix']
                 self.assertEqual(state['stale_macs'], ())
-                self.assertEqual(state['sectors'], ('off',)*6)
+                self.assertEqual(state['sectors'], ('off',)*8)
 
     def test_manual_matrix_and_auto_restore(self):
         controls = SimpleNamespace(access_code="test")
@@ -194,32 +195,32 @@ class SafetyTests(unittest.TestCase):
             manual = post({'auto': False})
             self.assertFalse(manual['auto'])
             self.assertTrue(manual['connected'])
-            self.assertEqual(manual['sectors'], ['off'] * 6)
+            self.assertEqual(manual['sectors'], ['off'] * 8)
             for i, color in enumerate(FIXED_PATTERN):
                 state = post({'sector': i, 'color': color})
             driver.update.assert_called_with(FIXED_PATTERN)
             self.assertEqual(state['sectors'], list(FIXED_PATTERN))
-            self.assertEqual(state['revision'], manual['revision'] + 6)
+            self.assertEqual(state['revision'], manual['revision'] + 8)
             previous = driver.update.call_count
-            viewer.publish_matrix(('red',) * 6)
+            viewer.publish_matrix(('red',) * 8)
             self.assertEqual(driver.update.call_count, previous)
             self.assertEqual(viewer.snapshot()['led_matrix']['sectors'], FIXED_PATTERN)
             post({'clear': True})
-            driver.update.assert_called_with(('off',) * 6)
+            driver.update.assert_called_with(('off',) * 8)
             post({'auto': True})
-            driver.update.assert_called_with(('red',) * 6)
+            driver.update.assert_called_with(('red',) * 8)
             self.assertTrue(viewer.snapshot()['led_matrix']['auto'])
 
     def test_manual_preview_validation(self):
         panel = MatrixOutput()
         panel.control({'auto': False})
-        for invalid in (None, {'auto': 1}, {'clear': 1}, {'sector': 6, 'color': 'red'},
+        for invalid in (None, {'auto': 1}, {'clear': 1}, {'sector': 8, 'color': 'red'},
                         {'sector': False, 'color': 'off'}, {'sector': 1, 'color': 'unknown'},
                         {'sector': 1, 'color': 'green', 'auto': False}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 panel.control(invalid)
         self.assertFalse(panel.state['connected'])
-        self.assertEqual(panel.state['sectors'], ('off',) * 6)
+        self.assertEqual(panel.state['sectors'], ('off',) * 8)
         self.assertEqual(panel.control({'sector': 2, 'color': 'green'})['sectors'][2], 'green')
 
     def test_unsupported_and_disconnected_panel_leave_preview_available(self):

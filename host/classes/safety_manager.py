@@ -1,9 +1,9 @@
-"""태그별 최종 측위 좌표를 차량 기준으로 변환하고 6방향 탐지 표시를 합친다."""
+"""태그별 최종 측위 좌표를 차량 기준으로 변환하고 8방향 탐지 표시를 합친다."""
 
 from dataclasses import dataclass
 from math import hypot, isfinite
 
-from display.base import sector_index
+from display.base import SECTOR_COUNT, sector_index
 from ..networks import Result
 
 
@@ -67,7 +67,7 @@ class SafetyManager:
     def evaluate(self, now_s, axes_m):
         """태그별 미확인 시 마지막 표시를 유지하고 같은 방향에서는 가장 높은 단계를 쓴다."""
         stale = []
-        levels = [0] * 6
+        levels = [0] * SECTOR_COUNT
         for mac, (wall, point) in self.positions.items():
             if now_s - wall >= self.STALE_S:
                 stale.append(mac)
@@ -76,5 +76,5 @@ class SafetyManager:
             if mac in self.indications:
                 sector, level = self.indications[mac]
                 levels[sector] = max(levels[sector], level)
-        colors = tuple(self.COLORS[level] for level in levels) if self.indications else ('unknown',) * 6
+        colors = tuple(self.COLORS[level] for level in levels) if self.indications else ('unknown',) * SECTOR_COUNT
         return colors, tuple(sorted(stale))

@@ -1,4 +1,4 @@
-"""Pi 4·5 LED 매트릭스의 여섯 구역을 고정 색상으로 점등한다."""
+"""Pi 4·5 LED 매트릭스의 여덟 구역을 고정 색상으로 점등한다."""
 
 import argparse
 import time
@@ -11,7 +11,7 @@ from display.base import FIXED_PATTERN
 
 
 def draw_zones(driver):
-    """전방과 후방의 여섯 구역에 지정한 색을 표시한다."""
+    """여덟 방향에 지정한 색을 표시한다."""
     driver.update(FIXED_PATTERN)
 
 
@@ -25,7 +25,7 @@ def main():
     driver = open_display()
     try:
         draw_zones(driver)
-        print("Fixed 6-zone display running")
+        print("Fixed 8-zone display running")
         print("Ctrl+C to exit")
         if args.seconds is None:
             while True:

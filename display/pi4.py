@@ -25,12 +25,11 @@ class Pi4Display:
         self.canvas = self.matrix.CreateFrameCanvas()
 
     def update(self, sectors):
-        """6구역을 모두 그린 후 수직 동기 시점에 한 프레임으로 표시한다."""
+        """8구역을 모두 그린 후 수직 동기 시점에 한 프레임으로 표시한다."""
         validate_sectors(sectors)
         self.canvas.Clear()
         for offset, index in enumerate(PIXEL_MAP):
-            if index >= 0:
-                self.canvas.SetPixel(offset % WIDTH, offset // WIDTH, *COLORS[sectors[index]])
+            self.canvas.SetPixel(offset % WIDTH, offset // WIDTH, *COLORS[sectors[index]])
         self.canvas = self.matrix.SwapOnVSync(self.canvas)
 
     def close(self):

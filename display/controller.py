@@ -4,14 +4,15 @@ import sys
 from threading import Lock
 
 from . import open_display
-from .base import WIDTH, HEIGHT, PIXEL_MAP, COLORS, validate_sectors
+from .base import DIRECTIONS, SECTOR_COUNT, WIDTH, HEIGHT, PIXEL_MAP, COLORS, validate_sectors
 
 
 # 패널 배선의 G/B 교환을 화면용 RGB로 되돌린다.
 LAYOUT = dict(width=WIDTH, height=HEIGHT, pixels=list(PIXEL_MAP),
+              directions=DIRECTIONS,
               colors={k: (r, g, b) for k, (r, b, g) in COLORS.items()})
-UNKNOWN = ('unknown',) * 6
-OFF = ('off',) * 6
+UNKNOWN = ('unknown',) * SECTOR_COUNT
+OFF = ('off',) * SECTOR_COUNT
 
 
 class MatrixOutput:
@@ -41,7 +42,7 @@ class MatrixOutput:
             return self.state['auto'] and self._apply(sectors, True)
 
     def control(self, body: dict) -> dict:
-        """자동 모드를 전환하거나 전방 좌측부터 0~5번 구역 중 하나를 수동 변경한다."""
+        """자동 모드를 전환하거나 전방 좌측부터 0~7번 구역 중 하나를 수동 변경한다."""
         if not isinstance(body, dict):
             raise ValueError('LED 제어 요청 형식이 잘못됐습니다.')
         with self._lock:
@@ -53,7 +54,7 @@ class MatrixOutput:
             if body.keys() == {'clear'} and body['clear'] is True:
                 sectors = OFF
             elif (body.keys() == {'sector', 'color'} and type(body['sector']) is int
-                  and 0 <= body['sector'] < 6 and body['color'] in ('off', 'green', 'yellow', 'red')):
+                  and 0 <= body['sector'] < SECTOR_COUNT and body['color'] in ('off', 'green', 'yellow', 'red')):
                 colors = list(self.state['sectors'])
                 colors[body['sector']] = body['color']
                 sectors = tuple(colors)
