@@ -29,7 +29,7 @@ class SolverFrame:
     positions_m: tuple[tuple[float, ...], ...]
     ranges_m: tuple[float, ...]
     rsl_dbm: tuple[float, ...]
-    xy_m: tuple[float, float]
+    xy_m: tuple[float, ...]  # 2D는 (x, y), 공간 모드는 (x, y, z)
     master_distance_m: float | None
     sensors: dict | None = None
     weights: tuple[float, ...] = ()
@@ -40,6 +40,10 @@ class SolverFrame:
     timing: BlinkTiming | None = None
     tag_k_m: float | None = None
     ant_delay_m: float | None = None
-    comparison: tuple[float, float, float] | None = None
+    comparison: tuple[float, ...] | None = None
     # needs_inference=True인 레이어에만 모델 ID → 앵커 → Result를 전달한다.
     inference: dict | None = None
+
+    positioning_mode: str = "2D"
+    anchor_height_m: float = 0.
+    height_side: str = "below"

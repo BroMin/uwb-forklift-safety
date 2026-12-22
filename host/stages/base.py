@@ -69,11 +69,12 @@ class Solver(ABC):
 
     @abstractmethod
     def build(self, config: RunConfig) -> Callable:
-        """config의 앵커 지오메트리로 거리 배열 [m]을 X·Y 좌표 [m]로 바꾸는 함수를 반환한다."""
+        """config의 앵커 지오메트리로 거리 배열 [m]을 XY 또는 XYZ 좌표 [m]로 바꾸는 함수를 반환한다."""
 
     def build_filtered(self, config: RunConfig) -> Callable:
         """거리 필터 출력을 한 번에 풀고, 변경 없는 관측은 비교용 기본 해를 재사용한다."""
-        estimates = {}
+        estimates, weighted = {}, {}
+        spatial = getattr(config, "positioning_mode", "2D") != "2D"
 
         def solve(frame):
             if not frame.ranges_m:
@@ -95,7 +96,13 @@ class Solver(ABC):
                 raise ValueError('앵커별 가중치 오류')
             positions = tuple(frame.positions_m[i] for i in keys)
             weights = tuple(frame.weights[i] for i in keys)
-            point = weighted_xy(positions, ranges, weights, frame.xy_m)
+            if spatial:
+                from ..common.positioning import make_spatial_solver
+                if keys not in weighted:
+                    weighted[keys] = make_spatial_solver(positions, config)
+                point = weighted[keys](ranges, weights)
+            else:
+                point = weighted_xy(positions, ranges, weights, frame.xy_m)
             if point is None:
                 return frame, '불안정한 해'
             if dist(point, frame.xy_m) > self.max_correction_m:

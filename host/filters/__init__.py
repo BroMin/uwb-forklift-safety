@@ -69,6 +69,8 @@ class FilterChain:
     """한 설정의 태그별 모듈과 호출 통계를 관리한다. 기본 측위 결과는 변경하지 않는다."""
 
     def __init__(self, selection, config, modules, *, solver=None, performance=None):
+        self.config = config
+        self.spatial = getattr(config, "positioning_mode", "2D") != "2D"
         self.performance = performance
         self.solver_keys, self.position_keys = filter_groups(selection, modules)
         self.selection = self.solver_keys + self.position_keys
@@ -171,8 +173,9 @@ class FilterChain:
         return result
 
     def run(self, mac, wall, seq, x, y, d1, dts, delta, rsls, sensors=None, *,
-            timing=None, tag_k=None, comparison=None, inference=None):
-        """보정된 관측 한 건을 순서대로 처리해 (x, y, 마스터 거리)[m] 또는 None을 반환한다."""
+            timing=None, tag_k=None, comparison=None, inference=None, z_m=None):
+        """보정된 관측 한 건을 순서대로 처리해 (x, y, 마스터 거리[, z])[m] 또는 None을 반환한다."""
+        coordinates = (x, y, z_m) if self.spatial else (x, y)
         stage = '입력'
         self.solver_ranges.pop(mac, None)
         try:
@@ -184,10 +187,13 @@ class FilterChain:
             #[1]: Solver 필터링. 사용자가 지정한 순서를 유지하고 관측이 바뀐 구간만 다시 푼다.
             if self.solver_keys or self.legacy_keys:
                 ranges = () if dts is None else (d1, *(d1 + dt * CNT_M + delta for dt in dts))
-                frame = SolverFrame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), (x, y),
+                frame = SolverFrame(mac, wall, seq, self.anchors, self.positions, ranges, tuple(rsls), coordinates,
                                     d1, sensors, original_ranges_m=ranges, tdoa_counts=tuple(dts) if dts is not None else (),
                                     timing=timing, tag_k_m=tag_k, ant_delay_m=delta if dts is not None else None,
-                                    comparison=comparison, inference=inference)
+                                    comparison=comparison, inference=inference,
+                                    positioning_mode=getattr(self.config, "positioning_mode", "2D"),
+                                    anchor_height_m=getattr(self.config, "anchor_height_m", 0.),
+                                    height_side=getattr(self.config, "height_side", "below"))
                 for key in ('cir_wls.py', 'nlos_wls.py', 'range_ekf.py'):
                     if key in self.instances[mac]:
                         self.instances[mac][key].status = None
@@ -206,14 +212,14 @@ class FilterChain:
                             base is None or frame.ranges_m != base.ranges_m or frame.weights != base.weights or
                             (frame.accepted or all_used) != (base.accepted or all_used)):
                         frame = self._solve(frame)
-                (x, y), d1, sensors = frame.xy_m, frame.master_distance_m, frame.sensors
+                coordinates, d1, sensors = frame.xy_m, frame.master_distance_m, frame.sensors
                 if self.solver_keys and frame.ranges_m:
                     used = frame.accepted or (True,) * len(frame.ranges_m)
                     self.solver_ranges[mac] = tuple(float(d) if ok and isfinite(d) else None
                                                     for d, ok in zip(frame.ranges_m, used))
 
             #[2]: 측위 결과 필터링. 새 좌표 모듈에는 앵커별 관측을 넘기지 않는다.
-            point = PositionFrame(mac, wall, seq, (x, y), d1, sensors, inference)
+            point = PositionFrame(mac, wall, seq, coordinates, d1, sensors, inference)
             for stage in self.position_keys:
                 if stage not in self.legacy_keys:
                     point = self._process(stage, point)
@@ -229,15 +235,31 @@ class FilterChain:
                     # 기존 사용자 모듈에서 좌표 단계에 거리만 바꾸던 동작을 유지한다.
                     if frame.xy_m == previous.xy_m:
                         if self.legacy_solver is None:
-                            self.legacy_solver = make_xy_solver(self.positions)
+                            if self.spatial:
+                                from ..common.positioning import make_spatial_solver
+                                self.legacy_solver = make_spatial_solver(self.positions, self.config)
+                            else:
+                                self.legacy_solver = make_xy_solver(self.positions)
                         frame = replace(frame, xy_m=tuple(self.legacy_solver(np.asarray(frame.ranges_m, dtype=float))))
                     frame = replace(frame, master_distance_m=frame.ranges_m[0])
                 point = PositionFrame(mac, wall, seq, frame.xy_m, frame.master_distance_m, frame.sensors, inference)
-            x, y = map(float, point.xy_m)
+            values = tuple(map(float, point.xy_m))
+            if len(values) != (3 if self.spatial else 2) or not all(map(isfinite, values)):
+                raise ValueError('좌표 차원 또는 값 오류')
+            if self.spatial:
+                z = values[2]
+                if self.config.positioning_mode == "2.5D":
+                    z = self.config.tag_height_m
+                elif self.config.height_side == "below":
+                    z = min(self.config.anchor_height_m, max(0., z))
+                else:
+                    z = max(self.config.anchor_height_m, z, 0.)
+                values = (*values[:2], z)
+            x, y = values[:2]
             distance = None if point.master_distance_m is None else float(point.master_distance_m)
-            if not isfinite(x) or not isfinite(y) or (distance is not None and not isfinite(distance)):
+            if distance is not None and not isfinite(distance):
                 raise ValueError('유한하지 않은 측위 결과')
-            return x, y, distance
+            return (x, y, distance, values[2]) if self.spatial else (x, y, distance)
         except Exception as error:
             self.instances.pop(mac, None)
             title = self.modules[stage][0] if stage in self.modules else stage

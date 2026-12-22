@@ -14,7 +14,7 @@ class PositionFrame:
     tag_mac: int
     wall_s: float
     blink_seq: int | None
-    xy_m: tuple[float, float]
+    xy_m: tuple[float, ...]  # 2D는 (x, y), 공간 모드는 (x, y, z)
     master_distance_m: float | None
     sensors: dict | None = None
     # needs_inference=True인 레이어에만 모델 ID → 앵커 → Result를 전달한다.
