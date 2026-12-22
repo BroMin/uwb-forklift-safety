@@ -177,9 +177,26 @@ canvas[tabindex]:active{cursor:grabbing}
 #comparison-status:not(:empty){display:block;margin-top:6px;color:var(--muted)}
 #map-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
 #map-controls label{display:flex;align-items:center;gap:5px}
-#zone-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:13px;
+#zone-container{container-type:inline-size}
+#zone-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 8px;align-items:center;font-size:13px;line-height:18px;
   padding:7px 9px;margin-bottom:7px;background:var(--panel);border:1px solid var(--border);border-radius:6px}
-#zone-strip label{display:flex;align-items:center;gap:5px;cursor:pointer}
+#zone-strip label{display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}
+#zone-strip>label:first-child{grid-area:1 / 1}
+#zone-speed{grid-area:1 / 2 / 2 / 4;justify-self:end;color:var(--secondary);white-space:nowrap}
+#zone-strip>label:not(:first-child){grid-row:2;flex-wrap:wrap;gap:0 4px;min-width:0}
+#zone-strip label output{flex-basis:100%;white-space:nowrap}
+@container (max-width: 329px){
+  #zone-strip{font-size:12px;column-gap:4px;padding-inline:5px}
+}
+@container (min-width: 540px){
+  #zone-strip>label:not(:first-child){flex-wrap:nowrap}
+  #zone-strip label output{flex-basis:auto}
+}
+@container (min-width: 740px){
+  #zone-strip{grid-template-columns:auto repeat(3,minmax(0,1fr)) 10em}
+  #zone-strip>label:not(:first-child){grid-row:1}
+  #zone-speed{grid-column:5}
+}
 #zone-strip input{margin:0;accent-color:var(--zone,var(--accent))}
 #zone-strip output{font-variant-numeric:tabular-nums}
 #zone-strip label:has(:disabled){opacity:.5}
@@ -190,7 +207,6 @@ canvas[tabindex]:active{cursor:grabbing}
 #zone-editor input{width:4.4em;background:var(--control);border:1px solid var(--outline);border-radius:4px;color:inherit;padding:3px 4px;font:inherit}
 #zone-editor button{background:var(--control);border:1px solid var(--outline);border-radius:4px;color:inherit;padding:3px 8px;font:inherit;cursor:pointer}
 #zone-editor output{color:var(--message)}
-#zone-speed{margin-left:auto;color:var(--secondary)}
 #zone-speed.unknown{color:var(--message)}
 #trail-controls{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--secondary)}
 #trail-slider{flex:1;min-width:0;max-width:260px;accent-color:var(--accent)}
@@ -462,9 +478,11 @@ b{font-weight:500;color:var(--strong)}
       <label>원점 <select id=map-origin><option value=config>설정 원점</option><option value=centroid>앵커 중심</option></select></label>
       <button type=button id=reset-map>보기 초기화</button>
     </div>
-    <div id=zone-strip role=group aria-label="속력에 따른 탐지 구역">
-      <label><input id=show-zones type=checkbox checked>탐지 구역</label>
-      <output id=zone-speed title="보드 속력에 따라 탐지 경계 확장 · 체크박스는 지도 표시만 변경"></output>
+    <div id=zone-container>
+      <div id=zone-strip role=group aria-label="속력에 따른 탐지 구역">
+        <label><input id=show-zones type=checkbox checked>탐지 구역</label>
+        <output id=zone-speed title="보드 속력에 따라 탐지 경계 확장 · 체크박스는 지도 표시만 변경"></output>
+      </div>
     </div>
     <form id=zone-editor hidden>
       <span>기본 반경 (m)</span>
