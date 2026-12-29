@@ -9,6 +9,8 @@ from host.classes.tracker import Tracker
 from host.common.config import RunConfig, parse_run_config
 from host.common.constants import PI_GROUPS
 from host.common.positioning import prepare_positioning
+from host.filters import load_filters
+from host.filters.imu import load_imu_filters
 
 from .loading import STAGES, load_stage, load_stages, stage_reference
 
@@ -28,6 +30,8 @@ def start_realtime(args, config: RunConfig, started_ns: int):
     """run.config로 시작 단계를 구성하고 모드와 앵커 배치를 확인한 뒤 수신을 시작한다."""
     #[1]: 연결 전에 모든 교체 모듈의 계약을 확인
     stages = load_stages(config.stages, host_performance_monitor=config.host_performance_monitor)
+    filter_modules = load_filters(config.filters)
+    imu_modules = load_imu_filters(config.imu_filters)
     performance = stages.get('performance')
     if performance is not None:
         performance.checkpoint('program_start', started_ns)
@@ -55,12 +59,13 @@ def start_realtime(args, config: RunConfig, started_ns: int):
     options['slaves'] = list(config.slaves)
     options['stages'] = {name: stage_reference(config.stages, name) for name in STAGES}
     config = parse_run_config(options)
-    tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, positioner=stages['positioning'])
+    tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, solver=stages['solver'])
 
     #[4]: 같은 관측을 동기화·측위·성능 측정·기록 모듈로 전달
     tracker = Tracker(tag_k, delta, config, estimate_xy, synchronizer=stages['synchronization'],
                       performance=performance, compare_prediction=True)
-    comparison_estimator = load_stage(config.stages, 'positioning').build(config)
+    comparison_estimator = load_stage(config.stages, 'solver').build(config)
     RealtimeSession(args, config, tracker, performance=performance, recording=stages['logging'],
                     modes=modes, comparison_estimator=comparison_estimator,
-                    postprocessor=stages.get('postprocessing')).run(devices)
+                    postprocessor=stages.get('postprocessing'), filter_modules=filter_modules,
+                    imu_modules=imu_modules).run(devices)

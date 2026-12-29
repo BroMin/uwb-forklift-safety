@@ -139,6 +139,7 @@ class PerformanceMonitor:
         self.last_id = {}
         self.last_tick = time.monotonic()
         self.last_cpu = time.process_time()
+        self.worker_cpu = self.worker_rss = 0
         self.ports = {}
         self.failed = False
         if root is None:
@@ -148,6 +149,10 @@ class PerformanceMonitor:
         self.metadata = dict(metadata or {}, config=config, started_wall_s=time.time(), protocol='PM2',
                              firmware_fields=FIELDS, firmware_header=HEADER.format, flags=FLAGS,
                              firmware_sample=SAMPLE.format, missing_u32=NA, host_format=HOST.format)
+        # 기존 4바이트 필드를 유지하면서 TAG10 같은 긴 이름은 파일별 별칭으로 구분한다.
+        self.role_ids = {name: f'@{i:03X}' for i, name in enumerate(self.metadata.get('devices', {}))
+                         if len(name.encode()) > 4}
+        self.metadata['role_names'] = {code: name for name, code in self.role_ids.items()}
         self.files = ExitStack()
         with self.files as files:
             self.fw = files.enter_context((self.path / 'firmware_metrics.bin').open('xb', buffering=262144))
@@ -182,7 +187,7 @@ class PerformanceMonitor:
             return
         with self.lock:
             if self.path is not None:
-                self.write(self.host, HOST.pack(time.monotonic_ns(), role.encode(), metric.encode(), seq, value))
+                self.write(self.host, HOST.pack(time.monotonic_ns(), self.role_ids.get(role, role).encode(), metric.encode(), seq, value))
             if live:
                 self.window[role, metric].append(value)
 
@@ -197,7 +202,7 @@ class PerformanceMonitor:
 
     def batch(self, role, line):
         """호스트 도착 시각 [ns]과 포트 이름을 각 MCU 레코드 앞에 붙인다."""
-        prefix = HEADER.pack(time.monotonic_ns(), role.encode()) if self.path is not None else None
+        prefix = HEADER.pack(time.monotonic_ns(), self.role_ids.get(role, role).encode()) if self.path is not None else None
         try:
             body = decode_batch(line)
         except ValueError:
@@ -247,11 +252,12 @@ class PerformanceMonitor:
         seconds = now - self.last_tick
         if seconds <= 0 or (emit and seconds < 1):
             return
-        cpu = time.process_time()
+        cpu = time.process_time() + self.worker_cpu
         self.value('cpu_pct', 100 * (cpu - self.last_cpu) / seconds)
         self.last_cpu, self.last_tick = cpu, now
         memory = rss_bytes()
         if memory is not None:
+            memory += self.worker_rss
             self.value('rss_bytes', memory)
 
         with self.lock:
@@ -268,7 +274,8 @@ class PerformanceMonitor:
         self.value('fix_hz', fixes)
         lines = [f'\n[PERF] CPU {window["PI", "cpu_pct"][-1]:.1f}%  좌표 {fixes:.1f}/s  단위 µs']
         if memory is not None:
-            lines[0] += f'  RSS {memory / 1048576:.1f} MiB'
+            label = 'RSS 합계' if self.worker_rss else 'RSS'
+            lines[0] += f'  {label} {memory / 1048576:.1f} MiB'
         modules = {}
         for role, counts in sorted(totals.items()):
             speed = (counts['usb_bytes'] - self.ports.get(role, 0)) / seconds
@@ -314,6 +321,7 @@ def export_metrics(path):
     """원본 .bin 두 개에서 CSV와 요약 보고서를 재생성한다. 불완전한 마지막 레코드는 제외한다."""
     path = Path(path)
     metadata = json.loads((path / 'config.json').read_text(encoding='utf8'))
+    names = metadata.get('role_names', {})
     summary = []
     lines = ['# UWB 계측 결과', '', 'MCU 시간은 드라이버 ISR 진입 기준이며 Pi 시계와 독립적이다.',
              'ready는 RX 명령 반환, queued는 마지막 보고 적재, done은 마지막 USB 조각 완료 시각이다.',
@@ -363,14 +371,15 @@ def export_metrics(path):
             records = np.memmap(source, mode='r', dtype=dtype, shape=(size,))
             for row in records:
                 values = list(row.tolist())
-                values[1] = values[1].decode()
+                code = values[1].decode()
+                values[1] = names.get(code, code)
                 if firmware:
                     values[2:] = ['' if v == NA else v for v in values[2:]]
                 else:
                     values[2] = values[2].decode()
                 writer.writerow(values)
         for name in np.unique(records['role']):
-            role = name.decode()
+            role = names.get(name.decode(), name.decode())
             mask = records['role'] == name
             if firmware:
                 for key in dtype.names[6:]:

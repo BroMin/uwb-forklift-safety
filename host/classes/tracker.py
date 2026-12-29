@@ -10,7 +10,7 @@ from ..common.constants import (
     CNT_M, I_MAC, I_PSEQ, I_SEQ, I_SSEQ, I_T1, I_T4, SEQ_WRAP, SYNC_MAC, TAG_MAC, U,
 )
 from ..common.schedule import MAX_SLOTS
-from ..common.positioning import latest_sync_offset, tof_cnt
+from ..common.positioning import BlinkTiming, latest_sync_offset, tof_cnt
 from ..common.protocol import frame_sync_id, read_timestamp, sync_key, timestamp_near, unwrapper
 from ..stages.defaults import WindowSynchronizer
 
@@ -37,7 +37,7 @@ class Tracker:
             tag_k (float)          — 마스터와 태그 사이의 왕복 측정량 보정값 [m]
             delta (float)          — 슬레이브 거리차에 더할 보정값 [m]
             config (RunConfig)     — 마스터, 슬레이브 순서, 앵커 좌표 [m]
-            estimate_xy (callable) — 마스터·슬레이브 순서의 거리 배열 [m]을 (x, y) [m]로 변환하는 함수
+            estimate_xy (callable) — 마스터·슬레이브 순서의 거리 배열 [m]을 (x, y[, z]) [m]로 변환하는 함수
             synchronizer (Synchronizer | None) — 시계 보정 구현
             performance (Performance | None) — 시간 체크포인트 수집기
             compare_prediction (bool) — 직전 Sync 오프셋으로 비교용 거리도 계산할지 여부
@@ -45,6 +45,8 @@ class Tracker:
         #[1]: 앵커 배치와 거리 보정값
         self.config = config
         self.by_mac = {TAG_MAC: self}
+        self.mac = TAG_MAC
+        self.defer = None
         self.master = config.master
         self.slaves = config.slaves
         self.roles  = (self.master, *self.slaves)
@@ -69,6 +71,7 @@ class Tracker:
         self.tag_clock = None                    # (t4 원시값, 마스터의 Blink 수신 시각, 연속 t4)
         self.tmodel = []
         self.tsync  = deque(maxlen=400)
+        self.sync_peak = 0
 
         #[3]: 태그별 Blink 결합 상태와 측위 결과
         self._init_blinks(scheduled=False)
@@ -126,9 +129,10 @@ class Tracker:
         started = time.monotonic_ns()
         unmatched = self.synchronizer.match(self.tx, pending, model)
         self.performance.observe('synchronization.match', started, time.monotonic_ns())
+        self.sync_peak = max(self.sync_peak, len(unmatched))
         return unmatched
 
-    def on_lstn(self, name, raw, lstn, rsl, *, received_ns=None):
+    def on_lstn(self, name, raw, lstn, rsl, *, fsl=None, received_ns=None):
         """
         앵커의 Sync 수신 시각을 모델에 반영하거나, 태그 Blink를 수신 기록에 추가한다.
 
@@ -137,6 +141,7 @@ class Tracker:
             raw (int)        — 앵커의 40비트 수신 시각 [count]
             lstn (list[int]) — 수신 프레임의 바이트 목록
             rsl (float)      — 수신 신호 세기 [dBm]
+            fsl (float | None) — 첫 경로 신호 세기 [dBm]
             received_ns (int | None) — 호스트에서 보고를 읽은 단조 시각 [ns]
         """
         with self.lock:
@@ -163,18 +168,25 @@ class Tracker:
                     return
             elif mac != TAG_MAC:
                 return
-            if mac not in self.by_mac:
-                if len(self.by_mac) >= MAX_SLOTS + 1:
-                    return
-                tag = Tracker(self.tag_k, self.delta, self.config, self.estimate_xy,
-                              synchronizer=self.synchronizer, performance=self.performance,
-                              compare_prediction=self.compare_prediction)
-                tag.tx, tag.model = self.tx, self.model
-                tag.metrics = self.metrics
-                self.by_mac[mac] = tag
-            self.by_mac[mac]._on_blink(name, rx_time, seq, lstn, rsl, received_ns, sync_id)
+            tag = self.for_mac(mac)
+            if tag is not None:
+                tag._on_blink(name, rx_time, seq, lstn, rsl, received_ns, sync_id, fsl)
 
-    def _on_blink(self, name, rx_time, seq, lstn, rsl, received_ns, sync_id):
+    def for_mac(self, mac):
+        """태그별 시계와 측위 통계를 분리하고 앵커 모델만 공유한다."""
+        if mac not in self.by_mac:
+            if len(self.by_mac) >= MAX_SLOTS + 1:
+                return
+            tag = Tracker(self.tag_k, self.delta, self.config, self.estimate_xy,
+                          synchronizer=self.synchronizer, performance=self.performance,
+                          compare_prediction=self.compare_prediction)
+            tag.tx, tag.model = self.tx, self.model
+            tag.metrics = self.metrics
+            tag.mac, tag.defer = mac, self.defer
+            self.by_mac[mac] = tag
+        return self.by_mac[mac]
+
+    def _on_blink(self, name, rx_time, seq, lstn, rsl, received_ns, sync_id, fsl=None):
         """앵커 시계는 공유하고 태그별로 번호 순환, t1과 t4, 측위 대기를 관리한다."""
         #[2]: 앵커별 Blink 번호 확장과 수신 시각 저장
         self.stat['tag'] += 1
@@ -203,7 +215,7 @@ class Tracker:
                 self.rep.pop(oldest, None)
             if self.arrivals is not None:
                 self.arrivals[name].pop(oldest, None)
-        self.tag[name][blink] = (rx_time, rsl)
+        self.tag[name][blink] = (rx_time, rsl, fsl)
         self.order[name].append(blink)
         if self.arrivals is not None and received_ns is not None:
             self.arrivals[name].setdefault(blink, received_ns)
@@ -325,7 +337,7 @@ class Tracker:
             g (int) — 해당 슬레이브의 Blink 확장 번호
         """
         #[1]: 슬레이브 수신 시각 보정
-        rx_time, _ = self.tag[n][g]
+        rx_time = self.tag[n][g][0]
         offset = self._predict(n, rx_time)
         if not np.isfinite(offset):
             return False
@@ -363,29 +375,20 @@ class Tracker:
         hit = self.tag[self.master].get(gm)
         if hit is None:
             return
-        master_rx, master_rsl = hit
+        master_rx, master_rsl = hit[:2]
+        fsls = [hit[2] if len(hit) > 2 else None]
         t1 = self.rep.get(gm)
         if t1 is None:
             self.stat['no_t1'] += 1
             return
-        if self.metrics is not None:
-            twr_started = time.monotonic_ns()
         tag_offset = self._tpredict(t1)
         if not np.isfinite(tag_offset):
             self.stat['no_tmodel'] += 1
             return
 
-        #[2]: 왕복 측정량에서 태그 지연을 뺀 마스터 기준거리 [m]
-        tof1 = (master_rx - (t1 - tag_offset)) * CNT_M
-        d1   = (tof1 - self.tag_k) / 2.0
-        if not (0.05 < d1 < 60.0):
-            self.stat['bad_d1'] += 1
-            return
-
-        #[3]: 마스터 기준 슬레이브 수신 시각차 [count]
-        if self.metrics is not None:
-            tdoa_started = time.monotonic_ns()
-        dts, rsls = [], [master_rsl]
+        #[2]: 현재 시계 모델에서 각 앵커의 시각 보정값을 확정한다.
+        rsls = [master_rsl]
+        rx_times, offsets = [master_rx], [tag_offset]
         for name in self.slaves:
             hit = self.tag[name].get(gm + self.shift[name])
             if hit is None:
@@ -398,61 +401,88 @@ class Tracker:
                     self.miss[name] = 0
                     self.stat['realign'] += 1
                 return
-            slave_rx, slave_rsl = hit
+            slave_rx, slave_rsl = hit[:2]
+            fsls.append(hit[2] if len(hit) > 2 else None)
             slave_offset = self._predict(name, slave_rx)
             if not np.isfinite(slave_offset):
                 self.stat['no_model'] += 1
                 return
             self.miss[name] = 0
-            dts.append((slave_rx - slave_offset) - master_rx + self.tau[name])
             rsls.append(slave_rsl)
+            rx_times.append(slave_rx)
+            offsets.append(slave_offset)
 
-        #[4]: 앵커별 거리로 좌표 계산 및 결과 저장
-        ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
-        solve_started = time.monotonic_ns() if prepare_started is not None else None
-        point  = self.estimate_xy(ranges)
-        if prepare_started is not None:
-            finished = time.monotonic_ns()
-            if self.performance is not None:
-                self.measure_fix(gm, prepare_started, solve_started, finished)
-            if self.metrics is not None:
-                self.metrics.value('twr_us', (tdoa_started - twr_started) / 1000, seq=gm & 255)
-                self.metrics.value('tdoa_us', (solve_started - tdoa_started) / 1000, seq=gm & 255)
-                self.metrics.value('solve_us', (finished - solve_started) / 1000, seq=gm & 255)
-        fix = (time.time(), gm & 0xFF, point[0], point[1], d1, dts, rsls)
-        comparison = self._comparison_ranges(gm, master_rx, t1) if self.compare_prediction else None
-        self.fixes.append((fix, comparison))
-        self.stat['fix'] += 1
+        #[3]: 시계 모델이 바뀌기 전에 관측을 확정하고 실시간 좌표 계산은 수신 잠금 밖으로 넘긴다.
+        timing = BlinkTiming(t1, tuple(rx_times), tuple(offsets), gm >> 8 if self.scheduled else None, tuple(fsls))
+        previous = None
+        if self.compare_prediction:
+            previous = (latest_sync_offset(self.tmodel, t1),
+                        *(latest_sync_offset(self.model[k], rx) for k, rx in zip(self.slaves, rx_times[1:])))
+        arrivals = ()
+        if self.performance is not None:
+            arrivals = tuple(self.arrivals[name].get(gm + (self.shift[name] if name != self.master else 0))
+                             for name in self.roles)
+        if self.performance is not None:
+            self.performance.observe('synchronization.clocks', prepare_started, time.monotonic_ns())
 
-    def _comparison_ranges(self, blink: int, master_rx: int, t1: int) -> np.ndarray | None:
-        """같은 Blink에서 직전 실측 오프셋만 사용한 앵커별 거리 [m]를 구한다."""
-        #[1]: 태그 송신 시각에 가장 가까운 이전 Sync로 마스터 거리 계산
-        tag_offset = latest_sync_offset(self.tmodel, t1)
-        if tag_offset is None:
-            return None
+        inputs = gm, timing, rsls, previous, arrivals
+        if self.defer is None:
+            if result := self.solve_blink(time.time(), *inputs):
+                self.fixes.append(result)
+        else:
+            self.defer(self.mac, gm & 255, timing, inputs)
+
+    def solve_blink(self, wall, gm, timing, rsls, previous, arrivals):
+        """완성 시점의 시각·보정값으로만 측위한다. 이후 수신된 시계 모델은 사용하지 않는다."""
+        start = time.monotonic_ns() if self.performance is not None or self.metrics is not None else None
+        t1, rx_times, offsets = timing.tx, timing.rx, timing.offsets
+        master_rx, tag_offset = rx_times[0], offsets[0]
         d1 = ((master_rx - (t1 - tag_offset)) * CNT_M - self.tag_k) / 2.0
         if not 0.05 < d1 < 60.0:
+            self.stat['bad_d1'] += 1
             return None
+        if self.metrics is not None:
+            mid = time.monotonic_ns()
+        dts = [(rx - offset) - master_rx + self.tau[name]
+               for name, rx, offset in zip(self.slaves, rx_times[1:], offsets[1:])]
+        ranges = np.array([d1] + [d1 + dt * CNT_M + self.delta for dt in dts])
+        started = time.monotonic_ns() if start is not None else None
+        x, y, *height = self.estimate_xy(ranges)
+        if started is not None:
+            finished = time.monotonic_ns()
+            if self.performance is not None:
+                self.measure_fix(gm, start, started, finished, arrivals=arrivals)
+            if self.metrics is not None:
+                self.metrics.value('twr_us', (mid - start) / 1000, seq=gm & 255)
+                self.metrics.value('tdoa_us', (started - mid) / 1000, seq=gm & 255)
+                self.metrics.value('solve_us', (finished - started) / 1000, seq=gm & 255)
+        comparison = self._comparison_ranges(timing, previous) if previous else None
+        self.stat['fix'] += 1
+        return (wall, gm & 255, x, y, d1, dts, rsls, timing, *height), comparison
 
-        #[2]: 같은 Blink의 슬레이브 거리차 계산
+    def _comparison_ranges(self, timing, previous):
+        """같은 Blink의 수신 시각과 동기화할 때 보관한 직전 오프셋으로 비교 거리 [m]를 구한다."""
+        if None in previous:
+            return None
+        master_rx = timing.rx[0]
+        d1 = ((master_rx - (timing.tx - previous[0])) * CNT_M - self.tag_k) / 2.0
+        if not 0.05 < d1 < 60.0:
+            return None
         ranges = [d1]
-        for name in self.slaves:
-            rx_time, _ = self.tag[name][blink + self.shift[name]]
-            offset = latest_sync_offset(self.model[name], rx_time)
-            if offset is None:
-                return None
-            dt = (rx_time - offset) - master_rx + self.tau[name]
+        for name, rx, offset in zip(self.slaves, timing.rx[1:], previous[1:]):
+            dt = (rx - offset) - master_rx + self.tau[name]
             ranges.append(d1 + dt * CNT_M + self.delta)
         return np.asarray(ranges)
 
-    def measure_fix(self, blink, prepare_started, solve_started, finished):
-        """해당 Blink의 거리 준비, 좌표 계산과 첫 수신부터의 지연 [ns]을 기록한다."""
+    def measure_fix(self, blink, prepare_started, solve_started, finished, *, arrivals=None):
+        """분리된 수신·계산 스레드 사이의 대기를 거리 계산 시간과 구분한다. 단위는 ns다."""
         self.performance.checkpoint('first_fix', finished)
         self.performance.observe('positioning.prepare', prepare_started, solve_started)
         self.performance.observe('positioning.solve', solve_started, finished)
-        arrivals = [self.arrivals[name].get(blink - (self.shift[name] if name != self.master else 0))
-                    for name in self.roles]
-        if all(stamp is not None for stamp in arrivals):
+        if arrivals is None:
+            arrivals = [self.arrivals[name].get(blink + (self.shift[name] if name != self.master else 0))
+                        for name in self.roles]
+        if all(arrivals):
             self.performance.observe('blink.first_receive_to_fix', min(arrivals), finished)
 
     def drain(self, *, with_comparison: bool = False):
@@ -465,13 +495,13 @@ class Tracker:
         """
         with self.lock:
             out, self.fixes = self.fixes, []
-        return out if with_comparison else [fix for fix, _ in out]
+        return [(fix[:7], comparison) for fix, comparison in out] if with_comparison else [fix[:7] for fix, _ in out]
 
-    def drain_tagged(self):
+    def drain_tagged(self, *, include_timing=False):
         """모든 태그의 결과를 (MAC, fix, 비교 거리) 형태로 발생 시각 순서에 맞춰 꺼낸다."""
         with self.lock:
             out = []
             for mac, tag in self.by_mac.items():
-                out.extend((mac, fix, comparison) for fix, comparison in tag.fixes)
+                out.extend((mac, fix if include_timing else fix[:7], comparison) for fix, comparison in tag.fixes)
                 tag.fixes = []
         return sorted(out, key=lambda row: row[1][0])

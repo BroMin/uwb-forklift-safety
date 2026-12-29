@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
+from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, PostProcessor, Recording, Solver, Synchronizer
 
 
 STAGES = {
@@ -10,7 +10,7 @@ STAGES = {
     'mode_check': (ModeCheck, 'StatModeCheck'),
     'anchor_layout': (AnchorLayout, 'FixedAnchorLayout'),
     'synchronization': (Synchronizer, 'WindowSynchronizer'),
-    'positioning': (Positioner, 'LeastSquaresPositioner'),
+    'solver': (Solver, 'LeastSquaresSolver'),
     'postprocessing': (PostProcessor, 'NoPostProcessing'),
     'performance': (Performance, 'ReportLatency'),
     'logging': (Recording, 'BinaryRecording'),

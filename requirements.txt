@@ -1,3 +1,8 @@
 numpy
 pyserial
 matplotlib
+
+# Shared by Raspberry Pi 4 and 5. Only the runtime selects a driver.
+Adafruit-Blinka==10.5.0 ; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "armv7l" or platform_machine == "armv8l")
+Adafruit-Blinka-Raspberry-Pi5-Piomatter==1.0.0 ; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "armv7l" or platform_machine == "armv8l")
+rgbmatrix @ https://github.com/hzeller/rpi-rgb-led-matrix/archive/6d137a4abea24dbb543844462862b508938670f7.zip#sha256=6ebbbbd4052efe79bffcf33d9c9e04ef0b5d2c66f7e9f6d3a2d2b6e95a091e5d ; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "armv7l" or platform_machine == "armv8l")

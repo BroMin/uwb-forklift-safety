@@ -99,7 +99,8 @@ def csv_columns(kinds: set[str]) -> list[str]:
     if 'fix' in kinds:
         fields += ['x', 'y', 'd1', 'tof1', 'k', 'delta']
         fields += [f'{kind}_{anchor}' for kind in ('dt', 'rsl') for anchor in ANCHORS]
-        fields += ['x_no_prediction', 'y_no_prediction', 'd1_no_prediction']
+        fields += ['x_no_prediction', 'y_no_prediction', 'd1_no_prediction', 'z', 'z_no_prediction',
+                   'positioning_mode', 'anchor_height_m', 'tag_height_m', 'height_side', 'positioning_revision']
     if 'ground_truth' in kinds:
         fields += [axis for axis in ('x', 'y', 'z') if axis not in fields]
     if kinds.intersection(('fix', 'imu', 'cir', 'lstn', 'view')):
@@ -125,7 +126,13 @@ def csv_columns(kinds: set[str]) -> list[str]:
 def csv_rows(record, config, base: dict):
     """레코드를 CSV 행으로 펼친다. CIR은 표본 하나를 한 행에 저장한다."""
     if record.kind == 'fix':
-        yield dict(base, **{name: value for name, value in fix_fields(record, config).items() if name != 'wall'})
+        fields = fix_fields(record, config)
+        fields.pop('wall')
+        if settings := fields.pop('positioning', None):
+            fields.update(positioning_mode=settings['mode'], anchor_height_m=settings['anchor_height_m'],
+                          tag_height_m=settings['tag_height_m'], height_side=settings['height_side'],
+                          positioning_revision=settings['revision'])
+        yield base | fields
     elif record.kind == 'ground_truth':
         yield base | ground_truth_fields(record)
     elif record.kind in ('device', 'counters', 'view'):

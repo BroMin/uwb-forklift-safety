@@ -7,9 +7,12 @@ import json
 import math
 from pathlib import Path
 import time
+from queue import Queue
+from threading import Event, Thread
 
 from ..common.binlog import CIR_HEADER, CIR_WINDOW, FIX, FIX_COMPARISON, GROUND_TRUTH, IMU, write_header, pack_record
-from ..common.binlog import SAMPLE_INFO, TAG_ID
+from .cpu_activity import mark_cpu
+from ..common.binlog import FIX_SPATIAL, FIX_SLAVES, FIX_TIMING, SAMPLE_INFO, TAG_ID
 from ..common.config import RunConfig
 from ..common.sensors import CIR_WINDOW_KEYS, SensorLog
 
@@ -24,6 +27,8 @@ class Logger(SensorLog):
         self.performance = performance
         self.metrics = None
         self.record_count = 0
+        self.writer = None
+        self.write_error = None
         directory = Path(log_dir)
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -50,11 +55,25 @@ class Logger(SensorLog):
             break
 
     def record_fix(self, wall, seq, x, y, d1, dts, rsls, tag_k, delta, *, tag_mac=None,
-                   comparison: tuple[float, float, float] | None = None):
+                   comparison: tuple[float, ...] | None = None, timing=None, comparison_ranges=None,
+                   z_m=None, positioning=None):
         """좌표 [m], Blink 번호, 앵커 시각차 [count], 신호 세기 [dBm]와 보정값을 저장한다."""
         payload = FIX.pack(seq, x, y, d1, tag_k, delta, *dts, *rsls)
         if comparison is not None:
-            payload += FIX_COMPARISON.pack(*comparison)
+            payload += FIX_COMPARISON.pack(*comparison[:3])
+            if timing is not None and comparison_ranges is not None:
+                payload += FIX_SLAVES.pack(*comparison_ranges[1:])
+        if timing is not None:
+            payload += FIX_TIMING.pack(timing.tx, *timing.rx, *timing.offsets,
+                                       -1 if timing.sync_id is None else timing.sync_id,
+                                       *(math.nan if v is None else v for v in timing.fsl_dbm))
+        if positioning is not None or z_m is not None:
+            position = positioning or {}
+            payload += FIX_SPATIAL.pack(b'XYZ1', math.nan if z_m is None else z_m,
+                comparison[3] if comparison is not None and len(comparison) > 3 and comparison[3] is not None else math.nan,
+                position.get('anchor_height_m', 0.), position.get('tag_height_m', 0.),
+                ('2D', '2.5D', '3D').index(position.get('mode', '3D')),
+                int(position.get('height_side') == 'above'), position.get('revision', 0))
         with self.lock:
             if tag_mac is not None:
                 self.write_entry("tag_fix", "", wall, TAG_ID.pack(tag_mac) + payload)
@@ -134,13 +153,44 @@ class Logger(SensorLog):
 
         self.write_entry(kind, anchor, None, records(), count=len(samples))
 
+    def start_writer(self):
+        """실시간 실행에서만 완성된 BINLOG 레코드의 디스크 쓰기를 분리한다."""
+        self.writes = Queue(maxsize=8192)
+        self.writer = Thread(target=self._write_loop, name='BINLOG', daemon=True)
+        self.writer.start()
+
+    def _write_loop(self):
+        """쓰기 실패 후에도 대기 중인 flush 요청을 깨워 호출자에게 오류를 전달한다."""
+        while True:
+            data = self.writes.get()
+            if data is None:
+                return
+            mark_cpu()
+            try:
+                if self.write_error is None:
+                    if isinstance(data, Event):
+                        self.stream.flush()
+                    else:
+                        self.stream.write(data)
+            except Exception as error:
+                self.write_error = error
+            finally:
+                if isinstance(data, Event):
+                    data.set()
+
     def write_entry(self, kind, anchor, wall, payload, *, count=None):
         """단건 또는 이미 포장된 레코드 묶음을 쓰고 64건 경계를 지나는 쓰기를 계측한다."""
         size = 1 if count is None else count
         sample = self.performance is not None and (-self.record_count) % 64 < size
         if sample or self.metrics is not None:
             started = time.monotonic_ns()
-        self.stream.write(pack_record(kind, anchor, wall, payload) if count is None else b''.join(payload))
+        data = pack_record(kind, anchor, wall, payload) if count is None else b''.join(payload)
+        if self.writer is None:
+            self.stream.write(data)
+        else:
+            if self.write_error:
+                raise self.write_error
+            self.writes.put(data)
         self.record_count += size
         if sample or self.metrics is not None:
             finished = time.monotonic_ns()
@@ -153,7 +203,14 @@ class Logger(SensorLog):
         """버퍼에 모인 레코드를 운영체제에 전달한다."""
         with self.lock:
             started = time.monotonic_ns() if self.performance is not None else None
-            self.stream.flush()
+            if self.writer is None:
+                self.stream.flush()
+            else:
+                done = Event()
+                self.writes.put(done)
+                done.wait()
+                if self.write_error:
+                    raise self.write_error
             if self.performance is not None:
                 self.performance.observe('logging.flush', started, time.monotonic_ns())
 
@@ -161,4 +218,10 @@ class Logger(SensorLog):
         """센서 처리를 종료하고 파일 버퍼를 비운 뒤 기록을 닫는다."""
         with self.lock:
             super().close()
+            if self.writer is not None:
+                self.writes.put(None)
+                self.writer.join()
+                self.writer = None
             self.stream.close()
+            if self.write_error:
+                raise self.write_error

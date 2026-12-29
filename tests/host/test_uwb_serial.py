@@ -65,6 +65,30 @@ class J20HostTests(unittest.TestCase):
         self.assertEqual(selected, {})
         self.assertIn("[PI5-RX1] J20 일련번호 미등록", warnings)
 
+    def test_numbered_tags_are_optional_and_never_count_as_anchors(self):
+        table = {('PI4', 'RX1'): ('', 'C9271905EE87'),
+                 ('PI4', 'TAG1'): ('', 'C3C960C24C28'),
+                 ('PI4', 'TAG2'): ('', 'C3460AB0BB49'),
+                 ('PI5', 'TAG1'): ('', 'C3460AB0BB49')}
+        def port(role):
+            return SimpleNamespace(device=role, vid=0x1915, pid=0x520F, serial_number=table['PI4', role][1])
+
+        with patch.object(serial_ports, 'load_serial_map', return_value=(table, {})):
+            for connected in [(), ('TAG2',), ('TAG1', 'TAG2')]:
+                ports = SimpleNamespace(comports=lambda: [port(k) for k in ('RX1', *connected)])
+                devices = realtime_session.discover_anchors(ports, 'PI4', ('RX1',))
+                self.assertEqual(devices.anchors, {'RX1': 'RX1'})
+                self.assertEqual(devices.tags, {k: k for k in connected})
+                self.assertEqual(devices.registered['TAG1'], 'C3C960C24C28')
+                with patch('host.stages.defaults.open_serial_port'), patch('host.scan_update_modules.SerialReader') as reader:
+                    reader.return_value.info = {'Current App': 'SIMPLETX'}
+                    modes = StatModeCheck().verify(Mock(), SimpleNamespace(master='RX1'), devices)
+                    self.assertEqual(set(modes), {'RX1', *connected})
+                    for k in connected:
+                        self.assertEqual(modes[k]['status'], 'verified')
+            with self.assertRaises(RuntimeError):
+                realtime_session.discover_anchors(SimpleNamespace(comports=lambda:[port('TAG1')]), 'PI4', ('RX1',))
+
     def test_realtime_uses_configured_group_and_j20_even_with_legacy_j9_setting(self):
         config = run_config(com_port="J9", device_group="LAB", master="RX3", slaves=["RX4", "RX1", "RX2"])
         registry = {("LAB", "RX1"): ("760197764", "C9271905EE87"),
@@ -81,7 +105,7 @@ class J20HostTests(unittest.TestCase):
         modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
         output = io.StringIO()
         with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
-              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py", "--execution", "threads"]),
               patch.object(realtime, "RUN_CONFIG", config),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
               patch.object(realtime_session, "host_metadata", return_value={"git_commit": "test"}),
@@ -101,14 +125,12 @@ class J20HostTests(unittest.TestCase):
         web_viewer.return_value.start.assert_called_once_with()
         web_viewer.return_value.close.assert_called_once_with()
         self.assertEqual(result.exception.code, 1)
-        self.assertEqual(thread.call_count, 2)
-        thread_args = thread.call_args_list[0].kwargs["args"]
-        self.assertEqual(thread_args[:3], (serial, "COM4", "RX1"))
-        self.assertEqual(thread_args[3].master, "RX3")
-        self.assertTrue(thread_args[4].is_set())
-        self.assertIs(thread.call_args_list[1].kwargs['target'], realtime_session.tag_reader)
-        self.assertEqual(thread.call_args_list[1].kwargs['args'][:2], (serial, "COM7"))
-        self.assertEqual(thread.return_value.join.call_count, 2)
+        self.assertEqual(thread.call_count, 1)
+        usb = thread.call_args.kwargs
+        self.assertEqual(usb["args"], (serial, {"RX1": "COM4"}, {"TAG": "COM7"}))
+        self.assertEqual(usb["target"].__self__.tracker.master, "RX3")
+        self.assertTrue(usb["target"].__self__.stop.is_set())
+        self.assertEqual(thread.return_value.join.call_count, 1)
         self.assertEqual((recorded.master, recorded.slaves), ("RX3", ("RX4", "RX1", "RX2")))
         self.assertEqual(metadata["devices"]["RX1"]["j20_serial"], "C9271905EE87")
         self.assertEqual(metadata["devices"]["TAG"]["port"], "COM7")
@@ -154,7 +176,7 @@ class J20HostTests(unittest.TestCase):
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 expected = DEFAULT_RUN_CONFIG | old
                 expected.update(host_performance_monitor=False, uwb_performance_monitor=True,
-                                stages=DEFAULT_RUN_CONFIG["stages"] | old["stages"])
+                                stages=DEFAULT_RUN_CONFIG["stages"] | {"solver": "custom:Positioner"})
                 self.assertEqual(saved, expected)
                 self.assertEqual(start.call_args.args[1], load_run_config(path))
                 with patch.object(Path, "replace") as replace:
@@ -382,7 +404,10 @@ class J20HostTests(unittest.TestCase):
             self.assertAlmostEqual(comparison[index], (201.5 + tracker.tau[role]) * CNT_M)
 
         tracker.model[tracker.slaves[0]] = [(master_rx + 1, 1)]
-        self.assertIsNone(tracker._comparison_ranges(blink, master_rx, tag_tx))
+        with patch.object(tracker, '_predict', return_value=0.):
+            tracker._fix_one(blink)
+        (_, comparison), = tracker.drain(with_comparison=True)
+        self.assertIsNone(comparison)
 
     def test_realtime_receives_reports_on_the_resolved_j20_port(self):
         listener = (b'{"LSTN":[41,88,01,26,00,FF,FF,02,00,00,00],'
@@ -445,7 +470,7 @@ class J20HostTests(unittest.TestCase):
         serial = SimpleNamespace(Serial=make_port, SerialException=OSError)
         modules = {"serial": serial, "serial.tools": SimpleNamespace(list_ports=ports)}
         with (TemporaryDirectory() as directory, patch.object(realtime_session, "LOG_DIR", directory),
-              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py"]),
+              patch.dict(sys.modules, modules), patch.object(sys, "argv", ["realtime.py", "--execution", "threads"]),
               patch.object(realtime, "RUN_CONFIG", run_config()),
               patch.object(serial_ports, "load_serial_map", return_value=(registry, {})),
               patch.object(realtime_session, "WebViewer"),

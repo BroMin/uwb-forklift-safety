@@ -7,6 +7,7 @@
 """
 
 from bisect import bisect_right
+from dataclasses import dataclass
 from math import hypot
 from operator import itemgetter
 
@@ -15,22 +16,34 @@ import numpy as np
 from .constants import C, CLOCK_MAX_AGE_S, U
 
 
-def prepare_positioning(config, tag_k: float | None, delta: float | None, *, positioner=None):
+@dataclass(frozen=True, slots=True)
+class BlinkTiming:
+    """태그 TX, 마스터·슬레이브 RX의 래핑을 푼 시각과 태그·슬레이브 시계 보정값 [count]."""
+    tx: int
+    rx: tuple[int, ...]
+    offsets: tuple[float, ...]
+    sync_id: int | None = None
+    fsl_dbm: tuple[float | None, ...] = (None,) * 4
+
+
+def prepare_positioning(config, tag_k: float | None, delta: float | None, *, solver=None):
     """실행에 사용할 거리 보정값과 좌표 계산 함수를 준비한다.
 
     입력
         config (RunConfig)          — 앵커 순서·좌표와 기본 보정값
         tag_k, delta (float | None) — 태그 왕복 측정량과 슬레이브 거리차 보정값 [m]
-        positioner (Positioner | None) — 선택한 좌표 계산 모듈
+        solver (Solver | None) — 선택한 좌표 계산 모듈
     """
     tag_k = config.tag_k_m if tag_k is None else tag_k
     delta = config.ant_delay_m if delta is None else delta
     if not (np.isfinite(tag_k) and np.isfinite(delta)):
         raise ValueError('--delta와 --k에는 유한한 값을 지정하세요.')
-    if positioner is not None:
-        return tag_k, delta, positioner.build(config)
+    if solver is not None:
+        return tag_k, delta, solver.build(config)
     roles = (config.master, *config.slaves)
-    return tag_k, delta, make_xy_solver([config.anchor_positions_m[name] for name in roles])
+    anchors = [config.anchor_positions_m[name] for name in roles]
+    estimate = make_xy_solver(anchors) if config.positioning_mode == "2D" else make_spatial_solver(anchors, config)
+    return tag_k, delta, estimate
 
 
 def tof_cnt(p, q) -> float:
@@ -90,6 +103,69 @@ def solve_xy(positions, ranges):
     matrix, position_sq_diff = _linear_geometry(np.asarray(positions, dtype=np.float64))
     rhs = _range_rhs(position_sq_diff, np.asarray(ranges, dtype=np.float64))
     return np.linalg.lstsq(matrix, rhs, rcond=None)[0]
+
+
+def make_spatial_solver(positions, config, *, iterations=8):
+    """동일 높이 앵커의 XY [m]와 경사 거리 [m]로 지면 기준 (x, y, z) [m]를 구한다."""
+    anchors = np.asarray(positions, dtype=float)
+    matrix, sq_diff = _linear_geometry(anchors)
+    if np.linalg.matrix_rank(matrix) < 2:
+        raise ValueError("측위에는 일직선상에 있지 않은 앵커가 3개 이상 필요합니다.")
+    inverse = np.linalg.pinv(matrix)
+    height = config.anchor_height_m
+    fixed = config.positioning_mode == "2.5D"
+    below = config.height_side == "below"
+    ceiling = height**2 if below else np.inf
+
+    def estimate(ranges, weights=None):
+        """모든 앵커에 공통인 높이 차의 제곱을 미지수로 두어 높이 차 0에서도 갱신한다."""
+        measured = np.asarray(ranges, dtype=float)
+        w = np.ones(len(anchors)) if weights is None else np.asarray(weights, dtype=float)
+        if (w.shape != measured.shape or np.any(w < 0) or not np.all(np.isfinite(w))
+                or np.count_nonzero(w) < 3):
+            raise ValueError("공간 측위에는 유효한 거리 가중치가 3개 이상 필요합니다.")
+        root = np.sqrt(w)
+        xy = inverse @ _range_rhs(sq_diff, measured)
+        if fixed:
+            dz2 = (config.tag_height_m - height)**2
+        else:
+            diff = measured**2 - np.sum((anchors - xy)**2, axis=1)
+            dz2 = min(ceiling, max(0., float(w @ diff / w.sum())))
+
+        for _ in range(iterations):
+            diff = xy - anchors
+            distances = np.sqrt(np.sum(diff**2, axis=1) + dz2)
+            residual = (measured - distances) * root
+            cost = residual @ residual
+            if cost < 1e-18:
+                break
+            scale = root / np.maximum(distances, 1e-9)
+            jac = diff * scale[:, None]
+            if fixed:
+                vertical = 0.
+                step = np.linalg.lstsq(jac, residual, rcond=None)[0]
+            else:
+                full = np.column_stack((jac, .5 * scale))
+                delta = np.linalg.lstsq(full, residual, rcond=None)[0]
+                vertical = min(ceiling, max(0., dz2 + delta[2])) - dz2
+                step = delta[:2]
+                if abs(vertical - delta[2]) > 1e-10:
+                    step = np.linalg.lstsq(jac, residual - .5 * scale * vertical, rcond=None)[0]
+            for factor in (1., .5, .25, .125, .0625):
+                candidate = xy + factor * step
+                squared = max(0., dz2 + factor * vertical)
+                error = measured - np.sqrt(np.sum((anchors - candidate)**2, axis=1) + squared)
+                if w @ (error**2) < cost:
+                    xy, dz2 = candidate, squared
+                    break
+            else:
+                break
+            if max(abs(step[0]), abs(step[1]), abs(vertical)) * factor < 1e-7:
+                break
+        z = config.tag_height_m if fixed else height + (-1 if below else 1) * dz2**.5
+        return float(xy[0]), float(xy[1]), float(max(0., z))
+
+    return estimate
 
 
 def _refine_four(anchors, measured, point, iterations):
@@ -154,6 +230,43 @@ def make_xy_solver(positions, *, check_rank: bool = True):
         return point
 
     return estimate_xy
+
+
+def weighted_xy(positions, ranges, weights, point):
+    """초기 좌표 point에서 가중 거리 잔차 제곱합을 줄인다. 거리·좌표는 m, 불안정하면 None이다."""
+    x, y = point
+    observations = tuple(zip(positions, ranges, weights))
+    for _ in range(6):
+        xx = xy = yy = bx = by = cost = 0.
+        for (ax, ay), distance, w in observations:
+            dx, dy = x - ax, y - ay
+            length = hypot(dx, dy)
+            if length < 1e-8:
+                return None
+            u, v = dx/length, dy/length
+            error = length - distance
+            xx += w*u*u
+            xy += w*u*v
+            yy += w*v*v
+            bx += w*u*error
+            by += w*v*error
+            cost += w*error*error
+        det = xx*yy - xy*xy
+        if not det > 1e-4 * (xx+yy)**2:
+            return None
+        dx, dy = (yy*bx - xy*by)/det, (xx*by - xy*bx)/det
+        if hypot(dx, dy) < 1e-6:
+            break
+        for _ in range(6):
+            nx, ny = x-dx, y-dy
+            if sum(w*(hypot(nx-ax, ny-ay)-d)**2 for (ax, ay), d, w in observations) < cost:
+                x, y = nx, ny
+                break
+            dx *= .5
+            dy *= .5
+        else:
+            break
+    return x, y
 
 
 def position_spread(points):

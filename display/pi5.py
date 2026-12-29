@@ -1,0 +1,35 @@
+"""Pi 5 전용 Piomatter 드라이버. 실제 점등을 요청한 경우에만 라이브러리를 불러온다."""
+from .base import SECTOR_COUNT, WIDTH, HEIGHT, COLORS, PIXEL_MAP, validate_sectors
+
+
+class Pi5Display:
+    model = "PI5"
+
+    def __init__(self):
+        import numpy as np
+        import adafruit_blinka_raspberry_pi5_piomatter as piomatter
+
+        geometry = piomatter.Geometry(
+            width=WIDTH, height=HEIGHT, n_addr_lines=4, n_planes=6,
+            n_temporal_planes=0, rotation=piomatter.Orientation.Normal,
+        )
+        self.framebuffer = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+        self.indices = np.asarray(PIXEL_MAP, dtype=np.intp).reshape(HEIGHT, WIDTH)
+        self.palette = np.zeros((SECTOR_COUNT, 3), dtype=np.uint8)
+        self.matrix = piomatter.PioMatter(
+            colorspace=piomatter.Colorspace.RGB888Packed,
+            pinout=piomatter.Pinout.AdafruitMatrixBonnet,
+            framebuffer=self.framebuffer, geometry=geometry,
+        )
+
+    def update(self, sectors):
+        """8방향의 색상 키를 패널 한 프레임에 반영한다."""
+        validate_sectors(sectors)
+        self.palette[:] = [COLORS[key] for key in sectors]
+        self.framebuffer[:] = self.palette[self.indices]
+        self.matrix.show()
+
+    def close(self):
+        """종료할 때 패널을 소등한다."""
+        self.framebuffer[:] = COLORS["off"]
+        self.matrix.show()

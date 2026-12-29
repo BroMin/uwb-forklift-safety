@@ -49,6 +49,15 @@
 !host/classes/viewer_controls.js
 !host/classes/viewer_metrics.js
 !host/common/*.py
+!host/networks/*.py
+!host/networks/dummy_mlp.npz
+!host/networks/cnn_nlos.npz
+!host/networks/cae_nlos.npz
+!host/networks/LICENSE-uwb-nlos-cae.txt
+!host/filters/*.py
+!host/filters/imu/*.py
+!host/filters/solver/*.py
+!host/filters/position/*.py
 !host/stages/*.py
 
 !tests/run_tests.sh
@@ -61,6 +70,7 @@
 !tests/host/*.py
 # Raspberry Pi 5 LED Matrix
 !display/README.md
+!display/*.py
 !display/tests/*.py
 
 # Python bytecode

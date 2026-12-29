@@ -108,6 +108,40 @@ class PerformanceTests(unittest.TestCase):
                          ['TXTS: 01 0x0000000000', 'CIR: 1'])
         sink.batch.assert_called_once_with('RX2', packet)
 
+    def test_numbered_tag_ports_send_only_tag_commands_and_keep_separate_counters(self):
+        config = parse_run_config(dict(DEFAULT_RUN_CONFIG, save_logs=False, uwb_performance_monitor=True))
+        args = SimpleNamespace(mode=None, quiet=True, port=0, span=None, trail=80, true_xy=None)
+        session = runtime.RealtimeSession(args, config, Mock(master='RX1', roles=('RX1',)))
+        session.sensors = SensorLog()
+        session.metrics = sink = PerformanceMonitor()
+        ports = {'RX1': Port(session.stop, b'PERF: 1 PM2\n', b'')}
+        for i in (1, 2):
+            ports[f'TAG{i}'] = Port(session.stop, b'PERF: 1 PM2\n',
+                f'TAGID: {i+1}\n'.encode() + encode(record(flags=16 | (256 if i == 2 else 0))) + b'\n')
+        with patch.object(runtime, 'open_serial_port', side_effect=lambda _, key, **kw: ports[key]):
+            session.read_ports(SimpleNamespace(SerialException=OSError), {'RX1':'RX1'}, {'TAG1':'TAG1','TAG2':'TAG2'})
+        self.assertIsNone(session.reader_error)
+        for name in ('TAG1', 'TAG2'):
+            self.assertEqual(ports[name].commands, [b'PERF 1\r', b'TAGID\r', b'PERF 0\r'])
+            self.assertTrue(ports[name].closed)
+            self.assertEqual(sink.acks[name], 'enabled')
+        sink.tick(emit=False)
+        from host.classes.web_viewer import performance_record
+        modules = performance_record(session.publish_performance())['modules']
+        self.assertEqual(modules['TAG1']['tx_failed'], 0)
+        self.assertEqual(modules['TAG2']['tx_failed'], 1)
+        session.viewer.close()
+
+    def test_numbered_tags_keep_distinct_performance_log_names(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            with closing(PerformanceMonitor(tmp, {}, {'devices': {'TAG1': {}, 'TAG10': {}}})) as sink:
+                for name in ['TAG1', 'TAG10']:
+                    sink.batch(name, encode(record(flags=16)))
+                    sink.value('read', 3, name)
+            for filename in ('anchor_metrics.csv', 'host_metrics.csv'):
+                with (sink.path/filename).open(encoding='utf8') as stream:
+                    self.assertEqual({row['role'] for row in csv.DictReader(stream)}, {'TAG1', 'TAG10'})
+
     def test_ack_timeout_and_shutdown(self):
         send = Mock(return_value=True)
         sink = SimpleNamespace(acks={})
@@ -244,7 +278,7 @@ class PerformanceTests(unittest.TestCase):
         session = runtime.RealtimeSession(args, cfg, tracker)
         session.viewer = Mock(port=0)
         port = Port(session.stop, b'PERF: 1 PM1\r\n' + encode(record()) + b'\n')
-        devices = SimpleNamespace(anchors={'RX1': 'COM1'}, registered={}, tag=None)
+        devices = SimpleNamespace(anchors={'RX1': 'COM1'}, registered={}, tags={})
         modules = {"serial": SimpleNamespace(SerialException=OSError), "serial.tools": SimpleNamespace(list_ports=None)}
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), patch.dict(sys.modules, modules), \
                 patch.object(runtime, 'LOG_DIR', Path(tmp)/'logs'), \

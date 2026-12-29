@@ -1,7 +1,7 @@
 """버전이 표시된 UWB 바이너리 로그의 헤더와 레코드를 다룬다."""
 
 from base64 import b64encode
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import os
@@ -12,6 +12,7 @@ from zlib import crc32
 
 from . import telemetry
 from .config import RunConfig, parse_run_config
+from .positioning import BlinkTiming
 from .protocol import LINE_RE, TXTS_RE
 from .sensors import (
     CIR_FULL_SAMPLES, CIR_MAX_SAMPLES, CIR_SAMPLE_BYTES, CIR_WINDOW_KEYS,
@@ -25,8 +26,14 @@ OLD_MAGIC = b'UWBLOG\x00\x01'
 SIZE = Struct('<H')
 HEADER_V1 = Struct('<BBdHI')
 HEADER = Struct('<BBdQHI')
+FIX_SPATIAL = Struct('<4s4dbbq')  # marker, z, comparison z, anchor/tag height, mode, side, revision
 FIX = Struct('<q12d')
+FIX_TIMING = Struct('<5q4dq4d')  # 태그 TX, 앵커 RX, 태그·슬레이브 오프셋, Sync ID, FSL
 FIX_COMPARISON = Struct('<3d')  # 같은 Blink의 예측 미적용 x, y, 마스터 거리 [m]
+FIX_SLAVES = Struct('<3d')     # 직전 Sync 기준 슬레이브별 거리 [m], 설정 순서
+FIX_SIZES = frozenset(FIX.size + n for n in (
+    0, FIX_COMPARISON.size, FIX_TIMING.size, FIX_COMPARISON.size + FIX_TIMING.size,
+    FIX_COMPARISON.size + FIX_SLAVES.size + FIX_TIMING.size))
 IMU = Struct('<BQhhh')
 CIR_HEADER = Struct('<BQ')
 CIR_WINDOW = Struct('<HHhh')
@@ -124,8 +131,10 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
         else:
             kind, anchor, wall, size, checksum = HEADER_V1.unpack(header)
             mono_ns = None
+        # 누적 호스트 통계는 단일 USB 보고보다 크다. 일반 보고의 길이 제한은 유지한다.
+        limit = 0xffff if kind == KINDS.index('counters') else MAX_REPORT_BYTES
         if not (0 < kind < len(KINDS) and anchor < len(ANCHORS)
-                and math.isfinite(wall) and size <= MAX_REPORT_BYTES):
+                and math.isfinite(wall) and size <= limit):
             raise ValueError(f'바이너리 로그 레코드 헤더가 손상됐습니다 ({offset} B).')
         stored_kind = KINDS[kind]
         kind = TAGGED.get(stored_kind, stored_kind)
@@ -165,7 +174,7 @@ def read_records(stream: BinaryIO, *, kinds: set[str] | None = None,
 def valid_record_size(kind: str, anchor: int, size: int) -> bool:
     """레코드 종류별 앵커 번호와 페이로드 길이를 확인한다."""
     if kind == 'fix':
-        return anchor == 0 and size in (FIX.size, FIX.size + FIX_COMPARISON.size)
+        return anchor == 0 and (size in FIX_SIZES or size - FIX_SPATIAL.size in FIX_SIZES)
     if kind == 'ground_truth':
         return anchor == 0 and size == GROUND_TRUTH.size
     if kind in ('counters', 'view'):
@@ -187,15 +196,54 @@ def ground_truth_fields(record: Record) -> dict:
     return dict(wall=record.wall, x=x, y=y, z=z if math.isfinite(z) else None)
 
 
+def split_spatial(record: Record):
+    """기존 FIX 레코드와 높이 정보가 붙은 레코드를 길이로 구분한다."""
+    if len(record.payload) in FIX_SIZES:
+        return record, None
+    fields = FIX_SPATIAL.unpack_from(record.payload, -FIX_SPATIAL.size)
+    marker, z, comparison, anchor, tag, mode, side, revision = fields
+    if (marker != b'XYZ1' or mode not in (0, 1, 2) or side not in (0, 1) or revision < 0
+            or not all(math.isfinite(v) and v >= 0 for v in (anchor, tag))
+            or (mode != 0 and not math.isfinite(z)) or math.isinf(comparison)):
+        raise ValueError('측위 높이 정보가 잘못됐습니다.')
+    return replace(record, payload=record.payload[:-FIX_SPATIAL.size]), fields
+
+
+def fix_timing(record: Record) -> BlinkTiming | None:
+    """시각 확장이 없는 기존 좌표 레코드는 None으로 구분한다."""
+    record, _ = split_spatial(record)
+    if len(record.payload) < FIX.size + FIX_TIMING.size:
+        return None
+    fields = FIX_TIMING.unpack_from(record.payload, -FIX_TIMING.size)
+    return BlinkTiming(fields[0], fields[1:5], fields[5:9], None if fields[9] == -1 else fields[9],
+                       tuple(v if math.isfinite(v) else None for v in fields[10:]))
+
+
+def fix_comparison_slaves(record: Record) -> tuple | None:
+    """확장된 좌표 레코드에서만 직전 Sync 기준 슬레이브 거리 [m]를 읽는다."""
+    record, _ = split_spatial(record)
+    start = FIX.size + FIX_COMPARISON.size
+    if len(record.payload) == start + FIX_SLAVES.size + FIX_TIMING.size:
+        return FIX_SLAVES.unpack_from(record.payload, start)
+    return None
+
+
 def fix_fields(record: Record, config: RunConfig) -> dict:
     """좌표 레코드를 기존 CSV와 같은 거리·보정값·앵커별 필드로 펼친다."""
+    record, spatial = split_spatial(record)
     seq, x, y, d1, k, delta, *values = FIX.unpack_from(record.payload)
     fields = dict(tag_mac=record.tag_mac, wall=record.wall, seq=seq, x=x, y=y, d1=d1, tof1=2 * d1 + k, k=k, delta=delta,
                   **{f'dt_{name}': value for name, value in zip(config.slaves, values[:3])},
                   **{f'rsl_{name}': value for name, value in zip((config.master, *config.slaves), values[3:])})
-    if len(record.payload) > FIX.size:
+    if len(record.payload) - FIX.size in (FIX_COMPARISON.size, FIX_COMPARISON.size + FIX_TIMING.size,
+                                         FIX_COMPARISON.size + FIX_SLAVES.size + FIX_TIMING.size):
         x, y, d1 = FIX_COMPARISON.unpack_from(record.payload, FIX.size)
         fields.update(x_no_prediction=x, y_no_prediction=y, d1_no_prediction=d1)
+    if spatial is not None:
+        _, z, cz, ah, th, mode, side, revision = spatial
+        fields.update(z=z if math.isfinite(z) else None, z_no_prediction=cz if math.isfinite(cz) else None,
+                      positioning=dict(mode=("2D", "2.5D", "3D")[mode], anchor_height_m=ah, tag_height_m=th,
+                                       height_side="above" if side else "below", revision=revision))
     return fields
 
 

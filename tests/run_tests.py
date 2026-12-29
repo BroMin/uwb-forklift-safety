@@ -13,8 +13,8 @@ TESTS = {
     "2": ("펌웨어 업데이트 도구 단위 테스트", ["-m", "unittest", "discover", "-s", "tests/firmware"]),
     "3": ("J20 USB 대역폭 (실장비)", ["tests/hardware/usb_bandwidth.py", "--transport", "J20"]),
     "4": ("J9 UART 대역폭 (실장비)", ["tests/hardware/usb_bandwidth.py", "--transport", "J9"]),
-    "5": ("LED 6구역 고정 표시 (실장비, 10초)", ["display/tests/01_six_zone.py", "--seconds", "10"]),
-    "6": ("LED 6구역 무작위 표시 (실장비, 10초)", ["display/tests/02_random_zone.py", "--seconds", "10"]),
+    "5": ("LED 8구역 고정 표시 (실장비, 10초)", ["display/tests/01_eight_zone.py", "--seconds", "10"]),
+    "6": ("LED 8구역 무작위 표시 (실장비, 10초)", ["display/tests/02_random_zone.py", "--seconds", "10"]),
 }
 
 

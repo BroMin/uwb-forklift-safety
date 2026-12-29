@@ -1,8 +1,9 @@
 """기록 폴더에서 실행별 로그를 찾고, 지정한 시각의 좌표·센서·성능 지표를 복원한다."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from copy import copy
+from dataclasses import replace
 import csv
 import json
 import math
@@ -12,11 +13,19 @@ from pathlib import Path
 import re
 from threading import Lock
 
-from ..common.binlog import fix_fields, read_log_header, read_records, sensor_fields
+from ..common.binlog import fix_comparison_slaves, fix_fields, fix_timing, read_log_header, read_records, sensor_fields
 from ..common.constants import I_MAC, I_SEQ
+from ..common.imu_motion import ImuMotion, TagMotion, board_motion, board_window
 from ..common.protocol import parse_listener_report
 from ..common.sensors import TAG_MAC, parse_tag_accel
-from .web_viewer import LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, imu_window, normalize_view, sensor_log_record, twr_window
+from ..filters import FilterChain, validate
+from ..filters.imu import ImuFilters
+from ..networks.runtime import Networks
+from ..filters.base import CIR_HISTORY, CIR_EXACT_AGE_S, match_cir
+from .zone import DEFAULT_RADII_M, make_zones, zone_state
+from .web_viewer import (GRAPH_WINDOW_S, LIMIT_M, POSITION_HISTORY, SENSOR_ANCHORS, TagHistory, filter_sensors,
+                         blink_measurement, imu_window, normalize_view, observation_row, observation_window,
+                         sensor_log_record, twr_window)
 
 
 def matching_sensor_log(csv_path):
@@ -67,11 +76,19 @@ class LogPlayback:
         self.imu = {name: [] for name in SENSOR_ANCHORS}
         self.tag_imu = []
         self.anchor_imu = {name: [] for name in SENSOR_ANCHORS}
+        self.imu_zeros = {}
         self.cir = {name: [] for name in SENSOR_ANCHORS}
         self.signal = {name: [] for name in SENSOR_ANCHORS}
         self.counter_offsets = []
         self.views = []
+        self.filter_offsets = []
+        self.recorded_filters = []
+        self.filter_lock = Lock()
+        self.motion_lock = Lock()
+        self.recalculation = None
         self.config = None
+        # 태그가 바뀌어도 측위 설정은 전체 데이터에 동시에 적용한다.
+        self.positioning_events = []
         self.tags = {TAG_MAC: self}
 
         #[2]: 좌표·IMU는 표본을, CIR과 성능 집계는 파일 위치를 저장
@@ -80,6 +97,7 @@ class LogPlayback:
             self.duration = self.end_time - self.start_time
             for tag in self.tags.values():
                 tag.start_time, tag.end_time, tag.duration = self.start_time, self.end_time, self.duration
+            self._prepare_motion()
             return
         if fix_path is not None and not fix_path.is_symlink() and fix_path.is_file():
             self.filename = fix_path.name
@@ -102,12 +120,55 @@ class LogPlayback:
         self.start_time = min(bounds, default=0.0)
         self.end_time   = max(bounds, default=0.0)
         self.duration   = self.end_time - self.start_time
+        self._prepare_motion()
+
+    def _prepare_motion(self):
+        """기본 저역통과 결과를 준비한다. 로그에 든 파일명으로 모듈을 불러오지 않는다."""
+        self.motion_streams = dict(self.anchor_imu)
+        for mac, tag in self.tags.items():
+            master = self.config.master if self.config else next((k for k, v in tag.imu.items() if v), 'RX1')
+            tag.motion_rows = tag.tag_imu or tag.imu[master]
+            self.motion_streams[mac] = tag.motion_rows
+        self.motion_plan = None
+        self._apply_motion(ImuFilters(), self.end_time)
+
+    def _apply_motion(self, plan, wall):
+        """조합이 바뀌면 처음부터, 전진 재생은 아직 처리하지 않은 표본까지만 계산한다."""
+        if (self.motion_plan is None or self.motion_plan.selection != plan.selection
+                or self.motion_plan.factories != plan.factories):
+            self.motion_plan = plan
+            self.motion_state = {}
+            for name in self.motion_streams:
+                motion = TagMotion(filters=plan) if name in self.tags else ImuMotion(filters=plan)
+                events = sorted(self.imu_zeros.get(name, ()), key=itemgetter(0))
+                self.motion_state[name] = (motion, events, 0, 0)
+            self.motion_until = -math.inf
+        if wall <= self.motion_until:
+            return
+        # 태그 자동 영점에서 같은 시각의 보드 속력을 사용할 수 있도록 앵커를 먼저 처리한다.
+        for name, rows in self.motion_streams.items():
+            tag = self.tags.get(name)
+            motion, events, event, start = self.motion_state[name]
+            end = bisect_right(rows, wall, key=itemgetter('wall_s'))
+            for i in range(start, end):
+                row = rows[i]
+                while event < len(events) and events[event][0] < row['wall_s']:
+                    motion.set_zero(events[event][1])
+                    event += 1
+                if tag:
+                    row.pop('auto_zero', None)
+                    motion.update_tag(row, tag.points, self.anchor_imu)
+                else:
+                    motion.update(row)
+            self.motion_state[name] = motion, events, event, end
+        self.motion_until = wall
 
     def _tag(self, mac):
         """파일, 앵커 IMU와 성능 지표를 공유하고 태그별 인덱스만 분리한다."""
         if mac not in self.tags:
             tag = copy(self)
             tag.points, tag.bad_times, tag.views = [], [], []
+            tag.filter_offsets, tag.recorded_filters = [], []
             tag.comparison, tag.comparison_bad_times = [], []
             tag.imu = {name: [] for name in SENSOR_ANCHORS}
             tag.tag_imu = []
@@ -131,11 +192,14 @@ class LogPlayback:
                 end = max(end, record.wall)
                 if record.kind == 'fix':
                     row = fix_fields(record, self.config)
+                    self._tag(record.tag_mac).filter_offsets.append((record.wall, offset))
                     rsls = [row[f'rsl_{anchor}'] for anchor in (self.config.master, *self.config.slaves)]
-                    self._tag(record.tag_mac)._add_fix(record.wall, row['x'], row['y'], row['d1'], rsls)
+                    self._tag(record.tag_mac)._add_fix(
+                        record.wall, row['x'], row['y'], row['d1'], rsls, z_m=row.get('z'),
+                        positioning=row.get('positioning', dict(mode='2D', revision=0)))
                     if 'x_no_prediction' in row:
                         self._tag(record.tag_mac)._add_fix(record.wall, row['x_no_prediction'], row['y_no_prediction'],
-                                      row['d1_no_prediction'], rsls, comparison=True)
+                                      row['d1_no_prediction'], rsls, comparison=True, z_m=row.get("z_no_prediction"))
                 elif record.kind == 'imu':
                     tag = self._tag(record.tag_mac)
                     sample = sensor_fields(record)
@@ -164,16 +228,33 @@ class LogPlayback:
                     self.counter_offsets.append((record.wall, offset))
                 elif record.kind == 'view':
                     try:
-                        self._tag(record.tag_mac).views.append((record.wall, normalize_view(json.loads(record.payload))))
+                        view = json.loads(record.payload)
+                        if isinstance(view, dict) and isinstance(view.get('imu_zero'), dict):
+                            for key, data in view['imu_zero'].items():
+                                if key != 'tag' and key not in self.anchor_imu:
+                                    continue
+                                if (isinstance(data, list) and len(data) == 2 and isinstance(data[1], list)
+                                        and len(data[1]) == 3 and type(data[0]) in (int, float)
+                                        and abs(data[0]) < 1e12
+                                        and all(type(x) in (int, float) and abs(x) <= 32768 for x in data[1])):
+                                    name = record.tag_mac if key == 'tag' else key
+                                    self.imu_zeros.setdefault(name, []).append(data)
+                        elif isinstance(view, dict) and 'filter_result' in view:
+                            self._tag(record.tag_mac)._index_filter(record.wall, view['filter_result'])
+                        else:
+                            self._tag(record.tag_mac).views.append((record.wall, normalize_view(view)))
                     except (ValueError, RecursionError):
                         continue
         self.imu.update(recovered)
+        self.positioning_events.sort(key=itemgetter(0))
         for tag in self.tags.values():
             tag.points.sort(key=itemgetter(0))
             tag.bad_times.sort()
             tag.comparison.sort(key=itemgetter(0))
             tag.comparison_bad_times.sort()
             tag.views.sort(key=itemgetter(0))
+            tag.filter_offsets.sort()
+            tag.recorded_filters.sort(key=itemgetter(0))
             tag.tag_imu.sort(key=itemgetter('wall_s'))
             for samples in tag.imu.values():
                 samples.sort(key=itemgetter('wall_s'))
@@ -184,17 +265,197 @@ class LogPlayback:
         self.counter_offsets.sort(key=itemgetter(0))
         return start if start is not None else 0.0, end if end is not None else 0.0
 
-    def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False):
+    def _index_filter(self, wall, data):
+        """기록된 모듈은 이름과 결과만 읽는다. 로그에 든 코드를 로드하지 않는다."""
+        if not isinstance(data, dict):
+            return
+        selection = data.get('selection')
+        if isinstance(selection, dict):
+            # 기존 단계별 기록은 표시 전용으로 유지한다.
+            selection = [f'{k} · {v}' for k, v in selection.items() if isinstance(v, str)]
+        if not isinstance(selection, list) or not all(isinstance(k, str) for k in selection):
+            return
+        result = data.get('result')
+        if result is not None:
+            if (not isinstance(result, list) or len(result) not in (3, 4) or
+                    not all(type(v) in (float, int) and -LIMIT_M < v < LIMIT_M for v in result[:2]) or
+                    (len(result) == 4 and (type(result[3]) not in (float, int) or not math.isfinite(result[3]))) or
+                    (result[2] is not None and (type(result[2]) not in (float, int) or not math.isfinite(result[2])))):
+                result = None
+        revision = data.get('revision')
+        if self.recorded_filters and self.recorded_filters[-1][1] == selection:
+            selection = self.recorded_filters[-1][1]
+        solver = data.get('solver')
+        if not (isinstance(solver, list) and len(solver) == 3
+                and (solver[2] is None or isinstance(solver[2], list) and len(solver[2]) == 4)
+                and all(v is None or type(v) in (float, int) and abs(v) < 1e12
+                        for v in (*solver[:2], *(solver[2] or [])))):
+            solver = None
+        reason = data.get('rejected')
+        self.recorded_filters.append((wall, selection, revision, result, solver,
+                                      reason[:200] if isinstance(reason, str) else None))
+
+    def apply_filters(self, state, selection, config, modules, *, solver=None, since=None):
+        """선택한 로그의 현재 재생 시각까지 태그별로 기록 결과를 복원하거나 다시 계산한다."""
+        recorded = selection == 'recorded'
+        if not recorded:
+            selection = validate(selection, modules)
+            if not selection:
+                return
+        wall, limit = state['server_time'], state['point_limit']
+        with self.filter_lock:
+            for mac, target in [(state['tag_mac'], state), *state.get('other_trails', {}).items()]:
+                tag = self.tags[mac]
+                rows = tag.recorded_filters if recorded else tag.filter_offsets if tag.binary else tag.points
+                end = bisect_right(rows, wall, key=itemgetter(0))
+                # 재생 중에는 새 관측만 순서대로 처리한다. 되감거나 모듈을 교체하면 처음부터 다시 계산한다.
+                cached = tag.recalculation
+                if (cached is None or cached[0] != selection or end < cached[1]
+                        or (not recorded and cached[2].modules is not modules)):
+                    chain = None if recorded else FilterChain(selection, tag.config or config, modules, solver=solver)
+                    if chain and chain.needs_inference:
+                        # 실행할 코드는 로컬 설정에서만 가져온다.
+                        chain.replay_networks = Networks(getattr(config, 'neural_networks', []))
+                    history = TagHistory(limit)
+                    if chain:
+                        chain.replay_solver = solver
+                    start = 0
+                else:
+                    _, start, chain, history = cached
+                tag.recalculation = None
+                if end > start:
+                    if recorded:
+                        for i in range(start, end):
+                            stamp, active, revision, value, observed, _ = rows[i]
+                            if i and rows[i-1][1:3] != (active, revision):
+                                history.clear_filtered()
+                            events = tag.positioning_events
+                            point_index = bisect_right(events, stamp, key=itemgetter(0))
+                            position = events[point_index-1][1] if point_index else None
+                            if getattr(history, 'replay_positioning', None) != position:
+                                history.clear_filtered()
+                                history.replay_positioning = position
+                            if active:
+                                history.append_filtered(stamp, value, solver=observed)
+                    else:
+                        chain = tag._recalculate(chain, history, mac, start, end)
+                tag.recalculation = selection, end, chain, history
+                index = bisect_right(tag.positioning_events, wall, key=itemgetter(0))
+                if index and end and rows[end-1][0] < tag.positioning_events[index-1][0]:
+                    history.clear_filtered()
+                target['filtered'] = list(history._filtered)[-limit:]
+                if target is state:
+                    if 'observations' in state and (recorded or chain.solver_keys):
+                        state['solver_observations'] = observation_window(history.solver_observations, wall, since)
+                        if recorded:
+                            state['solver_revision'] = rows[end-1][2] if end else None
+                    state.update(filtered_rows=history._filtered_rows, filtered_bad=history._filtered_bad,
+                                 filtered_twr=twr_window(history._filtered, wall),
+                                 filters=chain.status(mac) if chain else dict(recorded=True,
+                                     selection=rows[end-1][1] if end else [], rejected=rows[end-1][5] if end else None))
+
+    def _recent_cir(self, stream, mac, anchor, wall):
+        """재계산에 필요한 최근 CIR만 최신순으로 검증해 읽는다."""
+        rows = self.cir[anchor]
+        end = bisect_right(rows, wall, key=itemgetter(0))
+        for stamp, offset in reversed(rows[max(0, end-CIR_HISTORY):end]):
+            if wall - stamp > CIR_EXACT_AGE_S:
+                break
+            stream.seek(offset)
+            entry = next(read_records(stream), None)
+            if not entry or (entry[1].kind, entry[1].wall, entry[1].tag_mac, entry[1].anchor) != ('cir', stamp, mac, anchor):
+                raise ValueError('CIR 로그가 변경됐습니다.')
+            yield sensor_fields(entry[1])
+
+    def _recalculate(self, chain, history, mac, start, end):
+        """BINLOG는 원래 블링크의 거리와 수신 세기까지 복원한다. CSV는 저장된 좌표만 사용한다."""
+        def process(wall, seq, x, y, d1, dts, delta, rsls, timing=None, tag_k=None, comparison=None, z_m=None):
+            nonlocal chain
+            events = self.positioning_events
+            index = bisect_right(events, wall, key=itemgetter(0))
+            position = events[index-1][1] if index else dict(mode='2D', revision=0)
+            if getattr(chain, 'replay_positioning', None) != position:
+                configured = replace(chain.config, positioning_mode=position['mode'],
+                                     anchor_height_m=position.get('anchor_height_m', 2.),
+                                     tag_height_m=position.get('tag_height_m', 1.),
+                                     height_side=position.get('height_side', 'below'))
+                networks = getattr(chain, 'replay_networks', None)
+                solver = getattr(chain, 'replay_solver', None)
+                chain = FilterChain(chain.selection, configured, chain.modules, solver=solver)
+                chain.replay_solver = solver
+                chain.replay_networks = networks
+                chain.replay_positioning = position
+                history.clear_filtered()
+            inference = None
+            sensors = {} if chain.needs_cir else None
+            if chain.needs_sensors:
+                previous = chain.previous.get(mac)
+                with self.motion_lock:
+                    samples = None
+                    if timing and timing.sync_id is not None and self.motion_rows:
+                        ticks = {k: t % (1 << 40) for k, t in zip(chain.anchors, timing.rx)}
+                        end_imu = bisect_right(self.motion_rows, wall, key=itemgetter('wall_s'))
+                        start_imu = bisect_left(self.motion_rows, wall-CIR_EXACT_AGE_S, hi=end_imu, key=itemgetter('wall_s'))
+                        samples = [{k: v for k, v in row.items() if k not in
+                                    ('kind', 'tag_mac', 'rx_ts40', 'xyz_filtered_mg', 'speed_mps', 'auto_zero')}
+                                   for row in self.motion_rows[start_imu:end_imu]
+                                   if row.get('blink_seq') == seq and row.get('rx_ts40') == ticks.get(row.get('anchor'))]
+                    sensors = filter_sensors(wall, previous, self.motion_rows, self.anchor_imu, blink_imu=samples)
+            if chain.needs_cir:
+                sensors['blink_cir'] = {
+                    k: match_cir(self._recent_cir(stream, mac, k, wall), wall, seq, rsl,
+                                 timing.rx[i] if timing else None)
+                    for i, (k, rsl) in enumerate(zip(chain.anchors, rsls))} if self.binary else {}
+                if chain.needs_sensors:
+                    sensors['cir'] = {k: v for k, v in sensors['blink_cir'].items() if v}
+                if chain.needs_inference:
+                    inference = chain.replay_networks.match(mac, sensors['blink_cir'], replay=True)
+            value = chain.run(mac, wall, seq, x, y, d1, dts, delta, rsls, sensors,
+                              timing=timing, tag_k=tag_k, comparison=comparison, inference=inference, z_m=z_m)
+            observed = (tag_k, delta, chain.solver_ranges.get(mac)) if chain.solver_keys and dts is not None else None
+            history.append_filtered(wall, value, solver=observed)
+
+        if not self.binary:
+            for wall, x, y, d1, rsl, *height in self.points[start:end]:
+                process(wall, None, x, y, d1, None, 0, () if rsl is None else (rsl,),
+                        z_m=height[0] if height else None)
+            return chain
+        if self.sensor_path.is_symlink():
+            raise FileNotFoundError
+        with self.sensor_path.open('rb') as stream:
+            for wall, offset in self.filter_offsets[start:end]:
+                stream.seek(offset)
+                entry = next(read_records(stream), None)
+                if not entry or (entry[1].kind, entry[1].wall, entry[1].tag_mac) != ('fix', wall, mac):
+                    raise ValueError('좌표 로그가 변경됐습니다.')
+                row = fix_fields(entry[1], self.config)
+                comparison = None
+                if 'x_no_prediction' in row:
+                    comparison = (row['x_no_prediction'], row['y_no_prediction'], row['d1_no_prediction'])
+                    if row.get('z_no_prediction') is not None:
+                        comparison += (row['z_no_prediction'],)
+                process(wall, row['seq'], row['x'], row['y'], row['d1'],
+                        [row[f'dt_{k}'] for k in self.config.slaves], row['delta'],
+                        [row[f'rsl_{k}'] for k in chain.anchors], fix_timing(entry[1]), row['k'],
+                        comparison, z_m=row.get('z'))
+        return chain
+
+    def _add_fix(self, wall, x, y, d1, rsls, *, comparison=False, z_m=None, positioning=None):
         """공통 지도 범위와 신호 세기 표시 규칙을 적용해 좌표를 보관한다."""
         if not math.isfinite(wall):
             return
+        if positioning is not None:
+            if not self.positioning_events or self.positioning_events[-1][1] != positioning:
+                self.positioning_events.append((wall, positioning))
+            elif wall < self.positioning_events[-1][0]:
+                self.positioning_events[-1] = (wall, positioning)
         if not (abs(x) < LIMIT_M and abs(y) < LIMIT_M):
             (self.comparison_bad_times if comparison else self.bad_times).append(wall)
             return
         if d1 is not None and not math.isfinite(d1):
             d1 = None
         rsl = min((value for value in rsls if math.isfinite(value)), default=None)
-        (self.comparison if comparison else self.points).append((wall, x, y, d1, rsl))
+        (self.comparison if comparison else self.points).append((wall, x, y, d1, rsl) + ((z_m,) if z_m is not None else ()))
 
     def _read_fixes(self, path):
         """CSV에서 유효한 좌표와 표시 범위를 벗어난 시각을 읽는다.
@@ -211,14 +472,27 @@ class LogPlayback:
             rsl_fields = [name for name in rows.fieldnames if name.startswith('rsl_')]
             for row in rows:
                 try:
+                    if row.get('kind') and row['kind'] != 'fix':
+                        continue
                     wall = float(row['wall'])
                     x, y = float(row['x']), float(row['y'])
+                    z = None
+                    mode = row.get('positioning_mode') or '2D'
+                    settings = dict(mode='2D', revision=0) if 'positioning_mode' in row else None
+                    if mode in ('2.5D', '3D'):
+                        z = float(row.get('z', ''))
+                        anchor, tag = float(row.get('anchor_height_m', '')), float(row.get('tag_height_m', ''))
+                        if not all(math.isfinite(v) and v >= 0 for v in (z, anchor, tag)):
+                            continue
+                        settings = dict(mode=mode, revision=int(row.get('positioning_revision') or 0),
+                                        anchor_height_m=anchor, tag_height_m=tag, height_side=row.get('height_side'))
                     d1   = float(row['d1']) if row.get('d1') else None
                     rsls = [float(row[name]) for name in rsl_fields if row.get(name)]
                 except (ValueError, TypeError):
                     continue
-                self._add_fix(wall, x, y, d1, rsls)
+                self._add_fix(wall, x, y, d1, rsls, z_m=z, positioning=settings)
         self.points.sort(key=itemgetter(0))
+        self.positioning_events.sort(key=itemgetter(0))
         self.bad_times.sort()
 
     def _index_sensors(self, path):
@@ -259,10 +533,28 @@ class LogPlayback:
             return None
         return None
 
-    def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, **options):
+    def snapshot(self, seconds, *, tag_mac=TAG_MAC, all_tags=False, imu_filters=None, **options):
         """선택한 MAC의 상세 데이터와 같은 시각에 관측한 다른 태그들의 위치를 반환한다."""
-        tag = self.tags.get(tag_mac, self)
-        state = tag._snapshot(seconds, **options)
+        mac = tag_mac if tag_mac in self.tags else TAG_MAC
+        tag = self.tags[mac]
+        with self.motion_lock:
+            if not math.isfinite(seconds):
+                raise ValueError('재생 시각은 유한한 수여야 합니다.')
+            target = self.end_time if seconds >= self.duration else self.start_time + max(0., seconds)
+            self._apply_motion(imu_filters or ImuFilters(), target)
+            state = tag._snapshot(seconds, blink_mac=mac, **options)
+            if imu_filters is not None:
+                state['imu_filters'] = self.motion_plan.status()
+            # 다른 창이 조합을 바꾸더라도 이미 만든 응답은 바뀌지 않는다.
+            if 'imu' in state:
+                state['imu'] = [r.copy() for r in state['imu']]
+                if state['latest_imu']:
+                    state['latest_imu'] = state['latest_imu'].copy()
+            for group in ('anchor_imu', 'imu_by_anchor'):
+                for series in state.get(group, {}).values():
+                    series['samples'] = [r.copy() for r in series['samples']]
+                    if series['latest']:
+                        series['latest'] = series['latest'].copy()
         wall = state['server_time']
         latest = {}
         limit = options.get('point_limit') or self.point_limit
@@ -271,17 +563,21 @@ class LogPlayback:
             if end:
                 latest[mac] = item.points[end-1]
             if all_tags and item is not tag:
-                row = dict(pts=item.points[max(0, end-limit):end])
+                events = item.positioning_events
+                index = bisect_right(events, wall, key=itemgetter(0))
+                cutoff = events[index-1][0] if index else -math.inf
+                row = dict(pts=[p for p in item.points[max(0, end-limit):end] if p[0] >= cutoff])
                 if options.get('include_comparison'):
                     n = bisect_right(item.comparison, wall, key=itemgetter(0))
-                    row['comparison'] = item.comparison[max(0, n-limit):n]
+                    row['comparison'] = [p for p in item.comparison[max(0, n-limit):n] if p[0] >= cutoff]
                 state.setdefault('other_trails', {})[mac] = row
         state.update(tags=sorted(self.tags), tag_mac=tag_mac if tag_mac in self.tags else TAG_MAC, latest_tags=latest)
         return state
 
     def _snapshot(self, seconds, *, include_comparison: bool = False, include_performance: bool = False,
                  include_anchor_imu: bool = False, include_local_imu: bool = False, next_update: bool = False,
-                 point_limit: int | None = None, imu_since: float | None = None):
+                 point_limit: int | None = None, imu_since: float | None = None, blink_mac: int | None = None,
+                 include_observations: bool = False):
         """지정한 재생 시각의 궤적, 센서와 선택한 성능 집계를 반환한다.
 
         입력
@@ -292,6 +588,7 @@ class LogPlayback:
             include_local_imu (bool) — 앵커가 자체 센서에서 읽은 가속도를 포함할지 여부
             next_update (bool) — 다음으로 표시 데이터가 바뀌는 재생 시각도 반환할지 여부
             point_limit (int | None) — 좌표 종류별로 반환할 최근 표본 수
+            blink_mac (int | None) — 선택 태그의 최신 TX/RX를 읽는다. 필터 재계산 중에는 생략한다.
             imu_since (float | None) — 이미 받은 가속도를 제외할 때의 시작 시각 [s]
         """
         #[1]: 재생 시각까지의 좌표 궤적과 최근 가속도 구간
@@ -303,7 +600,10 @@ class LogPlayback:
         n_points  = bisect_right(self.points, wall, key=itemgetter(0))
         limit = self.point_limit if point_limit is None else point_limit
 
-        #[2]: 마지막 CIR과 선택한 성능 집계만 파일에서 복원
+        #[2]: 선택한 Blink와 최신 CIR, 성능 집계를 같은 파일에서 읽는다.
+        blink = None
+        observations = []
+        fix_end = bisect_right(self.filter_offsets, wall, key=itemgetter(0)) if blink_mac is not None else 0
         latest = {}
         performance = None
         offsets = []
@@ -312,8 +612,29 @@ class LogPlayback:
             if end:
                 offsets.append((anchor, *records[end - 1]))
         counter_end = bisect_right(self.counter_offsets, wall, key=itemgetter(0)) if include_performance else 0
-        if (offsets or counter_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
+        if (offsets or counter_end or fix_end) and not self.sensor_path.is_symlink() and self.sensor_path.is_file():
             with self.sensor_path.open('rb') as stream:
+                begin = max(0, fix_end - 1)
+                cutoff = wall - GRAPH_WINDOW_S
+                if include_observations:
+                    if imu_since is not None:
+                        cutoff = max(cutoff, imu_since)
+                    begin = min(begin, bisect_left(self.filter_offsets, cutoff, key=itemgetter(0)))
+                for stamp, offset in self.filter_offsets[begin:fix_end]:
+                    stream.seek(offset)
+                    entry = next(read_records(stream), None)
+                    if entry and (entry[1].kind, entry[1].wall, entry[1].tag_mac) == ('fix', stamp, blink_mac):
+                        row = fix_fields(entry[1], self.config)
+                        timing = fix_timing(entry[1])
+                        if offset == self.filter_offsets[fix_end - 1][1]:
+                            blink = blink_measurement(self.config, stamp, row['seq'], timing, row['d1'])
+                        if include_observations and stamp >= cutoff:
+                            previous = None
+                            if 'd1_no_prediction' in row:
+                                previous = (row['d1_no_prediction'], *(fix_comparison_slaves(entry[1]) or ()))
+                            observations.append(observation_row(
+                                stamp, row['k'], row['delta'], row['d1'],
+                                [row[f'dt_{k}'] for k in self.config.slaves], timing, comparison_ranges=previous))
                 for anchor, stamp, offset in offsets:
                     stream.seek(offset)
                     if self.binary:
@@ -342,11 +663,20 @@ class LogPlayback:
             'pts':         self.points[max(0, n_points - limit):n_points],
             'point_limit': limit,
             'twr':         twr_window(self.points, wall),
+            'blink':       blink,
             'rows':        n_points,
             'bad':         bisect_right(self.bad_times, wall),
             'cir':         latest,
             'signal':      signal,
         }
+        events = self.positioning_events
+        index = bisect_right(events, wall, key=itemgetter(0))
+        state['positioning'] = events[index-1][1] if index else dict(mode='2D', revision=0)
+        if index:
+            cutoff = events[index-1][0]
+            state['pts'] = [row for row in state['pts'] if row[0] >= cutoff]
+        if include_observations:
+            state['observations'] = observations
         if include_anchor_imu:
             state['imu_by_anchor'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.imu.items() if samples}
         else:
@@ -356,10 +686,14 @@ class LogPlayback:
             primary = imu_window(samples, wall, imu_since)
             state.update(imu=primary['samples'], latest_imu=primary['latest'])
         if include_local_imu:
+            state['zones'] = zone_state(*board_motion(self.anchor_imu, wall),
+                                        zones=make_zones(getattr(self.config, 'detection_radii_m', DEFAULT_RADII_M)))
+            state['board_speed'] = board_window(self.anchor_imu, wall, imu_since, GRAPH_WINDOW_S)
             state['anchor_imu'] = {anchor: imu_window(samples, wall, imu_since) for anchor, samples in self.anchor_imu.items() if samples}
         if include_comparison:
             end = bisect_right(self.comparison, wall, key=itemgetter(0))
-            state.update(comparison=self.comparison[max(0, end - limit):end],
+            cutoff = events[index-1][0] if index else -math.inf
+            state.update(comparison=[row for row in self.comparison[max(0, end - limit):end] if row[0] >= cutoff],
                          comparison_twr=twr_window(self.comparison, wall),
                          comparison_rows=end, comparison_bad=bisect_right(self.comparison_bad_times, wall))
         if include_performance:

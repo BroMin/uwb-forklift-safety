@@ -9,10 +9,10 @@ import time
 
 import numpy as np
 
-from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, Positioner, PostProcessor, Recording, Synchronizer
+from .base import AnchorLayout, ModeCheck, ModeSetup, Performance, PostProcessor, Recording, Solver, Synchronizer
 from ..classes.logger import Logger
 from ..common.constants import CLOCK_HISTORY, CLOCK_MAX_AGE_S, CLOCK_WINDOW, SEQ_WRAP, SYNC_MATCH_MARGIN_S, U
-from ..common.positioning import fit_predict, make_xy_solver, solve_xy
+from ..common.positioning import fit_predict, make_spatial_solver, make_xy_solver, solve_xy
 from ..common.serial import open_serial_port
 
 
@@ -31,10 +31,10 @@ class StatModeCheck(ModeCheck):
         from host.scan_update_modules import SerialReader
 
         results = {}
-        ports = dict(devices.anchors, TAG=devices.tag)
+        ports = {**devices.anchors, **devices.tags}
         for role, port in ports.items():
-            expected = 'SIMPLETX' if role == 'TAG' else 'LISTENER'
-            expected_master = None if role == 'TAG' else role == config.master
+            expected = 'SIMPLETX' if role not in devices.anchors else 'LISTENER'
+            expected_master = None if role not in devices.anchors else role == config.master
             info = None
             if port:
                 try:
@@ -106,22 +106,32 @@ class WindowSynchronizer(Synchronizer):
         return fit_predict(times, offsets, timestamp)
 
 
-class LeastSquaresPositioner(Positioner):
+class LeastSquaresSolver(Solver):
     """기존 선형 초기해와 거리 잔차 보정을 사용한다."""
 
     def build(self, config):
         """마스터·슬레이브 순서의 거리에서 좌표를 구하는 함수를 만든다."""
         roles = (config.master, *config.slaves)
-        return make_xy_solver([config.anchor_positions_m[name] for name in roles])
+        anchors = [config.anchor_positions_m[name] for name in roles]
+        if config.positioning_mode != "2D":
+            return make_spatial_solver(anchors, config)
+        return make_xy_solver(anchors)
 
 
-class LinearPositioner(Positioner):
+class LinearSolver(Solver):
     """반복 보정 전의 선형 위치 계산을 비교 기준으로 제공한다."""
 
     def build(self, config):
         """런타임 앵커 순서에서 선형 최소제곱 함수를 준비한다."""
         anchors = np.asarray([config.anchor_positions_m[name] for name in (config.master, *config.slaves)])
+        if config.positioning_mode != "2D":
+            return make_spatial_solver(anchors, config, iterations=0)
         return lambda ranges: solve_xy(anchors, ranges)
+
+
+# 기존 외부 모듈에서 가져오던 이름도 지원한다.
+LeastSquaresPositioner = LeastSquaresSolver
+LinearPositioner = LinearSolver
 
 
 class NoPostProcessing(PostProcessor):

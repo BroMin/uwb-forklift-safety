@@ -183,26 +183,49 @@ function mapProjector(view,center,half,rotation=null){
   };
 }
 
-// 화면 경계 안에서 가까운 태그 ID가 서로 겹치지 않는 자리를 먼저 찾는다.
-function drawTagLabels(ctx,labels){
+// 경과 시간 문구나 상세 태그가 바뀌어도 MAC·좌표 종류별로 직전 자리를 우선한다.
+let tagLabelSlots=new Map();
+function drawTagLabels(ctx,labels,statusBounds){
   const {width,height}=ctx.canvas;
   if(width<36 || height<26)return;
   ctx.save();
   ctx.font='600 12px system-ui';
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  const used=[];
-  for(const {x,y,text,color} of labels){
+  const used=statusBounds?[statusBounds]:[],next=new Map();
+  labels.sort((a,b)=>a.mac-b.mac || a.index-b.index);
+  for(const {x,y,text,color,mac,index} of labels){
+    const key=mac+'-'+index,previous=tagLabelSlots.get(key);
     const w=Math.min(width-6,Math.ceil(ctx.measureText(text).width)+16);
-    let left,top;
-    place:for(const dy of [-29,10,-51,32,-73,54]){
-      for(const dx of [10,-w-10]){
-        left=Math.max(3,Math.min(width-w-3,x+dx));
-        top=Math.max(3,Math.min(height-22,y+dy));
-        if(!used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x) &&
-           !labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))break place;
+    let slot;
+    function place(side,dy){
+      // 점의 작은 흔들림은 라벨까지 전달하지 않는다.
+      const same=previous?.side===side && previous.dy===dy;
+      const px=same && Math.abs(x-previous.px)<=4?previous.px:Math.round(x);
+      const py=same && Math.abs(y-previous.py)<=4?previous.py:Math.round(y);
+      const left=Math.max(3,Math.min(width-w-3,px+(side>0?14:-w-14)));
+      const top=Math.max(3,Math.min(height-22,py+dy));
+      if(used.some(r=>top<r.bottom && top+21>r.y && left<r.right && left+w+2>r.x))return false;
+      if(labels.some(p=>p.x>left-7 && p.x<left+w+7 && p.y>top-7 && p.y<top+26))return false;
+      slot={side,dy,px,py,left,top};
+      return true;
+    }
+    if(previous && Math.abs(previous.dy)<=95)place(previous.side,previous.dy);
+    if(!slot){
+      const side=previous?.side??(x+w+17<=width?1:-1);
+      for(const dy of [-29,10,-51,32,-73,54,-95,76]){
+        if(place(side,dy) || place(-side,dy))break;
       }
     }
+    // 여러 점이 한쪽 모서리에 모이면 빈 행을 찾아 기존 라벨을 가리지 않는다.
+    if(!slot){
+      for(let dy=98;dy<height+22;dy+=22){
+        if(place(1,dy) || place(-1,dy) || place(1,-dy) || place(-1,-dy))break;
+      }
+    }
+    if(!slot)continue;
+    next.set(key,slot);
+    const {left,top}=slot;
     used.push({x:left,y:top,right:left+w+2,bottom:top+21});
     ctx.fillStyle=chartTheme.page;
     ctx.fillRect(left,top,w,19);
@@ -211,6 +234,7 @@ function drawTagLabels(ctx,labels){
     ctx.fillStyle=chartTheme.text;
     ctx.fillText(text,left+8,top+9.5,w-13);
   }
+  tagLabelSlots=next;
   ctx.restore();
 }
 
@@ -337,30 +361,41 @@ function drawPositionGrid(ctx,view,project,{center,half},[ox,oy],is3d,highlightO
 }
 
 //[4]: 표시할 열과 너비 비율을 별도로 저장한다.
-function setupColumns(wrap){
+function setupColumns(wrap, playback=false){
   const key='uwb.viewer.columns.v1', hiddenKey='uwb.viewer.hiddenColumns.v1';
   const toggles=[...document.querySelectorAll('#column-toggles input')];
   const columns=toggles.map(input=>document.getElementById(input.getAttribute('aria-controls')));
   const bars=[...wrap.querySelectorAll('.splitter')];
   const openAll=document.getElementById('open-columns');
-  const defaults=[.46,.16,.16,.22];
+  const defaults=[.22968,.11088,.10296,.10296,.1,.1188,.108,.12672];
+  const matrixIndex=columns.findIndex(column=>column.id==='matrix');
+  if(playback)document.getElementById('matrix-toggle').hidden=true;
   let ratios=defaults.slice(), visible=[];
   try{
-    const saved=JSON.parse(localStorage.getItem(key));
+    let saved=JSON.parse(localStorage.getItem(key));
+    if(Array.isArray(saved) && saved.length===4){
+      const [map,imu,cir,sidebar]=saved.map(n=>n*.71);
+      saved=[map,.14,imu,cir,.15,sidebar];
+    }
+    if(Array.isArray(saved) && saved.length===6 && saved.every(n=>Number.isFinite(n) && n>0 && n<1) && Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)
+      saved=[...saved.slice(0,5).map(n=>n*.88),.12,saved[5]*.88];
+    if(Array.isArray(saved) && saved.length===7 && saved.every(n=>Number.isFinite(n) && n>0 && n<1) && Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)
+      saved=[...saved.slice(0,4).map(n=>n*.9),.1,...saved.slice(4).map(n=>n*.9)];
     if(Array.isArray(saved) && saved.length===columns.length &&
        saved.every(n=>Number.isFinite(n) && n>0 && n<1) &&
        Math.abs(saved.reduce((a,b)=>a+b)-1)<0.001)ratios=saved;
     const hidden=JSON.parse(localStorage.getItem(hiddenKey));
     if(Array.isArray(hidden))toggles.forEach((input,i)=>{input.checked=!hidden.includes(columns[i].id);});
+    else if(innerWidth<1450)document.getElementById('toggle-filters').checked=false;
   }catch{}
 
   function applyWidths(){
     wrap.style.setProperty('--tracks',visible.map(i=>ratios[i]*100+'fr').join(' 14px ')||'1fr');
   }
   function layout(){
-    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked);
+    visible=columns.map((_,i)=>i).filter(i=>toggles[i].checked && !(playback && i===matrixIndex));
     const opened=columns.filter((column,i)=>column.hidden && toggles[i].checked);
-    columns.forEach((column,i)=>{column.hidden=!toggles[i].checked;});
+    columns.forEach((column,i)=>{column.hidden=!visible.includes(i);});
     bars.forEach((bar,i)=>{
       const j=visible.indexOf(i);
       bar.hidden=j<0 || j===visible.length-1;
@@ -369,16 +404,16 @@ function setupColumns(wrap){
         bar.setAttribute('aria-label',names.join(' / ')+' 열 너비');
       }
     });
-    openAll.disabled=visible.length===columns.length;
+    openAll.disabled=visible.length===columns.length-(playback?1:0);
     wrap.classList.toggle('empty',!visible.length);
-    const charts=visible.filter(i=>columns[i].id!=='sidebar');
-    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,2fr)':'minmax(220px,1fr)').join(' ')||'1fr');
+    const charts=visible.filter(i=>columns[i].tagName==='SECTION');
+    wrap.style.setProperty('--charts',charts.map(i=>i===0?'minmax(0,1.6fr)':'minmax(180px,1fr)').join(' ')||'1fr');
     applyWidths();
     for(const column of opened)column.dispatchEvent(new Event('columnopen'));
   }
   function change(){
     layout();
-    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter(c=>c.hidden).map(c=>c.id)));}catch{}
+    try{localStorage.setItem(hiddenKey,JSON.stringify(columns.filter((c,i)=>!toggles[i].checked).map(c=>c.id)));}catch{}
   }
   layout();
   for(const input of toggles)input.onchange=change;
@@ -453,4 +488,113 @@ function setupColumns(wrap){
     });
   });
   columns.forEach(column=>resize.observe(column));
+}
+
+// 같은 처리 단계 안에서만 이동한다. 전체 목록에는 꺼진 필터도 남겨 둔다.
+function setupFilterOrder(list,items,saved,changed){
+  const defaults=items.map(m=>m.key);
+  const groups=new Map();
+  let drag=null;
+  function render(){
+    const counts={solver:0,position:0,imu:0,network:0};
+    for(const m of items){
+      m.name.textContent=(++counts[m.group])+' · '+m.title;
+      groups.get(m.group).append(m.row);
+    }
+  }
+  // 다른 브라우저에서 적용한 순서는 활성 필터의 자리만 갱신한다.
+  function restore(keys){
+    if(!Array.isArray(keys))return;
+    const order=[...new Set(keys)].map(key=>items.find(m=>m.key===key)).filter(Boolean);
+    const next=items.slice();
+    for(const group of groups.keys()){
+      const part=order.filter(m=>m.group===group);
+      let n=0;
+      items.forEach((m,i)=>{if(part.includes(m))next[i]=part[n++];});
+    }
+    if(next.some((m,i)=>m!==items[i])){
+      items.splice(0,items.length,...next);
+      render();
+    }
+  }
+  function canMove(m,target){
+    return target && m!==target && m.group===target.group;
+  }
+  function move(m,target){
+    const to=items.indexOf(target);
+    items.splice(items.indexOf(m),1);
+    items.splice(to,0,m);
+    render();
+    m.handle.focus({preventScroll:true});
+    m.row.scrollIntoView({block:'nearest'});
+    changed();
+  }
+  function finish(commit){
+    if(!drag)return;
+    const {m,target}=drag;
+    drag=null;
+    m.row.classList.remove('moving');
+    target?.row.classList.remove('drop-before','drop-after');
+    if(commit && target)move(m,target);
+  }
+  for(const m of items){
+    if(!groups.has(m.group)){
+      const heading=document.createElement('h3');
+      heading.textContent={solver:'Solver 필터링',position:'측위 결과에 대한 필터링',imu:'IMU 필터링',network:'CIR 신경망'}[m.group];
+      const box=document.createElement('div');
+      groups.set(m.group,box);
+      list.append(heading,box);
+    }
+    const row=m.row=document.createElement('div');
+    row.className='filter-row';
+    const label=document.createElement('label');
+    label.title=m.group==='network'?m.key+'.py':m.key;
+    m.check=document.createElement('input');
+    m.check.type='checkbox';
+    m.check.value=m.key;
+    m.check.setAttribute('aria-label',m.title);
+    m.name=document.createElement('span');
+    m.time=document.createElement('output');
+    m.time.title=m.group==='network'?'앵커 CIR 한 건당 평균 처리 시간 · 전처리, 추론, 출력 검증 포함':'평균 처리 시간';
+    label.append(m.check,m.name,m.time);
+    const movable=items.some(target=>canMove(m,target));
+    const handle=m.handle=document.createElement(movable?'button':'span');
+    handle.className='filter-handle';
+    row.append(handle,label);
+    if(!movable){
+      handle.textContent='—';
+      handle.title='같은 그룹에 다른 필터가 없습니다.';
+      continue;
+    }
+    handle.type='button';
+    handle.textContent='⠿';
+    handle.title='드래그 또는 ↑ ↓ 키로 이동';
+    handle.setAttribute('aria-label',m.title+' 순서 변경');
+    handle.onkeydown=e=>{
+      if(e.key==='Escape'){finish(false);return;}
+      if(drag || !['ArrowUp','ArrowDown'].includes(e.key))return;
+      e.preventDefault();
+      const target=items[items.indexOf(m)+(e.key==='ArrowUp'?-1:1)];
+      if(canMove(m,target))move(m,target);
+    };
+    handle.onpointerdown=e=>{
+      if(drag || e.button!==0 || !e.isPrimary)return;
+      handle.setPointerCapture(e.pointerId);
+      drag={id:e.pointerId,m,target:null};
+      row.classList.add('moving');
+    };
+    handle.onpointermove=e=>{
+      if(drag?.id!==e.pointerId)return;
+      const hit=document.elementFromPoint(e.clientX,e.clientY)?.closest('.filter-row');
+      const target=items.find(v=>v.row===hit);
+      drag.target?.row.classList.remove('drop-before','drop-after');
+      drag.target=canMove(m,target)?target:null;
+      if(drag.target)target.row.classList.add(items.indexOf(m)<items.indexOf(target)?'drop-after':'drop-before');
+    };
+    handle.onpointerup=e=>{if(drag?.id===e.pointerId)finish(true);};
+    handle.onlostpointercapture=handle.onpointercancel=()=>finish(false);
+  }
+  render();
+  restore(saved);
+  return {restore,reset(){restore(defaults);changed();}};
 }

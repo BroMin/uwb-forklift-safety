@@ -135,8 +135,8 @@ def main():
         else:
             config = load_run_config()
         settings = load_run_config(args.stage_config).stages if args.stage_config is not None else config.stages
-        positioner = load_stage(settings, 'positioning')
-        tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, positioner=positioner)
+        solver = load_stage(settings, 'solver')
+        tag_k, delta, estimate_xy = prepare_positioning(config, args.k, args.delta, solver=solver)
 
         #[2]: 파일 형식에 맞춰 좌표 재계산
         if suffix == '.csv':
